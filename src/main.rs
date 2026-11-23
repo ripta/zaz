@@ -1467,7 +1467,7 @@ async fn show_status(target: &DaemonTarget) -> Result<()> {
                 }
             }
             if let Some(ts) = state.last_change {
-                println!("Last change: {} ms ago", now_ms() - ts);
+                println!("Last change: {} ms ago", age_ms(now_ms(), ts));
             }
             Ok(())
         }
@@ -2155,6 +2155,10 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+fn age_ms(now: u64, ts: u64) -> u64 {
+    now.saturating_sub(ts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2168,6 +2172,14 @@ mod tests {
 
     fn parse_cli(args: &[&str]) -> Cli {
         Cli::parse_from(args)
+    }
+
+    /// A wall clock stepped backwards leaves the last change in the future. The age must read as
+    /// zero, not panic in a debug build or wrap to a huge number in a release one.
+    #[test]
+    fn age_of_a_change_later_than_now_is_zero() {
+        assert_eq!(age_ms(1_000, 1_500), 0);
+        assert_eq!(age_ms(1_500, 1_000), 500);
     }
 
     #[test]
