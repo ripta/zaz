@@ -3024,6 +3024,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "clap_mangen",
+ "portable-pty",
  "serde",
  "serde_json",
  "tempfile",

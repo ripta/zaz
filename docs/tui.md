@@ -147,7 +147,11 @@ re-enables lazy loading.
 
 `q` only quits when no modifier is held; `Shift+q` (uppercase `Q`) is
 ignored. While typing a filter or search, `q` is typed into the input, and
-only `Ctrl+C` quits. With `--stop-on-exit`, quitting also stops the connected daemon.
+only `Ctrl+C` quits.
+
+With `--stop-on-exit`, quitting also stops the connected daemon. The stop runs
+after the terminal is restored, the same way `zaz stop` does. If the daemon
+refuses it, zaz prints the error and exits nonzero.
 
 ## Esc behavior
 

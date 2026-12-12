@@ -49,6 +49,15 @@ pub enum InputMode {
     QuitPrompt,
 }
 
+/// What should happen to the daemon once the TUI has exited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuitAction {
+    /// Leave the daemon running.
+    Detach,
+    /// Stop the daemon.
+    StopDaemon,
+}
+
 /// Which pane is focused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Focus {
@@ -130,10 +139,11 @@ pub struct App {
     pub user_config: UserConfig,
 
     // === Lifecycle ===
-    /// Whether the TUI should request daemon shutdown on exit.
+    /// Whether quitting stops the daemon.
     pub stop_on_exit: bool,
-    /// Whether the app should quit.
-    pub should_quit: bool,
+    /// Set once the user quits. The event loop ends, and the caller acts on it after the
+    /// terminal is restored.
+    pub quit: Option<QuitAction>,
     /// Transient status message with expiration.
     pub transient_message: Option<TransientMessage>,
     /// Whether to show help overlay.
@@ -225,7 +235,7 @@ impl App {
             animation_tick: 0,
             user_config,
             stop_on_exit: false,
-            should_quit: false,
+            quit: None,
             transient_message: None,
             show_help: false,
             log_loading: false,
@@ -502,12 +512,13 @@ impl App {
                 connected = self.is_connected(),
                 "quit event received"
             );
-            if self.stop_on_exit {
-                tracing::debug!("requesting daemon shutdown because stop_on_exit is enabled");
-                self.send_command(ClientCommand::Shutdown);
-            }
-            self.should_quit = true;
-            tracing::debug!("TUI marked for exit");
+            let action = if self.stop_on_exit {
+                QuitAction::StopDaemon
+            } else {
+                QuitAction::Detach
+            };
+            self.quit = Some(action);
+            tracing::debug!(?action, "TUI marked for exit");
             return;
         }
 
@@ -694,8 +705,11 @@ impl App {
         }
     }
 
-    /// Run the TUI event loop.
-    pub fn run(&mut self) -> Result<(), TuiError> {
+    /// Run the TUI event loop until the user quits, and return what to do with the daemon.
+    ///
+    /// The daemon is never stopped from inside the TUI. A request queued on the way out would
+    /// race the process exit, and its failure could not be reported once the terminal is gone.
+    pub fn run(&mut self) -> Result<QuitAction, TuiError> {
         tracing::debug!("setting up terminal for TUI");
         let mut terminal = setup_terminal()?;
 
@@ -711,10 +725,15 @@ impl App {
     fn event_loop(
         &mut self,
         terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    ) -> Result<(), TuiError> {
+    ) -> Result<QuitAction, TuiError> {
         let tick_rate = Duration::from_millis(100);
 
-        while !self.should_quit {
+        loop {
+            if let Some(action) = self.quit {
+                tracing::debug!(connected = self.is_connected(), "TUI event loop finished");
+                return Ok(action);
+            }
+
             // Poll daemon for updates
             self.poll_daemon();
 
@@ -729,9 +748,6 @@ impl App {
                 self.handle_event(event);
             }
         }
-
-        tracing::debug!(connected = self.is_connected(), "TUI event loop finished");
-        Ok(())
     }
 }
 
@@ -773,7 +789,7 @@ mod tests {
             "test.toml".to_string(),
         );
         assert_eq!(app.style, TuiStyle::Full);
-        assert!(!app.should_quit);
+        assert_eq!(app.quit, None);
         assert!(!app.stop_on_exit);
         assert_eq!(app.input_mode, InputMode::Normal);
     }
@@ -853,16 +869,36 @@ mod tests {
         );
     }
 
+    /// Quitting decides what happens to the daemon, but never contacts it from inside the
+    /// TUI. A key and flag mapped to the wrong action would stop a daemon the user meant to
+    /// keep, or keep one they meant to stop.
     #[test]
-    fn test_quit_without_stop_on_exit_does_not_send_shutdown() {
-        let mut app = App::default();
+    fn test_quit_action_follows_stop_on_exit() {
+        let quit_keys = [
+            crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('q')),
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('c'),
+                crossterm::event::KeyModifiers::CONTROL,
+            ),
+        ];
 
-        app.handle_event(Event::Key(crossterm::event::KeyEvent::from(
-            crossterm::event::KeyCode::Char('q'),
-        )));
+        for key in quit_keys {
+            for (stop_on_exit, expected) in
+                [(false, QuitAction::Detach), (true, QuitAction::StopDaemon)]
+            {
+                let mut app = App::default();
+                app.stop_on_exit = stop_on_exit;
 
-        assert!(app.should_quit);
-        assert!(app.transient_message.is_none());
+                app.handle_event(Event::Key(key));
+
+                assert_eq!(
+                    app.quit,
+                    Some(expected),
+                    "{key:?}, stop_on_exit={stop_on_exit}"
+                );
+                assert!(app.transient_message.is_none());
+            }
+        }
     }
 
     /// A filter or search regex can contain `q`. Treating it as quit makes the TUI exit
@@ -877,28 +913,12 @@ mod tests {
                 crossterm::event::KeyCode::Char('q'),
             )));
 
-            assert!(!app.should_quit, "q quit the TUI in {mode:?} mode");
+            assert_eq!(app.quit, None, "q quit the TUI in {mode:?} mode");
             let typed = match mode {
                 InputMode::Filter => &app.filter_input,
                 _ => &app.search_input,
             };
             assert_eq!(typed, "q", "q was not typed in {mode:?} mode");
         }
-    }
-
-    #[test]
-    fn test_quit_with_stop_on_exit_attempts_shutdown() {
-        let mut app = App::default();
-        app.stop_on_exit = true;
-
-        app.handle_event(Event::Key(crossterm::event::KeyEvent::from(
-            crossterm::event::KeyCode::Char('q'),
-        )));
-
-        assert!(app.should_quit);
-        assert_eq!(
-            app.transient_message.as_ref().map(|m| m.text.as_str()),
-            Some("Not connected to daemon")
-        );
     }
 }

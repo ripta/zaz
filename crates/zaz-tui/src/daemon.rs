@@ -20,8 +20,6 @@ pub enum ClientCommand {
     RestartProcess { group: String, process: String },
     /// Restart all groups.
     RestartAll,
-    /// Shutdown the daemon.
-    Shutdown,
     /// Subscribe to logs for a process.
     SubscribeLogs(String),
     /// Unsubscribe from logs for a process.
@@ -114,7 +112,6 @@ fn command_name(cmd: &ClientCommand) -> &'static str {
         ClientCommand::RestartGroup(_) => "RestartGroup",
         ClientCommand::RestartProcess { .. } => "RestartProcess",
         ClientCommand::RestartAll => "RestartAll",
-        ClientCommand::Shutdown => "Shutdown",
         ClientCommand::SubscribeLogs(_) => "SubscribeLogs",
         ClientCommand::UnsubscribeLogs(_) => "UnsubscribeLogs",
         ClientCommand::RefreshStatus => "Status",
@@ -218,11 +215,6 @@ impl DaemonConnection {
     /// Request restart of all groups.
     pub fn restart_all(&self) -> Result<(), TuiError> {
         self.send_command(ClientCommand::RestartAll)
-    }
-
-    /// Request daemon shutdown.
-    pub fn shutdown(&self) -> Result<(), TuiError> {
-        self.send_command(ClientCommand::Shutdown)
     }
 
     /// Try to receive a page fetch result without blocking.
@@ -479,7 +471,6 @@ async fn handle_command(
             project: None,
         },
         ClientCommand::RestartAll => ApiRequest::RestartAll,
-        ClientCommand::Shutdown => ApiRequest::Shutdown,
         ClientCommand::RefreshStatus => ApiRequest::Status,
         ClientCommand::SubscribeLogs(name) => ApiRequest::SubscribeLogs { name },
         ClientCommand::UnsubscribeLogs(_) => {
@@ -556,7 +547,6 @@ mod tests {
         // Just ensure the enum variants compile
         let _ = ClientCommand::RestartGroup("test".to_string());
         let _ = ClientCommand::RestartAll;
-        let _ = ClientCommand::Shutdown;
         let _ = ClientCommand::RefreshStatus;
     }
 
@@ -585,7 +575,6 @@ mod tests {
     #[test]
     fn test_command_name_labels_requests() {
         assert_eq!(command_name(&ClientCommand::RefreshStatus), "Status");
-        assert_eq!(command_name(&ClientCommand::Shutdown), "Shutdown");
         assert_eq!(
             command_name(&ClientCommand::FetchPage {
                 name: "*".to_string(),
