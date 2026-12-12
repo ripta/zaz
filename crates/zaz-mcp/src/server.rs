@@ -78,6 +78,7 @@ impl ZazMcpServer {
     /// Return the current state of the zaz daemon: groups, processes, watched files.
     #[tool(
         name = "zaz_status",
+        annotations(read_only_hint = true),
         description = "Get the current state of the zaz daemon, including all groups, their processes (tasks and services), PIDs, and recent file-change activity. Use this to answer 'is the daemon running?' and 'is process X up?'. Every time is an RFC 3339 UTC string beside an age in milliseconds, and every age is as of the report's `now`, so an age you read earlier is stale. A group has no time of its own: its freshness is its processes' times. A process shows the start of its current or latest run beside the finish, exit code, and duration of its last finished run. A reload keeps that finished run, so a process with `last_finish_carried` set can describe its previous definition, even when the run finished after the rebuild. That result is stale until the process finishes a new run. All times reset when the daemon restarts, and `daemon_started_at` shows when it did. A workspace has no top-level `daemon_started_at`: its `members` list gives each member's own start, and a member has null when it failed to attach or collided, never replied, or is too old to report one. A time is null when unknown."
     )]
     async fn zaz_status(&self) -> Result<Json<StatusReport>, ErrorData> {
@@ -92,6 +93,7 @@ impl ZazMcpServer {
     /// Slim listing of groups and their high-level status.
     #[tool(
         name = "zaz_list_groups",
+        annotations(read_only_hint = true),
         description = "List the configured groups and their high-level status. Lighter than zaz_status; use this when you only need to know which groups exist and whether they are running."
     )]
     async fn zaz_list_groups(&self) -> Result<Json<GroupsReport>, ErrorData> {
@@ -104,6 +106,7 @@ impl ZazMcpServer {
     /// Paginated, optionally-filtered log query.
     #[tool(
         name = "zaz_logs",
+        annotations(read_only_hint = true),
         description = "Read captured log output for a process. `name` is the process name (e.g. \"server\"); use \"*\" or omit to query across all processes. Supports pagination (`offset`, `limit`) and case-insensitive substring search. Against a workspace supervisor, set `project` to select the member; a query is always scoped to one member."
     )]
     async fn zaz_logs(
@@ -125,6 +128,7 @@ impl ZazMcpServer {
     /// Key names the running config loaded into each environment.
     #[tool(
         name = "zaz_env",
+        annotations(read_only_hint = true),
         description = "Report which environment variable names the running config loaded for each group, task, and service, and which source each came from: an env_file, an env_command, or an inline env table. Also lists the names a source unset, the sources that produced no keys at all, the inherited names the base environment dropped, and the last source-refresh failure. Values are never returned, but the error of a failed source can carry that command's stderr. This describes the running config, so an edit that has not been reloaded is not in it; use zaz_config for the sources as written on disk. Use it to answer 'is FOO set for process X, and from where?' and 'did direnv load anything?'. Against a workspace supervisor, set `project` to select the member. Set `group` to narrow to one group."
     )]
     async fn zaz_env(
@@ -151,6 +155,7 @@ impl ZazMcpServer {
     /// Return the parsed project configuration from disk.
     #[tool(
         name = "zaz_config",
+        annotations(read_only_hint = true),
         description = "Return the parsed zaz project configuration: groups, file patterns, task and service commands, and global settings. Use this to understand how the project is wired up before diagnosing why something isn't restarting."
     )]
     async fn zaz_config(&self) -> Result<Json<ConfigReport>, ErrorData> {
@@ -167,7 +172,8 @@ impl ZazMcpServer {
     /// Restart every process in a single group.
     #[tool(
         name = "zaz_restart_group",
-        description = "Restart all tasks and services in the named group. Reversible: equivalent to a file-change-triggered restart. Use after editing code that the group watches when you want to skip the file event and restart immediately. Against a workspace supervisor, set `project` to select the member."
+        annotations(read_only_hint = false, destructive_hint = true),
+        description = "Restart all tasks and services in the named group. Running processes are killed and started fresh, the same as a file-change-triggered restart. Use after editing code that the group watches when you want to skip the file event and restart immediately. Against a workspace supervisor, set `project` to select the member."
     )]
     async fn zaz_restart_group(
         &self,
@@ -182,7 +188,8 @@ impl ZazMcpServer {
     /// Restart a single task or daemon within a group.
     #[tool(
         name = "zaz_restart_process",
-        description = "Restart a single process inside a group. `group` is the group name and `process` is the task or service `name` field as declared in the config. Reversible: starts a fresh instance the same way a file change would. Against a workspace supervisor, set `project` to select the member."
+        annotations(read_only_hint = false, destructive_hint = true),
+        description = "Restart a single process inside a group. `group` is the group name and `process` is the task or service `name` field as declared in the config. Kills the running instance and starts a fresh one the same way a file change would. Against a workspace supervisor, set `project` to select the member."
     )]
     async fn zaz_restart_process(
         &self,
@@ -202,7 +209,8 @@ impl ZazMcpServer {
     /// Restart every group managed by the daemon.
     #[tool(
         name = "zaz_restart_all",
-        description = "Restart every configured group, respecting `depends_on` ordering. Reversible. Use sparingly; prefer `zaz_restart_group` when the change is scoped to one group."
+        annotations(read_only_hint = false, destructive_hint = true),
+        description = "Restart every configured group, respecting `depends_on` ordering. Every running process is killed and started fresh. Use sparingly; prefer `zaz_restart_group` when the change is scoped to one group."
     )]
     async fn zaz_restart_all(&self) -> Result<Json<MutationReport>, ErrorData> {
         let message = client::restart_all(&self.socket_path)
@@ -214,6 +222,7 @@ impl ZazMcpServer {
     /// Reload the project config from disk and apply additions, removals, and modifications.
     #[tool(
         name = "zaz_reload_config",
+        annotations(read_only_hint = false, destructive_hint = true),
         description = "Re-read `zaz.toml`/`zaz.json` from disk. Added groups start, removed groups stop, and modified groups restart. The response message summarises counts; on parse or validation failure the daemon's error message is surfaced verbatim."
     )]
     async fn zaz_reload_config(&self) -> Result<Json<MutationReport>, ErrorData> {
@@ -454,6 +463,53 @@ mod tests {
             assert!(names.contains(&expected), "missing {expected} in {names:?}");
         }
         assert_eq!(names.len(), 9, "expected exactly nine tools, got {names:?}");
+    }
+
+    /// Clients such as Claude Code's plan mode run a tool without asking only when it declares
+    /// itself read-only. A tool that loses its hint prompts again, and a mutating tool that
+    /// claims read-only would run unasked.
+    #[test]
+    fn tool_annotations_mark_read_only_and_destructive_tools() {
+        let router = ZazMcpServer::tool_router();
+        let tools = router.list_all();
+
+        let expected = [
+            ("zaz_status", true, None),
+            ("zaz_list_groups", true, None),
+            ("zaz_logs", true, None),
+            ("zaz_env", true, None),
+            ("zaz_config", true, None),
+            ("zaz_restart_group", false, Some(true)),
+            ("zaz_restart_process", false, Some(true)),
+            ("zaz_restart_all", false, Some(true)),
+            ("zaz_reload_config", false, Some(true)),
+        ];
+        assert_eq!(
+            tools.len(),
+            expected.len(),
+            "a new tool needs an entry here"
+        );
+
+        for (name, read_only, destructive) in expected {
+            let tool = tools
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            let annotations = tool
+                .annotations
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name} carries no annotations"));
+
+            assert_eq!(
+                annotations.read_only_hint,
+                Some(read_only),
+                "{name} readOnlyHint"
+            );
+            assert_eq!(
+                annotations.destructive_hint, destructive,
+                "{name} destructiveHint"
+            );
+        }
     }
 
     #[test]
