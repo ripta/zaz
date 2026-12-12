@@ -5,6 +5,8 @@
 //! `schemars` derives stay contained here.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::time::{Duration, UNIX_EPOCH};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -22,10 +24,32 @@ use zaz_daemon::{
 pub struct StatusReport {
     /// Overall lifecycle state of the daemon.
     pub daemon_status: DaemonStatusReport,
+    /// The current time as the `zaz mcp` process read it right after the daemon replied, as an
+    /// RFC 3339 UTC string with milliseconds. Every `*_age_ms` field in this report counts from
+    /// this moment. It is `null` only when the time cannot be formatted.
+    #[schemars(extend("format" = "date-time"))]
+    pub now: Option<String>,
     /// Number of files currently being watched.
     pub watched_files: usize,
-    /// Unix milliseconds of the most recent file-change event, if any.
+    /// Unix milliseconds of the most recent file-change event, if any. It is the same moment as
+    /// `last_change_at`.
     pub last_change_ms: Option<u64>,
+    /// The most recent file-change event, as an RFC 3339 UTC string with milliseconds. It is the
+    /// same moment as `last_change_ms`. It is `null` when no change was seen, or when the daemon
+    /// predates this field.
+    #[schemars(extend("format" = "date-time"))]
+    pub last_change_at: Option<String>,
+    /// Milliseconds from `last_change_at` to `now`, never negative. It is `null` when
+    /// `last_change_at` is.
+    pub last_change_age_ms: Option<u64>,
+    /// When the daemon process started, as an RFC 3339 UTC string with milliseconds. Every time
+    /// in this report resets when the daemon restarts, so a start later than a result explains
+    /// why that result is gone. It is `null` when unknown, and always `null` for a workspace.
+    #[schemars(extend("format" = "date-time"))]
+    pub daemon_started_at: Option<String>,
+    /// Milliseconds from `daemon_started_at` to `now`, never negative. It is `null` when
+    /// `daemon_started_at` is.
+    pub daemon_started_age_ms: Option<u64>,
     /// All configured groups in declaration order.
     pub groups: Vec<GroupReport>,
     /// Why the daemon's first load failed, when it did. The daemon is `starting` with nothing
@@ -102,8 +126,34 @@ pub struct ProcessReport {
     pub kind: ProcessKind,
     pub status: ProcessStatusReport,
     pub pid: Option<u32>,
+    /// Exit code of the last finished run. It is `null` until a run finishes.
     pub exit_code: Option<i32>,
+    /// How long the last finished run took, counting only time the machine was awake. A run
+    /// that spanned a sleep reports less than `last_finished_at` minus `last_started_at`.
     pub duration_ms: Option<u64>,
+    /// When the process last started, as an RFC 3339 UTC string with milliseconds. A service
+    /// reports its spawn, not the moment it became ready. A running process shows its current
+    /// start here, beside the finish of its previous run. It is `null` when it never started.
+    #[schemars(extend("format" = "date-time"))]
+    pub last_started_at: Option<String>,
+    /// Milliseconds from `last_started_at` to `now`, never negative. It is `null` when
+    /// `last_started_at` is.
+    pub last_started_age_ms: Option<u64>,
+    /// When the process last finished, as an RFC 3339 UTC string with milliseconds. It belongs
+    /// to the same run as `exit_code` and `duration_ms`. A running process keeps the finish of
+    /// its previous run. It is `null` when no run has finished.
+    #[schemars(extend("format" = "date-time"))]
+    pub last_finished_at: Option<String>,
+    /// Milliseconds from `last_finished_at` to `now`, never negative. It is `null` when
+    /// `last_finished_at` is.
+    pub last_finished_age_ms: Option<u64>,
+    /// Whether the last finished run started before the process's current definition was built.
+    /// A config reload rebuilds a group and carries each process's last finished run across, so
+    /// the finish, `exit_code`, and `duration_ms` can describe the previous definition. The
+    /// marker also covers a run that finished after the rebuild but started before it. It clears
+    /// when a run that started after the rebuild finishes.
+    #[serde(default)]
+    pub last_finish_carried: bool,
 }
 
 /// Whether a process is a task (run-to-completion) or a service (long-running).
@@ -482,13 +532,59 @@ pub enum SignalReport {
     Sigusr2,
 }
 
-impl From<&DaemonState> for StatusReport {
-    fn from(state: &DaemonState) -> Self {
+/// The first epoch-millisecond count that RFC 3339 cannot write with a four-digit year.
+const FIRST_UNFORMATTABLE_MS: u64 = 253_402_300_800_000;
+
+/// Formats a time as RFC 3339 UTC with milliseconds, or `None` when it has no such form.
+///
+/// `humantime`'s `Display` returns an error from year 10000, which makes `to_string` panic.
+/// Checking the range first and formatting through `write!` keeps a wild time from taking down
+/// the reply.
+fn rfc3339(time: EpochMillis) -> Option<String> {
+    if time.as_millis() >= FIRST_UNFORMATTABLE_MS {
+        return None;
+    }
+
+    let system_time = UNIX_EPOCH.checked_add(Duration::from_millis(time.as_millis()))?;
+    let mut out = String::new();
+    write!(out, "{}", humantime::format_rfc3339_millis(system_time)).ok()?;
+
+    Some(out)
+}
+
+/// A time as its RFC 3339 string and its age at `now`.
+///
+/// An age exists only beside its time, so a time that cannot be formatted reports neither.
+fn stamp(time: Option<EpochMillis>, now: EpochMillis) -> (Option<String>, Option<u64>) {
+    match time.and_then(|t| rfc3339(t).map(|text| (text, t.age_ms_at(now)))) {
+        Some((text, age)) => (Some(text), Some(age)),
+        None => (None, None),
+    }
+}
+
+impl StatusReport {
+    /// Builds the report from a daemon state, with every age counted from `now`.
+    ///
+    /// The caller stamps `now` after it read the state, so a state taken from a busy daemon's
+    /// snapshot still ages by the time since the snapshot.
+    pub fn from_state(state: &DaemonState, now: EpochMillis) -> Self {
+        let (last_change_at, last_change_age_ms) = stamp(state.last_change, now);
+        let (daemon_started_at, daemon_started_age_ms) = stamp(state.daemon_started_at, now);
+
         Self {
             daemon_status: state.status.into(),
+            now: rfc3339(now),
             watched_files: state.watched_files,
             last_change_ms: state.last_change.map(EpochMillis::as_millis),
-            groups: state.groups.values().map(GroupReport::from).collect(),
+            last_change_at,
+            last_change_age_ms,
+            daemon_started_at,
+            daemon_started_age_ms,
+            groups: state
+                .groups
+                .values()
+                .map(|group| GroupReport::from_state(group, now))
+                .collect(),
             load_error: state.load_error.as_ref().map(LoadErrorReport::from),
             env_refresh_error: state.env_refresh_error.as_ref().map(LoadErrorReport::from),
             member_refresh_errors: state
@@ -616,20 +712,20 @@ impl From<DaemonStatus> for DaemonStatusReport {
     }
 }
 
-impl From<&GroupState> for GroupReport {
-    fn from(group: &GroupState) -> Self {
+impl GroupReport {
+    fn from_state(group: &GroupState, now: EpochMillis) -> Self {
         let mut processes = Vec::with_capacity(group.tasks.len() + group.services.len());
         processes.extend(
             group
                 .tasks
                 .iter()
-                .map(|p| ProcessReport::from_state(p, ProcessKind::Task)),
+                .map(|p| ProcessReport::from_state(p, ProcessKind::Task, now)),
         );
         processes.extend(
             group
                 .services
                 .iter()
-                .map(|p| ProcessReport::from_state(p, ProcessKind::Service)),
+                .map(|p| ProcessReport::from_state(p, ProcessKind::Service, now)),
         );
         Self {
             name: group.name.clone(),
@@ -640,7 +736,10 @@ impl From<&GroupState> for GroupReport {
 }
 
 impl ProcessReport {
-    fn from_state(state: &ProcessState, kind: ProcessKind) -> Self {
+    fn from_state(state: &ProcessState, kind: ProcessKind, now: EpochMillis) -> Self {
+        let (last_started_at, last_started_age_ms) = stamp(state.last_started_at, now);
+        let (last_finished_at, last_finished_age_ms) = stamp(state.last_finished_at, now);
+
         Self {
             name: state.name.clone(),
             kind,
@@ -648,6 +747,11 @@ impl ProcessReport {
             pid: state.pid,
             exit_code: state.exit_code,
             duration_ms: state.duration_ms,
+            last_started_at,
+            last_started_age_ms,
+            last_finished_at,
+            last_finished_age_ms,
+            last_finish_carried: state.last_finish_carried,
         }
     }
 }
@@ -862,6 +966,8 @@ mod tests {
     use zaz_config::TaskCommand;
     use zaz_daemon::MemberError;
 
+    const NOW: EpochMillis = EpochMillis::from_millis(1_700_000_005_000);
+
     fn sample_state() -> DaemonState {
         let mut groups = IndexMap::new();
         groups.insert(
@@ -892,8 +998,207 @@ mod tests {
             groups,
             watched_files: 17,
             last_change: Some(EpochMillis::from_millis(1_700_000_000_000)),
+            daemon_started_at: Some(EpochMillis::from_millis(1_699_999_000_000)),
             ..Default::default()
         }
+    }
+
+    fn timed_task(started: Option<u64>, finished: Option<u64>, carried: bool) -> ProcessState {
+        ProcessState {
+            name: "test".to_string(),
+            status: ProcessStatus::Success,
+            exit_code: Some(0),
+            duration_ms: Some(120),
+            last_started_at: started.map(EpochMillis::from_millis),
+            last_finished_at: finished.map(EpochMillis::from_millis),
+            last_finish_carried: carried,
+            ..Default::default()
+        }
+    }
+
+    fn state_with_task(task: ProcessState) -> DaemonState {
+        let mut groups = IndexMap::new();
+        groups.insert(
+            "app".to_string(),
+            GroupState {
+                name: "app".to_string(),
+                status: GroupStatus::Ready,
+                tasks: vec![task],
+                services: vec![],
+            },
+        );
+
+        DaemonState {
+            status: DaemonStatus::Running,
+            groups,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rfc3339_covers_the_boundaries_without_panicking() {
+        assert_eq!(
+            rfc3339(EpochMillis::from_millis(0)).as_deref(),
+            Some("1970-01-01T00:00:00.000Z")
+        );
+        assert_eq!(
+            rfc3339(EpochMillis::from_millis(1_700_000_000_123)).as_deref(),
+            Some("2023-11-14T22:13:20.123Z")
+        );
+        assert_eq!(
+            rfc3339(EpochMillis::from_millis(253_402_300_799_999)).as_deref(),
+            Some("9999-12-31T23:59:59.999Z")
+        );
+        assert_eq!(rfc3339(EpochMillis::from_millis(253_402_300_800_000)), None);
+        assert_eq!(rfc3339(EpochMillis::from_millis(u64::MAX)), None);
+    }
+
+    #[test]
+    fn a_report_fixes_every_time_and_age_from_the_given_now() {
+        let task = timed_task(Some(1_700_000_001_000), Some(1_700_000_003_500), false);
+        let report = StatusReport::from_state(&state_with_task(task), NOW);
+
+        assert_eq!(report.now.as_deref(), Some("2023-11-14T22:13:25.000Z"));
+
+        let process = &report.groups[0].processes[0];
+        assert_eq!(
+            process.last_started_at.as_deref(),
+            Some("2023-11-14T22:13:21.000Z")
+        );
+        assert_eq!(process.last_started_age_ms, Some(4_000));
+        assert_eq!(
+            process.last_finished_at.as_deref(),
+            Some("2023-11-14T22:13:23.500Z")
+        );
+        assert_eq!(process.last_finished_age_ms, Some(1_500));
+        assert!(!process.last_finish_carried);
+    }
+
+    #[test]
+    fn the_file_change_time_is_reported_beside_the_unchanged_epoch_field() {
+        let report = StatusReport::from_state(&sample_state(), NOW);
+
+        assert_eq!(report.last_change_ms, Some(1_700_000_000_000));
+        assert_eq!(
+            report.last_change_at.as_deref(),
+            Some("2023-11-14T22:13:20.000Z")
+        );
+        assert_eq!(report.last_change_age_ms, Some(5_000));
+        assert_eq!(report.daemon_started_age_ms, Some(1_005_000));
+    }
+
+    #[test]
+    fn a_busy_snapshot_ages_from_the_clients_now() {
+        let task = timed_task(Some(1_700_000_000_000), Some(1_700_000_001_000), false);
+        let state = state_with_task(task);
+
+        let when_taken =
+            StatusReport::from_state(&state, EpochMillis::from_millis(1_700_000_002_000));
+        let when_read =
+            StatusReport::from_state(&state, EpochMillis::from_millis(1_700_000_007_000));
+
+        assert_eq!(
+            when_taken.groups[0].processes[0].last_finished_age_ms,
+            Some(1_000)
+        );
+        assert_eq!(
+            when_read.groups[0].processes[0].last_finished_age_ms,
+            Some(6_000)
+        );
+    }
+
+    #[test]
+    fn a_time_later_than_now_clamps_its_age_to_zero() {
+        let task = timed_task(Some(1_700_000_100_000), Some(1_700_000_100_001), false);
+        let mut state = state_with_task(task);
+        state.daemon_started_at = Some(EpochMillis::from_millis(1_700_000_100_002));
+
+        let report = StatusReport::from_state(&state, NOW);
+
+        let process = &report.groups[0].processes[0];
+        assert_eq!(process.last_started_age_ms, Some(0));
+        assert_eq!(process.last_finished_age_ms, Some(0));
+        assert_eq!(report.daemon_started_age_ms, Some(0));
+        assert!(process.last_started_at.is_some());
+    }
+
+    #[test]
+    fn a_time_that_cannot_be_formatted_is_unknown_and_has_no_age() {
+        let task = timed_task(Some(u64::MAX), Some(253_402_300_800_000), false);
+        let mut state = state_with_task(task);
+        state.last_change = Some(EpochMillis::from_millis(u64::MAX));
+
+        let report = StatusReport::from_state(&state, NOW);
+
+        let process = &report.groups[0].processes[0];
+        assert_eq!(process.last_started_at, None);
+        assert_eq!(process.last_started_age_ms, None);
+        assert_eq!(process.last_finished_at, None);
+        assert_eq!(process.last_finished_age_ms, None);
+        assert_eq!(report.last_change_at, None);
+        assert_eq!(report.last_change_age_ms, None);
+        assert_eq!(report.last_change_ms, Some(u64::MAX));
+
+        let far_future =
+            StatusReport::from_state(&sample_state(), EpochMillis::from_millis(u64::MAX));
+        assert_eq!(far_future.now, None);
+        assert_eq!(
+            far_future.last_change_at.as_deref(),
+            Some("2023-11-14T22:13:20.000Z")
+        );
+    }
+
+    #[test]
+    fn a_state_from_an_older_daemon_reports_null_times_that_are_still_keys() {
+        let older = r#"{"status":"running","groups":{"app":{"name":"app","status":"ready","tasks":[{"name":"test","status":"success","pid":null,"exit_code":0,"duration_ms":120}],"services":[]}},"watched_files":0,"last_change":null}"#;
+        let state: DaemonState = serde_json::from_str(older).unwrap();
+
+        let value = serde_json::to_value(StatusReport::from_state(&state, NOW)).unwrap();
+
+        for key in [
+            "last_change_at",
+            "last_change_age_ms",
+            "daemon_started_at",
+            "daemon_started_age_ms",
+        ] {
+            assert!(value[key].is_null(), "{key} must be a present null");
+            assert!(value.get(key).is_some(), "{key} must be serialized");
+        }
+
+        let process = &value["groups"][0]["processes"][0];
+        for key in [
+            "last_started_at",
+            "last_started_age_ms",
+            "last_finished_at",
+            "last_finished_age_ms",
+        ] {
+            assert!(process[key].is_null(), "{key} must be a present null");
+            assert!(process.get(key).is_some(), "{key} must be serialized");
+        }
+        assert_eq!(process["last_finish_carried"], false);
+        assert_eq!(value["now"], "2023-11-14T22:13:25.000Z");
+    }
+
+    #[test]
+    fn a_workspace_report_has_a_null_daemon_start() {
+        let state = DaemonState {
+            status: DaemonStatus::Running,
+            daemon_started_at: None,
+            ..Default::default()
+        };
+
+        let report = StatusReport::from_state(&state, NOW);
+
+        assert_eq!(report.daemon_started_at, None);
+        assert_eq!(report.daemon_started_age_ms, None);
+    }
+
+    #[test]
+    fn the_carried_marker_passes_through() {
+        let task = timed_task(Some(1_700_000_001_000), Some(1_700_000_003_500), true);
+        let report = StatusReport::from_state(&state_with_task(task), NOW);
+
+        assert!(report.groups[0].processes[0].last_finish_carried);
     }
 
     #[test]
@@ -906,7 +1211,7 @@ mod tests {
             ..Default::default()
         };
 
-        let report = StatusReport::from(&state);
+        let report = StatusReport::from_state(&state, NOW);
 
         assert!(matches!(report.daemon_status, DaemonStatusReport::Starting));
         let error = report.load_error.expect("the load error is reported");
@@ -932,7 +1237,7 @@ mod tests {
             ..Default::default()
         };
 
-        let report = StatusReport::from(&state);
+        let report = StatusReport::from_state(&state, NOW);
 
         assert!(report.env_refresh_error.is_some());
         assert_eq!(report.member_refresh_errors.len(), 2);
@@ -949,7 +1254,7 @@ mod tests {
             ..Default::default()
         };
 
-        let report = StatusReport::from(&state);
+        let report = StatusReport::from_state(&state, NOW);
 
         assert_eq!(report.member_errors.len(), 1);
         assert_eq!(report.member_errors[0].member, "/repo/web/zaz.toml");
@@ -971,7 +1276,7 @@ mod tests {
 
     #[test]
     fn status_report_flattens_tasks_and_services() {
-        let report: StatusReport = StatusReport::from(&sample_state());
+        let report: StatusReport = StatusReport::from_state(&sample_state(), NOW);
         assert!(matches!(report.daemon_status, DaemonStatusReport::Running));
         assert_eq!(report.watched_files, 17);
         assert_eq!(report.last_change_ms, Some(1_700_000_000_000));

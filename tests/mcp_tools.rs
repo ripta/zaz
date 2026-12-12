@@ -184,6 +184,11 @@ fn mcp_zaz_status_against_running_daemon() {
         group_names.contains(&"backend"),
         "expected `backend` in groups, got {group_names:?}"
     );
+    assert!(report.now.is_some(), "the report carries the client's now");
+    assert!(
+        report.daemon_started_at.is_some() && report.daemon_started_age_ms.is_some(),
+        "a single daemon reports its start end to end"
+    );
 }
 
 #[test]
