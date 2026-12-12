@@ -4673,12 +4673,13 @@ mod tests {
     async fn test_service_action_completion_leaves_every_task_untouched() {
         let groups = vec![test_group("mygroup", &["task1", "task2"])];
         let mut engine = create_test_engine(groups);
+        let status_before = engine.groups.get("mygroup").unwrap().state.status;
 
         for task_id in [SERVICE_START_TASK_ID, SERVICE_RESTART_TASK_ID] {
             let completion = TaskCompletion {
                 task_id: task_id.to_string(),
                 group_name: "mygroup".to_string(),
-                task_name: String::new(),
+                task_name: "task1".to_string(),
                 success: true,
                 status: ProcessStatus::Success,
                 duration_ms: Some(7),
@@ -4692,6 +4693,7 @@ mod tests {
         engine.process_task_completions().await;
 
         let group = engine.groups.get("mygroup").unwrap();
+        assert_eq!(group.state.status, status_before);
         for task in &group.state.tasks {
             assert_ne!(task.status, ProcessStatus::Success, "{}", task.name);
             assert_eq!(task.duration_ms, None, "{}", task.name);
