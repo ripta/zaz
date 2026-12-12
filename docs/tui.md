@@ -146,7 +146,8 @@ re-enables lazy loading.
 | `?` | Open the help overlay |
 
 `q` only quits when no modifier is held; `Shift+q` (uppercase `Q`) is
-ignored. With `--stop-on-exit`, quitting also stops the connected daemon.
+ignored. While typing a filter or search, `q` is typed into the input, and
+only `Ctrl+C` quits. With `--stop-on-exit`, quitting also stops the connected daemon.
 
 ## Esc behavior
 

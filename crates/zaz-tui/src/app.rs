@@ -496,8 +496,7 @@ impl App {
             return;
         }
 
-        // Handle quit regardless of mode
-        if events::is_quit(&event) {
+        if events::is_quit(&event, self.input_mode) {
             tracing::debug!(
                 stop_on_exit = self.stop_on_exit,
                 connected = self.is_connected(),
@@ -864,6 +863,27 @@ mod tests {
 
         assert!(app.should_quit);
         assert!(app.transient_message.is_none());
+    }
+
+    /// A filter or search regex can contain `q`. Treating it as quit makes the TUI exit
+    /// mid-typing, and drops the regex.
+    #[test]
+    fn test_q_is_typed_into_filter_and_search_input() {
+        for mode in [InputMode::Filter, InputMode::Search] {
+            let mut app = App::default();
+            app.input_mode = mode;
+
+            app.handle_event(Event::Key(crossterm::event::KeyEvent::from(
+                crossterm::event::KeyCode::Char('q'),
+            )));
+
+            assert!(!app.should_quit, "q quit the TUI in {mode:?} mode");
+            let typed = match mode {
+                InputMode::Filter => &app.filter_input,
+                _ => &app.search_input,
+            };
+            assert_eq!(typed, "q", "q was not typed in {mode:?} mode");
+        }
     }
 
     #[test]
