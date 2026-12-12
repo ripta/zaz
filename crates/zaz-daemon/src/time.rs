@@ -58,12 +58,6 @@ impl EpochMillis {
     }
 }
 
-impl fmt::Display for EpochMillis {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
 /// A source of wall-clock time.
 ///
 /// The engine reads one so a test can fix or step the time. A task's finish is stamped on a

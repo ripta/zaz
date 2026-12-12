@@ -4670,6 +4670,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_service_action_completion_leaves_every_task_untouched() {
+        let groups = vec![test_group("mygroup", &["task1", "task2"])];
+        let mut engine = create_test_engine(groups);
+
+        for task_id in [SERVICE_START_TASK_ID, SERVICE_RESTART_TASK_ID] {
+            let completion = TaskCompletion {
+                task_id: task_id.to_string(),
+                group_name: "mygroup".to_string(),
+                task_name: String::new(),
+                success: true,
+                status: ProcessStatus::Success,
+                duration_ms: Some(7),
+                exit_code: Some(0),
+                finished_at: EpochMillis::from_millis(99),
+                generation: 0,
+            };
+            engine.task_completion_tx.send(completion).await.unwrap();
+        }
+
+        engine.process_task_completions().await;
+
+        let group = engine.groups.get("mygroup").unwrap();
+        for task in &group.state.tasks {
+            assert_ne!(task.status, ProcessStatus::Success, "{}", task.name);
+            assert_eq!(task.duration_ms, None, "{}", task.name);
+            assert_eq!(task.exit_code, None, "{}", task.name);
+            assert_eq!(task.last_finished_at, None, "{}", task.name);
+        }
+    }
+
+    #[tokio::test]
     async fn test_process_completion_no_completions_is_noop() {
         let groups = vec![test_group("mygroup", &["task1"])];
         let mut engine = create_test_engine(groups);
