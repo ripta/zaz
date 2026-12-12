@@ -579,6 +579,33 @@ impl Drop for StartedWorkspace {
 }
 
 #[test]
+fn mcp_workspace_status_reports_each_members_start() {
+    let ws = StartedWorkspace::launch();
+
+    let response = call_tool(&ws.ws_socket, &ws.root, "zaz_status", json!({}));
+
+    assert_not_error(&response);
+    let report: StatusReport = parse_structured(&response);
+
+    let members: Vec<&str> = report.members.iter().map(|m| m.member.as_str()).collect();
+    assert_eq!(members, ["a", "b"]);
+    for member in &report.members {
+        assert!(
+            member.daemon_started_at.is_some() && member.daemon_started_age_ms.is_some(),
+            "member {} reports its start: {member:?}",
+            member.member
+        );
+    }
+
+    assert!(report.daemon_started_at.is_none());
+    assert!(report.daemon_started_age_ms.is_none());
+    assert!(
+        report.now.is_some(),
+        "the client stamps now after the merge"
+    );
+}
+
+#[test]
 fn mcp_workspace_restart_group_routes_qualified_name() {
     let ws = StartedWorkspace::launch();
 

@@ -25,7 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use zaz_daemon::{
     socket_path_for_config, ApiRequest, ApiResponse, Client, DaemonState, DaemonStatus,
-    EngineCommand, GroupState, GroupStatus, LoadError, MemberError, Server,
+    EngineCommand, GroupState, GroupStatus, LoadError, MemberError, MemberState, Server,
 };
 use zaz_process::LaunchHandle;
 
@@ -715,6 +715,11 @@ impl Supervisor {
     /// The aggregate is `Starting` while the boot attach runs and while any member is, so a
     /// launcher can wait on it. A member whose first load failed is not starting. It carries its
     /// error. A failed member is left out of the group keys and shows under its config path.
+    ///
+    /// Each member's groups move into the merged state whole, so process times stay as the
+    /// member recorded them. The merged state carries one `MemberState` per member, keyed as its
+    /// `MemberError` is, with the start the member reported. The supervisor stamps no time of its
+    /// own, so the top-level daemon start stays unset.
     async fn aggregate_status(&self) -> ApiResponse {
         let mut merged = DaemonState::default();
         let mut starting = self.booting;
@@ -751,6 +756,10 @@ impl Supervisor {
         for (member, probe) in self.members.iter().zip(probes.iter_mut()) {
             if let Some(failure) = &member.failure {
                 let path = member.config_path.display().to_string();
+                merged.members.push(MemberState {
+                    member: path.clone(),
+                    daemon_started_at: None,
+                });
                 merged.groups.insert(
                     path.clone(),
                     GroupState {
@@ -778,6 +787,10 @@ impl Supervisor {
                 Ok(ApiResponse::Status { state }) => {
                     merged.watched_files += state.watched_files;
                     merged.last_change = max_option(merged.last_change, state.last_change);
+                    merged.members.push(MemberState {
+                        member: member.token.clone(),
+                        daemon_started_at: state.daemon_started_at,
+                    });
 
                     if let Some(error) = state.load_error {
                         merged.groups.insert(
@@ -813,6 +826,10 @@ impl Supervisor {
                         Err(e) => e,
                         Ok(_) => "member daemon sent an unexpected reply".to_string(),
                     };
+                    merged.members.push(MemberState {
+                        member: member.token.clone(),
+                        daemon_started_at: None,
+                    });
                     let marker = GroupState {
                         name: member.token.clone(),
                         status: GroupStatus::Failed,
@@ -1355,6 +1372,7 @@ fn record_refresh_error(merged: &mut DaemonState, member: &str, error: LoadError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zaz_daemon::{EpochMillis, ProcessState, ProcessStatus};
 
     fn test_supervisor() -> Supervisor {
         Supervisor::new(PathBuf::from("/tmp/zaz-ws/.zaz/daemon.sock"), false)
@@ -1767,6 +1785,172 @@ mod tests {
             }
             other => panic!("expected Status, got {:?}", other),
         }
+    }
+
+    /// Binds a member socket that answers every request line with `reply`, one JSON line each.
+    fn answering_member(
+        dir: &Path,
+        token: &str,
+        reply: String,
+    ) -> (Member, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let socket = dir.join(format!("{token}.sock"));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let reply = reply.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut line = String::new();
+                    if BufReader::new(read).read_line(&mut line).await.is_ok() {
+                        let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let mut answering = member(token, &format!("/repo/{token}/zaz.toml"));
+        answering.socket_path = socket;
+
+        (answering, task)
+    }
+
+    fn status_reply(state: &DaemonState) -> String {
+        serde_json::to_string(&ApiResponse::Status {
+            state: state.clone(),
+        })
+        .unwrap()
+    }
+
+    fn timed_group(name: &str) -> GroupState {
+        GroupState {
+            name: name.to_string(),
+            status: GroupStatus::Ready,
+            tasks: vec![ProcessState {
+                name: "test".to_string(),
+                status: ProcessStatus::Success,
+                exit_code: Some(0),
+                duration_ms: Some(120),
+                last_started_at: Some(EpochMillis::from_millis(1_000)),
+                last_finished_at: Some(EpochMillis::from_millis(2_000)),
+                last_finish_carried: true,
+                ..Default::default()
+            }],
+            services: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn aggregate_status_passes_each_members_process_times_through_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut reply = DaemonState {
+            status: DaemonStatus::Running,
+            daemon_started_at: Some(EpochMillis::from_millis(500)),
+            ..Default::default()
+        };
+        reply.groups.insert("g".to_string(), timed_group("g"));
+
+        let (api, task) = answering_member(temp.path(), "api", status_reply(&reply));
+        let mut sup = test_supervisor();
+        sup.members.push(api);
+
+        let (response, _) = sup.handle_request(ApiRequest::Status).await;
+        task.abort();
+
+        let ApiResponse::Status { state } = response else {
+            panic!("expected Status");
+        };
+        let process = &state.groups["api/g"].tasks[0];
+        assert_eq!(
+            process.last_started_at,
+            Some(EpochMillis::from_millis(1_000))
+        );
+        assert_eq!(
+            process.last_finished_at,
+            Some(EpochMillis::from_millis(2_000))
+        );
+        assert!(process.last_finish_carried);
+        assert_eq!(process.duration_ms, Some(120));
+
+        assert_eq!(state.daemon_started_at, None);
+        let json = serde_json::to_value(&state).unwrap();
+        assert!(json.get("now").is_none());
+    }
+
+    #[tokio::test]
+    async fn aggregate_status_lists_every_member_with_its_daemon_start() {
+        let temp = tempfile::tempdir().unwrap();
+
+        let healthy = DaemonState {
+            status: DaemonStatus::Running,
+            daemon_started_at: Some(EpochMillis::from_millis(111)),
+            ..Default::default()
+        };
+        let (healthy, t1) = answering_member(temp.path(), "healthy", status_reply(&healthy));
+
+        // An older member sends state with no time fields at all.
+        let old = r#"{"type":"status","state":{"status":"running","groups":{},"watched_files":0,"last_change":null}}"#;
+        let (old, t2) = answering_member(temp.path(), "old", old.to_string());
+
+        let broken = DaemonState {
+            status: DaemonStatus::Starting,
+            daemon_started_at: Some(EpochMillis::from_millis(333)),
+            load_error: Some(LoadError::new("config_invalid", "bad config")),
+            ..Default::default()
+        };
+        let (broken, t3) = answering_member(temp.path(), "broken", status_reply(&broken));
+
+        let gone = member("gone", "/repo/gone/zaz.toml");
+
+        let mut collided = provisional("dup", "/repo/dup/zaz.toml");
+        collided.failure = Some(collision_error(
+            "dup",
+            Path::new("/repo/dup/zaz.toml"),
+            Path::new("/repo/healthy/zaz.toml"),
+        ));
+
+        let mut sup = test_supervisor();
+        sup.members.extend([healthy, old, broken, gone, collided]);
+
+        let (response, _) = sup.handle_request(ApiRequest::Status).await;
+        for task in [t1, t2, t3] {
+            task.abort();
+        }
+
+        let ApiResponse::Status { state } = response else {
+            panic!("expected Status");
+        };
+
+        let listed: Vec<_> = state
+            .members
+            .iter()
+            .map(|m| {
+                (
+                    m.member.as_str(),
+                    m.daemon_started_at.map(EpochMillis::as_millis),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("healthy", Some(111)),
+                ("old", None),
+                ("broken", Some(333)),
+                ("gone", None),
+                ("/repo/dup/zaz.toml", None),
+            ]
+        );
+
+        for error in &state.member_errors {
+            assert!(
+                state.members.iter().any(|m| m.member == error.member),
+                "{} has an error and no member record",
+                error.member
+            );
+        }
+        assert_eq!(state.daemon_started_at, None);
     }
 
     #[tokio::test]

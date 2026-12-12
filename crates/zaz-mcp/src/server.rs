@@ -78,7 +78,7 @@ impl ZazMcpServer {
     /// Return the current state of the zaz daemon: groups, processes, watched files.
     #[tool(
         name = "zaz_status",
-        description = "Get the current state of the zaz daemon, including all groups, their processes (tasks and services), PIDs, and recent file-change activity. Use this to answer 'is the daemon running?' and 'is process X up?'. Every time is an RFC 3339 UTC string beside an age in milliseconds, and every age is as of the report's `now`, so an age you read earlier is stale. A group has no time of its own: its freshness is its processes' times. A process shows the start of its current or latest run beside the finish, exit code, and duration of its last finished run. A reload keeps that finished run, so a process with `last_finish_carried` set can describe its previous definition, even when the run finished after the rebuild. That result is stale until the process finishes a new run. All times reset when the daemon restarts, and `daemon_started_at` shows when it did. A time is null when unknown."
+        description = "Get the current state of the zaz daemon, including all groups, their processes (tasks and services), PIDs, and recent file-change activity. Use this to answer 'is the daemon running?' and 'is process X up?'. Every time is an RFC 3339 UTC string beside an age in milliseconds, and every age is as of the report's `now`, so an age you read earlier is stale. A group has no time of its own: its freshness is its processes' times. A process shows the start of its current or latest run beside the finish, exit code, and duration of its last finished run. A reload keeps that finished run, so a process with `last_finish_carried` set can describe its previous definition, even when the run finished after the rebuild. That result is stale until the process finishes a new run. All times reset when the daemon restarts, and `daemon_started_at` shows when it did. A workspace has no top-level `daemon_started_at`: its `members` list gives each member's own start, and a member has null when it failed to attach or collided, never replied, or is too old to report one. A time is null when unknown."
     )]
     async fn zaz_status(&self) -> Result<Json<StatusReport>, ErrorData> {
         let state = client::fetch_status(&self.socket_path)
@@ -338,6 +338,7 @@ mod tests {
             "previous definition",
             "even when the run finished after the rebuild",
             "reset when the daemon restarts",
+            "`members` list gives each member's own start",
         ] {
             assert!(description.contains(phrase), "missing {phrase:?}");
         }
@@ -356,7 +357,13 @@ mod tests {
 
         let mut formatted = std::collections::BTreeSet::new();
         let mut absolute = std::collections::BTreeSet::new();
-        collect_time_properties(&schema, &mut formatted, &mut absolute);
+        let mut unformatted = Vec::new();
+        collect_time_properties(&schema, &mut formatted, &mut absolute, &mut unformatted);
+
+        assert!(
+            unformatted.is_empty(),
+            "time properties without `format: date-time`: {unformatted:?}"
+        );
 
         let expected: std::collections::BTreeSet<String> = [
             "now",
@@ -377,6 +384,7 @@ mod tests {
         value: &serde_json::Value,
         formatted: &mut std::collections::BTreeSet<String>,
         absolute: &mut std::collections::BTreeSet<String>,
+        unformatted: &mut Vec<String>,
     ) {
         match value {
             serde_json::Value::Object(map) => {
@@ -387,18 +395,20 @@ mod tests {
 
                             if prop.get("format").and_then(|f| f.as_str()) == Some("date-time") {
                                 formatted.insert(name.clone());
+                            } else {
+                                unformatted.push(name.clone());
                             }
                         }
                     }
                 }
 
                 for child in map.values() {
-                    collect_time_properties(child, formatted, absolute);
+                    collect_time_properties(child, formatted, absolute, unformatted);
                 }
             }
             serde_json::Value::Array(items) => {
                 for child in items {
-                    collect_time_properties(child, formatted, absolute);
+                    collect_time_properties(child, formatted, absolute, unformatted);
                 }
             }
             _ => {}

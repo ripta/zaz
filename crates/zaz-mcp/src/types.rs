@@ -44,7 +44,8 @@ pub struct StatusReport {
     pub last_change_age_ms: Option<u64>,
     /// When the daemon process started, as an RFC 3339 UTC string with milliseconds. Every time
     /// in this report resets when the daemon restarts, so a start later than a result explains
-    /// why that result is gone. It is `null` when unknown, and always `null` for a workspace.
+    /// why that result is gone. It is `null` when unknown, and always `null` for a workspace,
+    /// which reports each member's start in `members`.
     #[schemars(extend("format" = "date-time"))]
     pub daemon_started_at: Option<String>,
     /// Milliseconds from `daemon_started_at` to `now`, never negative. It is `null` when
@@ -67,6 +68,28 @@ pub struct StatusReport {
     /// Errors per workspace member, reported by a workspace supervisor.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub member_errors: Vec<MemberErrorReport>,
+    /// One record per workspace member, in member order, reported by a workspace supervisor. It
+    /// lists every member, including one that failed or is unreachable. A single daemon reports
+    /// none, and carries its own start in `daemon_started_at`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<MemberReport>,
+}
+
+/// When one workspace member's daemon started.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MemberReport {
+    /// The member's project token, or its config path when it failed to load, as in
+    /// `member_errors`.
+    pub member: String,
+    /// When the member's daemon process started, as an RFC 3339 UTC string with milliseconds.
+    /// Every time of that member's processes resets when its daemon restarts. It is `null` when
+    /// unknown: the member failed to attach or collided, never replied, or predates the field.
+    /// A member that replied with a load error still reports its start.
+    #[schemars(extend("format" = "date-time"))]
+    pub daemon_started_at: Option<String>,
+    /// Milliseconds from `daemon_started_at` to `now`, never negative. It is `null` when
+    /// `daemon_started_at` is.
+    pub daemon_started_age_ms: Option<u64>,
 }
 
 /// A coded failure to load a config.
@@ -601,6 +624,20 @@ impl StatusReport {
                 .map(|m| MemberErrorReport {
                     member: m.member.clone(),
                     error: LoadErrorReport::from(&m.error),
+                })
+                .collect(),
+            members: state
+                .members
+                .iter()
+                .map(|m| {
+                    let (daemon_started_at, daemon_started_age_ms) =
+                        stamp(m.daemon_started_at, now);
+
+                    MemberReport {
+                        member: m.member.clone(),
+                        daemon_started_at,
+                        daemon_started_age_ms,
+                    }
                 })
                 .collect(),
         }
@@ -1177,6 +1214,53 @@ mod tests {
         }
         assert_eq!(process["last_finish_carried"], false);
         assert_eq!(value["now"], "2023-11-14T22:13:25.000Z");
+    }
+
+    #[test]
+    fn a_workspace_report_lists_each_members_start_with_an_age() {
+        let state = DaemonState {
+            status: DaemonStatus::Running,
+            members: vec![
+                zaz_daemon::MemberState {
+                    member: "api".to_string(),
+                    daemon_started_at: Some(EpochMillis::from_millis(1_700_000_001_000)),
+                },
+                zaz_daemon::MemberState {
+                    member: "/repo/web/zaz.toml".to_string(),
+                    daemon_started_at: None,
+                },
+                zaz_daemon::MemberState {
+                    member: "wild".to_string(),
+                    daemon_started_at: Some(EpochMillis::from_millis(u64::MAX)),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let report = StatusReport::from_state(&state, NOW);
+
+        assert_eq!(report.members.len(), 3);
+        assert_eq!(report.members[0].member, "api");
+        assert_eq!(
+            report.members[0].daemon_started_at.as_deref(),
+            Some("2023-11-14T22:13:21.000Z")
+        );
+        assert_eq!(report.members[0].daemon_started_age_ms, Some(4_000));
+        assert_eq!(report.members[1].daemon_started_at, None);
+        assert_eq!(report.members[1].daemon_started_age_ms, None);
+        assert_eq!(report.members[2].daemon_started_at, None);
+        assert_eq!(report.members[2].daemon_started_age_ms, None);
+
+        let value = serde_json::to_value(&report).unwrap();
+        assert!(value["members"][1].get("daemon_started_at").is_some());
+        assert!(value["members"][1]["daemon_started_age_ms"].is_null());
+    }
+
+    #[test]
+    fn a_single_daemon_report_has_no_members_key() {
+        let value = serde_json::to_value(StatusReport::from_state(&sample_state(), NOW)).unwrap();
+
+        assert!(value.get("members").is_none());
     }
 
     #[test]

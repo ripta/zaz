@@ -40,8 +40,8 @@ pub use server::{
     resolve_workspace_socket, socket_path_for_config, Client, Server,
 };
 pub use state::{
-    DaemonState, DaemonStatus, GroupState, GroupStatus, LoadError, MemberError, ProcessState,
-    ProcessStatus,
+    DaemonState, DaemonStatus, GroupState, GroupStatus, LoadError, MemberError, MemberState,
+    ProcessState, ProcessStatus,
 };
 pub use target::{ConfigOrigin, DaemonTarget};
 pub use time::EpochMillis;
