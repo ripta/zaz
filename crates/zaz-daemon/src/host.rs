@@ -24,6 +24,7 @@ use crate::env_report::EnvReport;
 use crate::evaluate::{self, EvalCache, Prepared, Scope};
 use crate::log_store::SharedLogStore;
 use crate::state::{DaemonState, DaemonStatus, LoadError};
+use crate::time::{system_clock, EpochMillis, SharedClock};
 use crate::DaemonError;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -88,6 +89,13 @@ pub struct DaemonHost {
     cache: Arc<Mutex<EvalCache>>,
     refresh_tx: mpsc::UnboundedSender<BTreeSet<PathBuf>>,
     refresh_rx: mpsc::UnboundedReceiver<BTreeSet<PathBuf>>,
+
+    /// When the daemon process started, stamped once when the host was made. Every answer
+    /// reports it, whether or not an engine is built yet.
+    started_at: EpochMillis,
+
+    /// The clock the engine is built with.
+    clock: SharedClock,
 }
 
 impl DaemonHost {
@@ -99,6 +107,15 @@ impl DaemonHost {
     pub fn new(
         config_path: &Path,
         verbose_output: bool,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<RunOutcome>), DaemonError> {
+        Self::with_clock(config_path, verbose_output, system_clock())
+    }
+
+    /// Create a host that reads its time from `clock`, so a test can fix the daemon start.
+    pub(crate) fn with_clock(
+        config_path: &Path,
+        verbose_output: bool,
+        clock: SharedClock,
     ) -> Result<(Self, mpsc::UnboundedReceiver<RunOutcome>), DaemonError> {
         let config_path =
             zaz_config::absolute_config_path(config_path).map_err(DaemonError::Config)?;
@@ -119,6 +136,8 @@ impl DaemonHost {
             cache: Arc::default(),
             refresh_tx,
             refresh_rx,
+            started_at: clock.now(),
+            clock,
         };
 
         Ok((host, outcomes_rx))
@@ -150,6 +169,7 @@ impl DaemonHost {
             Slot::Unloaded { error } => DaemonState {
                 status: DaemonStatus::Starting,
                 load_error: error.clone(),
+                daemon_started_at: Some(self.started_at),
                 ..Default::default()
             },
         }
@@ -569,7 +589,7 @@ impl DaemonHost {
 
                 answer_log_request(logs, request)
             }
-            other => answer_unloaded(other, None, &self.config_path),
+            other => answer_unloaded(other, None, &self.config_path, self.started_at),
         };
 
         let _ = response_tx.send(response);
@@ -603,6 +623,8 @@ impl DaemonHost {
         // The groups are built, so the daemon is `Running` from here, however long the service
         // starts take.
         engine.set_refresh_sender(self.refresh_tx.clone());
+        engine.set_clock(self.clock.clone());
+        engine.set_daemon_started_at(self.started_at);
         let mut snapshot = engine.busy_snapshot();
         snapshot.state.status = DaemonStatus::Running;
         snapshot.env.status = DaemonStatus::Running;
@@ -638,7 +660,9 @@ impl DaemonHost {
 
                 engine.handle_request(request).await
             }
-            Slot::Unloaded { error } => answer_unloaded(request, error.as_ref(), &self.config_path),
+            Slot::Unloaded { error } => {
+                answer_unloaded(request, error.as_ref(), &self.config_path, self.started_at)
+            }
         }
     }
 }
@@ -653,6 +677,7 @@ fn answer_unloaded(
     request: ApiRequest,
     error: Option<&LoadError>,
     config_path: &Path,
+    started_at: EpochMillis,
 ) -> ApiResponse {
     match request {
         ApiRequest::Status | ApiRequest::ListGroups | ApiRequest::Subscribe => {
@@ -660,6 +685,7 @@ fn answer_unloaded(
                 state: DaemonState {
                     status: DaemonStatus::Starting,
                     load_error: error.cloned(),
+                    daemon_started_at: Some(started_at),
                     ..Default::default()
                 },
             }
@@ -709,6 +735,7 @@ fn answer_unloaded(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::time::testing::ManualClock;
     use std::time::Duration;
 
     const CONFIG: &str = "[[group]]\nname = \"app\"\nenv_file = \"slow.env\"\n\n\
@@ -737,7 +764,12 @@ mod tests {
         }
 
         fn at(dir: tempfile::TempDir) -> Self {
-            let (host, outcomes) = DaemonHost::new(&dir.path().join("zaz.toml"), false).unwrap();
+            Self::at_with_clock(dir, system_clock())
+        }
+
+        fn at_with_clock(dir: tempfile::TempDir, clock: SharedClock) -> Self {
+            let (host, outcomes) =
+                DaemonHost::with_clock(&dir.path().join("zaz.toml"), false, clock).unwrap();
 
             let (_commands_tx, commands) = mpsc::channel(8);
 
@@ -827,6 +859,49 @@ mod tests {
         };
         assert_eq!(state.status, DaemonStatus::Running);
         assert!(state.groups.contains_key("app"));
+
+        fixture.host.shutdown().await.unwrap();
+    }
+
+    /// The daemon start is stamped once, when the host is made. The clock moves on afterwards,
+    /// and every answer still reports the first reading.
+    #[tokio::test]
+    async fn every_answer_reports_the_daemon_start_stamped_at_construction() {
+        let clock = ManualClock::at(1_234);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("zaz.toml"), CONFIG).unwrap();
+        std::fs::write(dir.path().join("slow.env"), "A=1\n").unwrap();
+        let mut fixture = Fixture::at_with_clock(dir, clock.clone());
+        clock.set(99_999);
+
+        let expected = Some(EpochMillis::from_millis(1_234));
+        assert_eq!(fixture.host.state().daemon_started_at, expected);
+
+        let ApiResponse::Status { state } = fixture.request(ApiRequest::Status).await else {
+            panic!("expected a status");
+        };
+        assert_eq!(state.daemon_started_at, expected, "unloaded");
+
+        std::fs::remove_file(fixture.dir.path().join("slow.env")).unwrap();
+        fixture.host.begin_first_load();
+        fixture.next_outcome().await;
+        let ApiResponse::Status { state } = fixture.request(ApiRequest::Status).await else {
+            panic!("expected a status");
+        };
+        assert!(state.load_error.is_some());
+        assert_eq!(state.daemon_started_at, expected, "load_error");
+
+        std::fs::write(fixture.dir.path().join("slow.env"), "A=1\n").unwrap();
+        let response = fixture.reload().await;
+        fixture.next_outcome().await;
+        response.await.unwrap();
+
+        let ApiResponse::Status { state } = fixture.request(ApiRequest::Status).await else {
+            panic!("expected a status");
+        };
+        assert_eq!(state.status, DaemonStatus::Running);
+        assert_eq!(state.daemon_started_at, expected, "loaded");
+        assert_eq!(fixture.host.state().daemon_started_at, expected);
 
         fixture.host.shutdown().await.unwrap();
     }
@@ -1166,7 +1241,7 @@ mod tests {
     async fn status_is_answered_while_a_service_start_delay_is_pending() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("zaz.toml"), DELAYED_CONFIG).unwrap();
-        let mut fixture = Fixture::at(dir);
+        let mut fixture = Fixture::at_with_clock(dir, ManualClock::at(1_234));
         fixture.host.begin_first_load();
         let outcome = fixture.outcomes.recv().await.unwrap();
 
@@ -1191,6 +1266,11 @@ mod tests {
         };
         assert_eq!(state.status, DaemonStatus::Running);
         assert!(state.groups.contains_key("svc"));
+        assert_eq!(
+            state.daemon_started_at,
+            Some(EpochMillis::from_millis(1_234)),
+            "busy"
+        );
         assert!(fixture.host.is_loaded());
 
         fixture.host.shutdown().await.unwrap();

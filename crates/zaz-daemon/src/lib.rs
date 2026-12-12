@@ -20,6 +20,7 @@ mod server;
 mod sources;
 mod state;
 mod target;
+mod time;
 
 pub use api::{
     is_unknown_request_error, ApiRequest, ApiResponse, EngineCommand, LogLine, LogSource,
@@ -43,3 +44,4 @@ pub use state::{
     ProcessStatus,
 };
 pub use target::{ConfigOrigin, DaemonTarget};
+pub use time::EpochMillis;

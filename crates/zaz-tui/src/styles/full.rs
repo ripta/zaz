@@ -709,12 +709,8 @@ impl FullStyle {
             Span::styled("○", Style::default().fg(Color::Red))
         };
 
-        let last_change_text = if let Some(last_change_ms) = app.state.last_change {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let elapsed_secs = now_ms.saturating_sub(last_change_ms) / 1000;
+        let last_change_text = if let Some(last_change) = app.state.last_change {
+            let elapsed_secs = last_change.age_ms_at(zaz_daemon::EpochMillis::now()) / 1000;
             if elapsed_secs < 60 {
                 format!("{}s since last change", elapsed_secs)
             } else if elapsed_secs < 3600 {

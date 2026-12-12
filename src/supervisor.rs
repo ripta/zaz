@@ -168,7 +168,7 @@ fn resolve_target(project: Option<String>, field: String) -> Result<(String, Str
 }
 
 /// The later of two optional timestamps, preferring whichever is present.
-fn max_option(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+fn max_option<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (some, None) | (None, some) => some,

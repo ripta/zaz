@@ -13,7 +13,7 @@ use zaz_config::{load_user_config, ConfigError, TuiStylePreference, UserConfig};
 use zaz_daemon::{
     discover_config_upward, resolve_target, resolve_workspace_socket, ApiRequest, ApiResponse,
     Client, ConfigOrigin, DaemonError, DaemonHost, DaemonState, DaemonTarget, Engine,
-    EngineCommand, Server,
+    EngineCommand, EpochMillis, Server,
 };
 use zaz_mcp::McpError;
 use zaz_process::{CancelHandle, DaemonLauncher, LaunchHandle, TERMINATE_GRACE};
@@ -1467,7 +1467,7 @@ async fn show_status(target: &DaemonTarget) -> Result<()> {
                 }
             }
             if let Some(ts) = state.last_change {
-                println!("Last change: {} ms ago", age_ms(now_ms(), ts));
+                println!("Last change: {} ms ago", ts.age_ms_at(EpochMillis::now()));
             }
             Ok(())
         }
@@ -2153,17 +2153,6 @@ async fn run_tui(
     }
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-}
-
-fn age_ms(now: u64, ts: u64) -> u64 {
-    now.saturating_sub(ts)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2177,14 +2166,6 @@ mod tests {
 
     fn parse_cli(args: &[&str]) -> Cli {
         Cli::parse_from(args)
-    }
-
-    /// A wall clock stepped backwards leaves the last change in the future. The age must read as
-    /// zero, not panic in a debug build or wrap to a huge number in a release one.
-    #[test]
-    fn age_of_a_change_later_than_now_is_zero() {
-        assert_eq!(age_ms(1_000, 1_500), 0);
-        assert_eq!(age_ms(1_500, 1_000), 500);
     }
 
     #[test]

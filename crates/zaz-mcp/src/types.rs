@@ -13,8 +13,8 @@ use zaz_config::{
 };
 use zaz_daemon::{
     DaemonState, DaemonStatus, EnvLevel, EnvReport, EnvSourceKind, EnvSourceReport, EnvStart,
-    GroupEnvReport, GroupState, GroupStatus, LoadError, LogLine, LogSource, OutputKind,
-    ProcessEnvReport, ProcessState, ProcessStatus,
+    EpochMillis, GroupEnvReport, GroupState, GroupStatus, LoadError, LogLine, LogSource,
+    OutputKind, ProcessEnvReport, ProcessState, ProcessStatus,
 };
 
 /// Top-level daemon status response for the `zaz_status` tool.
@@ -487,7 +487,7 @@ impl From<&DaemonState> for StatusReport {
         Self {
             daemon_status: state.status.into(),
             watched_files: state.watched_files,
-            last_change_ms: state.last_change,
+            last_change_ms: state.last_change.map(EpochMillis::as_millis),
             groups: state.groups.values().map(GroupReport::from).collect(),
             load_error: state.load_error.as_ref().map(LoadErrorReport::from),
             env_refresh_error: state.env_refresh_error.as_ref().map(LoadErrorReport::from),
@@ -875,6 +875,7 @@ mod tests {
                     pid: None,
                     exit_code: Some(0),
                     duration_ms: Some(420),
+                    ..Default::default()
                 }],
                 services: vec![ProcessState {
                     name: "server".to_string(),
@@ -882,6 +883,7 @@ mod tests {
                     pid: Some(4242),
                     exit_code: None,
                     duration_ms: None,
+                    ..Default::default()
                 }],
             },
         );
@@ -889,7 +891,7 @@ mod tests {
             status: DaemonStatus::Running,
             groups,
             watched_files: 17,
-            last_change: Some(1_700_000_000_000),
+            last_change: Some(EpochMillis::from_millis(1_700_000_000_000)),
             ..Default::default()
         }
     }
