@@ -205,6 +205,20 @@ fn q_with_stop_on_exit_stops_the_daemon_before_exiting() {
     assert_eq!(recorded.shutdown_requests.load(Ordering::SeqCst), 1);
 }
 
+/// `Q` stops the daemon without `--stop-on-exit`, and the stop has reached it by the time
+/// `zaz` exits.
+#[test]
+fn shift_q_stops_the_daemon_without_stop_on_exit() {
+    let temp = TempDir::new().unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let recorded = start_fake_daemon(&socket, ApiResponse::Ok { message: None });
+
+    let exit = quit_tui(&temp, &socket, &recorded, &[], "Q");
+
+    assert!(exit.success, "zaz exited with failure:\n{}", exit.output);
+    assert_eq!(recorded.shutdown_requests.load(Ordering::SeqCst), 1);
+}
+
 /// The stop is awaited, so a daemon that refuses it makes `zaz` fail and say why. A stop
 /// sent and forgotten would exit 0 and print nothing, whatever the daemon replied.
 #[test]

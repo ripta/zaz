@@ -554,6 +554,14 @@ impl App {
                     return;
                 }
 
+                // Quit and stop the daemon. Matched on the key code alone, since Shift and Caps
+                // Lock report different modifiers.
+                KeyCode::Char('Q') => {
+                    self.quit = Some(QuitAction::StopDaemon);
+                    tracing::debug!("TUI marked for exit with daemon stop");
+                    return;
+                }
+
                 // Input modes (filter/search)
                 KeyCode::Char('f') => {
                     self.input_mode = InputMode::Filter;
@@ -892,6 +900,53 @@ mod tests {
                 );
                 assert!(app.transient_message.is_none());
             }
+        }
+    }
+
+    /// `Q` quits and stops the daemon whatever `--stop-on-exit` says. Terminals report it with
+    /// or without the Shift modifier, depending on whether Shift or Caps Lock produced it.
+    #[test]
+    fn test_shift_q_quits_and_stops_the_daemon() {
+        for modifiers in [
+            crossterm::event::KeyModifiers::SHIFT,
+            crossterm::event::KeyModifiers::NONE,
+        ] {
+            for stop_on_exit in [false, true] {
+                let mut app = App::default();
+                app.stop_on_exit = stop_on_exit;
+
+                app.handle_event(Event::Key(crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char('Q'),
+                    modifiers,
+                )));
+
+                assert_eq!(
+                    app.quit,
+                    Some(QuitAction::StopDaemon),
+                    "{modifiers:?}, stop_on_exit={stop_on_exit}"
+                );
+            }
+        }
+    }
+
+    /// A capital Q typed into a regex must never stop the daemon.
+    #[test]
+    fn test_shift_q_is_typed_into_filter_and_search_input() {
+        for mode in [InputMode::Filter, InputMode::Search] {
+            let mut app = App::default();
+            app.input_mode = mode;
+
+            app.handle_event(Event::Key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('Q'),
+                crossterm::event::KeyModifiers::SHIFT,
+            )));
+
+            assert_eq!(app.quit, None, "Q quit the TUI in {mode:?} mode");
+            let typed = match mode {
+                InputMode::Filter => &app.filter_input,
+                _ => &app.search_input,
+            };
+            assert_eq!(typed, "Q", "Q was not typed in {mode:?} mode");
         }
     }
 
