@@ -45,8 +45,6 @@ pub enum InputMode {
     Filter,
     /// Searching logs.
     Search,
-    /// Legacy mode kept for enum completeness.
-    QuitPrompt,
 }
 
 /// What should happen to the daemon once the TUI has exited.
@@ -527,10 +525,6 @@ impl App {
             InputMode::Normal => self.handle_normal_mode(event),
             InputMode::Filter => self.handle_filter_mode(event),
             InputMode::Search => self.handle_search_mode(event),
-            InputMode::QuitPrompt => {
-                // Legacy: no longer used, but kept for enum completeness
-                self.input_mode = InputMode::Normal;
-            }
         }
     }
 
