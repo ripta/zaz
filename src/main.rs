@@ -20,6 +20,7 @@ use zaz_process::{CancelHandle, DaemonLauncher, LaunchHandle, TERMINATE_GRACE};
 
 mod env_view;
 mod startup;
+mod status_view;
 mod supervisor;
 
 use startup::{
@@ -565,7 +566,7 @@ async fn try_main() -> Result<()> {
             let socket_path = resolve_workspace_socket(cli.socket.clone(), &current_dir)?;
             supervisor::run_supervisor(&cli.config, &socket_path, cli.debug, quiet).await
         }
-        Some(Commands::Status) => {
+        Some(Commands::Status { timestamps }) => {
             prepare_log_files(&explicit_log_paths)?;
             _log_guard = init_tracing(cli.debug, false, cli.log_file.as_deref());
             let target = resolve_command_target(
@@ -573,7 +574,7 @@ async fn try_main() -> Result<()> {
                 cli.socket.clone(),
                 &current_dir,
             )?;
-            show_status(&target).await
+            show_status(&target, timestamps).await
         }
         Some(Commands::Env { group, project }) => {
             prepare_log_files(&explicit_log_paths)?;
@@ -1396,79 +1397,18 @@ async fn connect_for_query(target: &DaemonTarget) -> Result<Client> {
     }
 }
 
-async fn show_status(target: &DaemonTarget) -> Result<()> {
+async fn show_status(target: &DaemonTarget, timestamps: bool) -> Result<()> {
     let mut client = connect_for_query(target).await?;
 
     let response = client.request(&ApiRequest::Status).await?;
     match response {
         ApiResponse::Status { state } => {
-            println!("Daemon Status: {:?}", state.status);
-            if let Some(error) = &state.load_error {
-                println!(
-                    "Load error: [{}] first load failed, nothing is built",
-                    error.code
-                );
-                for line in error.message.lines() {
-                    println!("  {line}");
-                }
-                if let Some(hint) = &error.hint {
-                    println!("  hint: {hint}");
-                }
-                println!("  fix the config and run `zaz reload`, or run `zaz stop`");
-            }
-            if let Some(error) = &state.env_refresh_error {
-                println!(
-                    "Environment refresh error: [{}] the last refresh of a watched source failed, \
-                     running on the previous environment",
-                    error.code
-                );
-                for line in error.message.lines() {
-                    println!("  {line}");
-                }
-                if let Some(hint) = &error.hint {
-                    println!("  hint: {hint}");
-                }
-                println!("  fix the source, or run `zaz reload` to evaluate everything again");
-            }
-            for member in &state.member_refresh_errors {
-                println!(
-                    "Member environment refresh error: {} [{}]",
-                    member.member, member.error.code
-                );
-                for line in member.error.message.lines() {
-                    println!("  {line}");
-                }
-            }
-            for member in &state.member_errors {
-                println!("Member error: {} [{}]", member.member, member.error.code);
-                for line in member.error.message.lines() {
-                    println!("  {line}");
-                }
-            }
-            println!("Groups:");
-            for (name, group) in &state.groups {
-                println!("  {} ({:?})", name, group.status);
-                for task in &group.tasks {
-                    let duration = task
-                        .duration_ms
-                        .map(|d| format!(" ({}ms)", d))
-                        .unwrap_or_default();
-                    println!("    [task] {} - {:?}{}", task.name, task.status, duration);
-                }
-                for service in &group.services {
-                    let pid = service
-                        .pid
-                        .map(|p| format!(" (pid {})", p))
-                        .unwrap_or_default();
-                    println!(
-                        "    [service] {} - {:?}{}",
-                        service.name, service.status, pid
-                    );
-                }
-            }
-            if let Some(ts) = state.last_change {
-                println!("Last change: {} ms ago", ts.age_ms_at(EpochMillis::now()));
-            }
+            // Stamped after the reply so a slow daemon does not age its own answer.
+            let now = EpochMillis::now();
+            print!(
+                "{}",
+                status_view::render_status(&state, now, &chrono::Local, timestamps)
+            );
             Ok(())
         }
         other => handle_daemon_response(other, "status request", ""),
@@ -2166,6 +2106,24 @@ mod tests {
 
     fn parse_cli(args: &[&str]) -> Cli {
         Cli::parse_from(args)
+    }
+
+    #[test]
+    fn status_accepts_timestamps_and_the_root_and_other_commands_do_not() {
+        let cli = parse_cli(&["zaz", "status"]);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Status { timestamps: false })
+        ));
+
+        let cli = parse_cli(&["zaz", "status", "--timestamps"]);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Status { timestamps: true })
+        ));
+
+        assert!(Cli::try_parse_from(["zaz", "--timestamps"]).is_err());
+        assert!(Cli::try_parse_from(["zaz", "start", "--timestamps"]).is_err());
     }
 
     #[test]

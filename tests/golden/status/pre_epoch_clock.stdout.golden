@@ -1,0 +1,7 @@
+Daemon Status: Running
+Daemon started: 0s ago
+Groups:
+  app (Ready)
+    [task] test - Success (10ms), finished 0s ago
+    [service] server - Running (pid 3), started 0s ago
+Last change: 0s ago

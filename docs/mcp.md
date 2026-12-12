@@ -28,7 +28,7 @@ written to stderr or to `--log-file`. Never redirect stdout when invoking
 
 | Tool | Args | Purpose |
 |------|------|---------|
-| `zaz_status` | (none) | Daemon state, all groups and processes (pid, exit code, duration). |
+| `zaz_status` | (none) | Daemon state, all groups and processes (pid, exit code, duration), with when each last started and finished. See [Freshness](#freshness). |
 | `zaz_list_groups` | (none) | Slim group listing: name, status, task and service counts. |
 | `zaz_logs` | `name?`, `offset?`, `limit?`, `search?` | Paginated log lines for one process, or `*` for all. |
 | `zaz_env` | `project?`, `group?` | Environment variable names the running config loaded, and the source of each. Never values. |
@@ -49,6 +49,47 @@ carries the inherited names the base environment dropped and the last source-ref
 describes the running config, so it differs from `zaz_config`, which reads the config from disk and
 shows each source as written. A daemon started by an older zaz answers with an error that says the
 daemon is too old. Restart it to get the report.
+
+### Freshness
+
+`zaz_status` says how old each part of the state is, so an agent can tell a fresh result from a stale
+one.
+
+Every time is an RFC 3339 UTC string with millisecond precision, such as `2026-12-12T18:00:00.000Z`.
+Each carries an age in milliseconds, named after it with `_age_ms`. The report's top-level `now` is
+the time the age was counted from. It is stamped by `zaz mcp` right after the daemon replies, so an
+age is as of `now`. It goes stale as soon as it is read, so use the time and `now` when reasoning
+about it later. An age whose time is later than `now`, as after a backward clock step, is `0`. An
+unknown time and its age are `null`.
+
+A process reports these fields:
+
+- `last_started_at` and `last_started_age_ms` give the start of its current or latest run. A service
+  reports the moment it spawned, which is not the moment it became ready.
+- `last_finished_at` and `last_finished_age_ms` give the finish of its last finished run. A running
+  task shows its current start beside the finish of its previous run.
+- `last_finish_carried` is `true` when that run started before the process's current definition was
+  built. A reload, an environment refresh, or a setting change rebuilds a group and carries each
+  process's last finished run across by name. The marker covers the finish, the exit code, and the
+  duration. The result can describe the previous definition until the process finishes a new run.
+
+`duration_ms` counts only the time the machine was awake, so it can be shorter than the gap between
+the start and the finish.
+
+A group has no time of its own. Its freshness is its processes' times. `last_change_ms` stays as it
+was, and `last_change_at` with `last_change_age_ms` gives the same moment in the new form.
+`daemon_started_at` and `daemon_started_age_ms` give the start of the daemon process.
+
+Every time is held in daemon memory, so a daemon restart resets them all. An agent then sees `null`
+for a task that passed before the restart, and `daemon_started_at` says when that happened. An
+`on_change_only` task stays unknown until the next file change.
+
+To find a past finish after a restart, query `zaz_logs` for the task's name. Each completion writes
+a log line. The lines survive a restart only with the SQLite backend. The default `memory` backend
+loses them on exit. Even then only recent lines remain, since the store caps the lines it keeps per
+process. The caps are `max_lines_per_process` and `max_size`, and the hot buffer has its own cap,
+`hot_max_lines_per_process`. See
+[user-configuration.md#log_storage](user-configuration.md#log_storage).
 
 `zaz_shutdown` is intentionally not exposed: shutting down the process
 manager is qualitatively different from the reversible operations above and
@@ -170,7 +211,12 @@ registration reaches the whole set:
 ```
 
 `zaz_status` against the supervisor merges every member's groups under
-`project/group` keys. `zaz_logs`, `zaz_env`, `zaz_restart_group`, and `zaz_restart_process`
+`project/group` keys. Each process keeps the times its member recorded. The supervisor has no
+daemon start of its own, so the top-level `daemon_started_at` is `null`. A `members` list gives
+each member's `daemon_started_at` and `daemon_started_age_ms`, keyed by the project token, or by
+the config path for a member that failed to load. A member that failed to attach or collided, never
+replied, or predates the field has `null`. A member's start explains why its process times were
+reset. `zaz_logs`, `zaz_env`, `zaz_restart_group`, and `zaz_restart_process`
 take a structured `project` parameter to target one member; a log query without
 a `project` is rejected rather than fanned out, since each member keeps its own
 log database. A `zaz_env` query without a `project` is rejected for the same reason: each member

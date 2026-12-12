@@ -1,0 +1,13 @@
+Daemon Status: Running
+Member error: /repo/jobs/zaz.toml [config_invalid]
+  unknown key [config_invalid]
+Members:
+  api: started 4h ago
+  web: start unknown
+  /repo/jobs/zaz.toml: start unknown
+Groups:
+  api (Ready)
+    [task] test - Success (300ms), finished 10m ago
+  web (Pending)
+    [task] build - Pending
+Last change: 2m ago

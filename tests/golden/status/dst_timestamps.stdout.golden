@@ -1,0 +1,7 @@
+Daemon Status: Running
+Daemon started: 2026-10-30 05:00:00 -07:00; 3d ago
+Groups:
+  app (Ready)
+    [task] test - Success (2000ms), finished 2026-10-31 13:00:02 -07:00; 1d ago
+    [service] server - Running (pid 7), since 2026-11-02 01:00:00 -08:00; 9h ago
+Last change: 2026-11-02 09:59:00 -08:00; 1m ago

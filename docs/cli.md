@@ -404,8 +404,44 @@ distinguish "absent" from "broken" without parsing stderr. The `3` case
 prints the full no-daemon block on stdout, hint included; see
 [Error-message contract](#error-message-contract).
 
+Each process line shows a relative age that fits its status:
+
+- A running process shows `started <age> ago`, counted from its start.
+- A service waiting for its `ready_check` shows `spawned <age> ago`, counted from its spawn. It reads
+  `Starting`, never `Running`.
+- A process that exited shows `finished <age> ago`, counted from its finish. A service waiting to
+  restart after a failure shows it too.
+- A pending process shows `last finished <age> ago` when an earlier run is known, and nothing
+  otherwise.
+
+A task shows its duration only once it succeeded or failed, so a pending or running task never
+shows the duration of an earlier run. `carried` beside a finish means the last finished run started
+before the process's current definition was built, as after a reload. It covers the finish, the
+duration, and the exit code.
+
+An age is one unit, rounded down: seconds under a minute, then minutes, hours, and days. It counts
+elapsed wall-clock time on the machine's clock, sleep included. A time later than now, as after a
+backward clock step, shows `0s ago`.
+
+`Daemon started:` follows the status line. In a workspace the supervisor has no start of its own,
+so a `Members:` list shows each member's daemon start, or `start unknown` for a member that failed
+to attach, never replied, or is too old to report one. `Last change:` shows the age of the last file
+change.
+
+`--timestamps` adds each time as local time with its UTC offset, in the systemd form, such as
+`since 2026-12-12 09:57:00 -08:00; 3m ago`. Each time shows the offset it had then, so a time before
+a daylight saving change shows the earlier offset. A time that cannot be converted, or whose local
+year passes 9999, shows its age alone. The flag belongs to `status` and no other command accepts it.
+
+Every time is in daemon memory, so a daemon restart resets them. A process that has not run since the
+restart shows no age, and `Daemon started:` says when the reset happened. Exit codes do not change.
+
 <!-- BEGIN: zaz status -->
-This subcommand takes no arguments or flags.
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--timestamps` | `false` | Show each time as local time with its UTC offset, beside its relative age |
 
 <!-- END: zaz status -->
 

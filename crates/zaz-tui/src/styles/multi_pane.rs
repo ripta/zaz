@@ -794,13 +794,7 @@ impl MultiPaneStyle {
 
         // Format title with process info
         let info = match process.kind {
-            ProcessKind::Task => {
-                if let Some(ms) = process.duration_ms {
-                    format!("({:.1}s)", ms as f64 / 1000.0)
-                } else {
-                    String::new()
-                }
-            }
+            ProcessKind::Task => task_info(process.status, process.duration_ms),
             ProcessKind::Daemon => {
                 if let Some(pid) = process.pid {
                     format!("(pid {})", pid)
@@ -1008,9 +1002,29 @@ impl MultiPaneStyle {
     }
 }
 
+/// The title text for a task. A duration belongs to a finished run, and a rebuilt group carries
+/// the last one across, so it shows only once the task is ready or failed.
+fn task_info(status: ProcessStatus, duration_ms: Option<u64>) -> String {
+    match (status, duration_ms) {
+        (ProcessStatus::Ready | ProcessStatus::Failed, Some(ms)) => {
+            format!("({:.1}s)", ms as f64 / 1000.0)
+        }
+        _ => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_task_title_shows_its_duration_only_once_finished() {
+        assert_eq!(task_info(ProcessStatus::Ready, Some(1234)), "(1.2s)");
+        assert_eq!(task_info(ProcessStatus::Failed, Some(500)), "(0.5s)");
+        assert_eq!(task_info(ProcessStatus::Pending, Some(1234)), "");
+        assert_eq!(task_info(ProcessStatus::Running, Some(1234)), "");
+        assert_eq!(task_info(ProcessStatus::Ready, None), "");
+    }
 
     #[test]
     fn test_multi_pane_style_name() {

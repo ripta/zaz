@@ -1,0 +1,7 @@
+Daemon Status: Running
+Daemon started: 1969-12-31 16:00:00 -08:00; 0s ago
+Groups:
+  app (Ready)
+    [task] test - Success (10ms), finished 1969-12-31 16:00:00 -08:00; 0s ago
+    [service] server - Running (pid 3), since 1969-12-31 16:00:00 -08:00; 0s ago
+Last change: 1969-12-31 16:00:00 -08:00; 0s ago

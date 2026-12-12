@@ -84,6 +84,9 @@ notify-rust = "4"
 # Human-readable durations
 humantime = "2"
 
+# Local-time conversion for `zaz status --timestamps`
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
 # SQLite (bundled libsqlite3 so workspace builds do not depend on a system library)
 rusqlite = { version = "0.32", features = ["bundled"] }
 
@@ -114,6 +117,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 clap_mangen.workspace = true

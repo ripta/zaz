@@ -1,0 +1,5 @@
+Daemon Status: Running
+Groups:
+  app (Ready)
+    [task] test - Success (120ms)
+    [service] server - Running (pid 4242)
