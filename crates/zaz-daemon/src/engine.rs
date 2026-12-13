@@ -8293,12 +8293,21 @@ command = "touch '{marker}'"
         std::fs::write(&listening, "").unwrap();
 
         let web = pump_until_group(&mut engine, "web", GroupStatus::Ready).await;
+
+        // The dependent's task must finish before the shutdown, which terminates any task
+        // still running and would leave its marker unwritten.
+        let api = pump_until_group(&mut engine, "api", GroupStatus::Ready).await;
         engine.shutdown().await.unwrap();
 
         assert_eq!(web, GroupStatus::Ready);
         assert!(
             !engine.dependency_resolver.is_waiting("api"),
             "the passing check must unblock the dependent"
+        );
+        assert_eq!(
+            api,
+            GroupStatus::Ready,
+            "the dependent's task must run to completion"
         );
         assert!(
             api_ran.exists(),
