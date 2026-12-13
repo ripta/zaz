@@ -468,6 +468,15 @@ pub struct ServiceCommand {
     #[serde(default)]
     pub stop_timeout: Option<HumanDuration>,
 
+    /// How long `kill_command` gets to end the service, counted from when it starts.
+    ///
+    /// When it passes, a kill command still running is killed, and SIGKILL goes to the
+    /// service's process group. Accepts human-readable strings ("30s", "2m") or integer
+    /// milliseconds. Unset falls back to a 10-second default. Setting this without
+    /// `kill_command` is a validation error.
+    #[serde(default)]
+    pub kill_timeout: Option<HumanDuration>,
+
     /// How long to wait between `ready_check` runs.
     ///
     /// Accepts human-readable strings ("250ms", "1s") or integer milliseconds. Unset falls
@@ -526,6 +535,7 @@ impl ServiceCommand {
             working_dir: None,
             delay: None,
             stop_timeout: None,
+            kill_timeout: None,
             ready_poll_interval: None,
             ready_timeout: None,
             env_file: None,
@@ -550,6 +560,7 @@ impl ServiceCommand {
             working_dir: None,
             delay: None,
             stop_timeout: None,
+            kill_timeout: None,
             ready_poll_interval: None,
             ready_timeout: None,
             env_file: None,
@@ -597,6 +608,13 @@ impl ServiceCommand {
     /// Returns None when unset, leaving the default to the process layer.
     pub fn stop_timeout_ms(&self) -> Option<u64> {
         self.stop_timeout.map(|t| t.as_millis())
+    }
+
+    /// Get the configured kill timeout in milliseconds.
+    ///
+    /// Returns None when unset, leaving the default to the process layer.
+    pub fn kill_timeout_ms(&self) -> Option<u64> {
+        self.kill_timeout.map(|t| t.as_millis())
     }
 
     /// Get the configured readiness poll interval in milliseconds.

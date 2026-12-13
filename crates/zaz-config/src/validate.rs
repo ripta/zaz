@@ -331,6 +331,7 @@ fn validate_commands(config: &Config, errors: &mut ValidationErrors) {
             }
 
             validate_service_stop_mechanism(&group.name, service, errors);
+            validate_service_kill_timeout(&group.name, service, errors);
             validate_service_readiness(&group.name, service, errors);
 
             if service_names.contains(name) {
@@ -544,6 +545,26 @@ fn validate_service_stop_mechanism(
                 service: service.name().to_string(),
             })
             .with_hint("stop_command replaces the restart signal; remove one"),
+        );
+    }
+}
+
+/// Reject a `kill_timeout` with no `kill_command` to bound.
+///
+/// The timeout only ever applies to a kill command. Set alone it would read as a bound on the
+/// SIGKILL, which needs none.
+fn validate_service_kill_timeout(
+    group: &str,
+    service: &ServiceCommand,
+    errors: &mut ValidationErrors,
+) {
+    if service.kill_timeout.is_some() && service.kill_command.is_none() {
+        errors.push(
+            ValidationError::new(ValidationErrorKind::KillTimeoutWithoutCommand {
+                group: group.to_string(),
+                service: service.name().to_string(),
+            })
+            .with_hint("this only applies to a kill_command; add one or remove the field"),
         );
     }
 }
@@ -1184,6 +1205,45 @@ mod tests {
             ..Default::default()
         };
         validate(&config).expect("an unset ready_check must not affect validation");
+    }
+
+    #[test]
+    fn test_kill_timeout_without_a_kill_command_rejected() {
+        let mut group = make_group("server");
+        let mut service = ServiceCommand::new("watcher", "./bin/handler");
+        service.kill_timeout = Some(HumanDuration::from_millis(5_000));
+        group.services = vec![service];
+        let config = Config {
+            groups: vec![group],
+            ..Default::default()
+        };
+        let err = validate(&config).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("service 'watcher' sets kill_timeout without a kill_command"),
+            "expected the lone kill_timeout reported, got: {}",
+            msg
+        );
+        assert!(
+            err.iter()
+                .any(|e| e.kind.code() == "kill_timeout_without_command"),
+            "expected the kill_timeout_without_command code, got: {}",
+            msg
+        );
+    }
+
+    #[test]
+    fn test_kill_timeout_alongside_a_kill_command_validates() {
+        let mut group = make_group("server");
+        let mut service = ServiceCommand::new("watcher", "./bin/handler");
+        service.kill_command = Some("./ctl abort".to_string());
+        service.kill_timeout = Some(HumanDuration::from_millis(5_000));
+        group.services = vec![service];
+        let config = Config {
+            groups: vec![group],
+            ..Default::default()
+        };
+        validate(&config).expect("bounding a configured kill_command must validate");
     }
 
     #[test]

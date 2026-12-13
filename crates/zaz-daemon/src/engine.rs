@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
 use zaz_config::{Config, Group, LogStorageBackend};
 use zaz_process::{
-    CancelHandle, CommandOutput, Executor, GroupRegistry, HookRun, KillAction, OutputLine,
-    ProcessError, ReadyPoll, Service, StopEscalation, TaskRunner, TERMINATE_GRACE,
+    CancelHandle, CommandOutput, Executor, ExpiredDeadline, GroupRegistry, HookRun, KillAction,
+    OutputLine, ProcessError, ReadyPoll, Service, StopEscalation, TaskRunner, TERMINATE_GRACE,
 };
 use zaz_vars::Context;
 use zaz_watch::{FileEvent, PatternSet, Watcher, WatcherConfig};
@@ -467,7 +467,7 @@ async fn kill_service(
     }
 }
 
-/// Act on an expired stop timeout and report what it did to the service's own log.
+/// Act on an expired stop or kill timeout and report what it did to the service's own log.
 ///
 /// An operator reads a service's lifecycle in that log, where its exits and its cleanup runs
 /// already report themselves, so a force kill belongs there beside them.
@@ -481,7 +481,10 @@ async fn handle_escalation(
     let mut steps = Vec::new();
 
     if escalation.killed_hook {
-        steps.push("killed the lifecycle hook still running".to_string());
+        steps.push(match escalation.expired {
+            ExpiredDeadline::Stop => "killed the lifecycle hook still running".to_string(),
+            ExpiredDeadline::Kill => "killed the kill command still running".to_string(),
+        });
     }
 
     match escalation.action {
@@ -494,9 +497,15 @@ async fn handle_escalation(
         return;
     }
 
+    let (timeout, waited) = match escalation.expired {
+        ExpiredDeadline::Stop => ("stop", service.stop_timeout()),
+        ExpiredDeadline::Kill => ("kill", service.kill_timeout()),
+    };
+
     let log_msg = format!(
-        "stop timeout expired after {:.2}s; {}",
-        service.stop_timeout().as_secs_f64(),
+        "{} timeout expired after {:.2}s; {}",
+        timeout,
+        waited.as_secs_f64(),
         steps.join("; ")
     );
     let _ = log_tx
@@ -2806,9 +2815,10 @@ impl Engine {
         }
 
         // Wait for services to exit, each on its own deadline. A stop hook that outlives its
-        // service is waited on too, so its output lands before the daemon goes away. The loop
-        // terminates because every service either exits, escalates once and clears its
-        // deadline, or is still inside its window.
+        // service is waited on too, so its output lands before the daemon goes away. A kill
+        // hook is waited on until its kill timeout, since it is what ends the service. The
+        // loop terminates because every service either exits, is still inside a window, or
+        // escalates past each of its two deadlines once and clears it.
         loop {
             let now = std::time::Instant::now();
             let mut waiting = false;
@@ -2832,7 +2842,7 @@ impl Engine {
                     }
 
                     if let Some(escalation) = service.enforce_stop_deadline(now) {
-                        if running {
+                        if running && escalation.expired == ExpiredDeadline::Stop {
                             tracing::warn!(
                                 service = %service.name(),
                                 group = %group_name,
@@ -2845,9 +2855,10 @@ impl Engine {
 
                         handle_escalation(service, group_name, escalation, &expander, &log_tx)
                             .await;
-                        continue;
                     }
 
+                    // Checked after an escalation too: handing the kill to a kill hook arms
+                    // the hook's own deadline, and the loop must stay for it.
                     if service.has_stop_deadline() {
                         waiting = true;
                     }
@@ -2874,15 +2885,16 @@ impl Engine {
 
     /// How long [`Engine::shutdown`] may take.
     ///
-    /// Services and tasks stop side by side. The services take up to the longest `stop_timeout`
-    /// among them, and the tasks up to [`TERMINATE_GRACE`]. A killed task gets [`KILL_GRACE`] to
+    /// Services and tasks stop side by side. The services take up to the longest stop among
+    /// them: a `stop_timeout`, then a `kill_timeout` where a `kill_command` does the force
+    /// kill. The tasks take up to [`TERMINATE_GRACE`]. A killed task gets [`KILL_GRACE`] to
     /// go, and the final sweep waits as long again for anything still on its way out.
     pub fn stop_budget(&self) -> Duration {
         let services = self
             .groups
             .values()
             .flat_map(|group| group.services.iter())
-            .map(Service::stop_timeout)
+            .map(Service::stop_budget)
             .max()
             .unwrap_or(Duration::ZERO);
 
@@ -7141,6 +7153,47 @@ stop_timeout = "45s"
         assert_eq!(engine.stop_budget(), Duration::from_secs(47));
     }
 
+    /// The stop budget covers a kill hook's own window. Catches a budget that a supervisor
+    /// would reap the member inside of, while its kill hook is still working.
+    #[test]
+    fn test_stop_budget_covers_the_kill_timeout_of_a_kill_command() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[[group]]
+name = "app"
+patterns = ["*.never-matches"]
+
+[[group.service]]
+name = "signalled"
+command = "sleep 60"
+stop_timeout = "20s"
+
+[[group.service]]
+name = "hooked"
+command = "sleep 60"
+stop_timeout = "5s"
+kill_command = "true"
+kill_timeout = "30s"
+
+[[group.service]]
+name = "defaulted"
+command = "sleep 60"
+stop_timeout = "1s"
+kill_command = "true"
+"#,
+        )
+        .unwrap();
+
+        let engine = Engine::new(&config_path).unwrap();
+
+        assert_eq!(engine.stop_budget(), Duration::from_secs(37));
+    }
+
     /// With no service to wait on, the budget still covers a task that ignores SIGTERM.
     #[test]
     fn test_stop_budget_covers_the_task_grace_period() {
@@ -7555,6 +7608,100 @@ stop_timeout = "{timeout}"
                 .any(|line| line.contains("stop timeout expired") && line.contains("kill command")),
             "the escalation did not report running the kill command: {:?}",
             logs
+        );
+    }
+
+    /// A shutdown waits for a kill hook that is still working. Catches a daemon that exits
+    /// with the hook orphaned and the service it was meant to kill still alive.
+    ///
+    /// The hook sleeps past the final sweep's grace period, which would otherwise let a quick
+    /// hook finish in time by luck.
+    #[tokio::test]
+    async fn test_shutdown_waits_for_a_running_kill_command() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let paths = hook_paths(temp_dir.path());
+
+        write_stop_hook_config(
+            &paths,
+            "200ms",
+            true,
+            &format!(
+                "kill_command = \"sleep 1.5; {kill}\"",
+                kill = tracing_killer(&paths, "kill").replace('"', "\\\""),
+            ),
+        );
+
+        let mut engine = Engine::new(&paths.config).unwrap();
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+        wait_until_trapping(&paths.ready).await;
+
+        engine.shutdown().await.unwrap();
+
+        assert_eq!(
+            read_trace(&paths.trace),
+            vec!["start".to_string(), "kill".to_string()],
+            "shutdown returned before the kill hook did its work"
+        );
+        assert!(
+            engine.ledger.live_groups().is_empty(),
+            "shutdown left process groups running: {:?}",
+            engine.ledger.live_groups()
+        );
+    }
+
+    /// A kill hook that hangs is bounded by the kill timeout. Catches a restart that never
+    /// completes because nothing ends a service its kill hook failed to kill.
+    #[tokio::test]
+    async fn test_a_hung_kill_command_gives_way_to_sigkill_after_the_kill_timeout() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let paths = hook_paths(temp_dir.path());
+
+        write_stop_hook_config(
+            &paths,
+            "200ms",
+            true,
+            &format!(
+                "kill_command = \"echo kill >> '{trace}'; sleep 30\"\nkill_timeout = \"300ms\"",
+                trace = paths.trace.display(),
+            ),
+        );
+
+        let mut engine = Engine::new(&paths.config).unwrap();
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+        wait_until_trapping(&paths.ready).await;
+
+        engine.restart_process("hooked", "hooked").await.unwrap();
+
+        let trace = pump_until_trace(&mut engine, &paths.trace, 3).await;
+        let logs = service_logs(&mut engine);
+        engine.shutdown().await.unwrap();
+
+        assert_eq!(
+            trace,
+            ["start", "kill", "start"],
+            "the service never restarted behind its hung kill hook"
+        );
+
+        let escalation = logs
+            .iter()
+            .find(|line| line.starts_with("kill timeout expired after 0.30s"))
+            .unwrap_or_else(|| panic!("nothing reported the kill timeout: {:?}", logs));
+        let hook_kill = escalation
+            .find("killed the kill command")
+            .unwrap_or_else(|| panic!("the hung kill hook was not killed: {}", escalation));
+        let service_kill = escalation
+            .find("sent SIGKILL")
+            .unwrap_or_else(|| panic!("the service was not force killed: {}", escalation));
+        assert!(
+            hook_kill < service_kill,
+            "the hung kill hook must be killed before the service: {}",
+            escalation
         );
     }
 
