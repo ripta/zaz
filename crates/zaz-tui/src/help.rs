@@ -49,7 +49,14 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("[/]", "Previous/next page"),
         ],
     ),
-    ("General", &[("q", "Quit"), ("?", "Toggle this help")]),
+    (
+        "General",
+        &[
+            ("q", "Quit, leave the daemon running"),
+            ("Q", "Quit and stop the daemon"),
+            ("?", "Toggle this help"),
+        ],
+    ),
 ];
 
 /// Draw the help overlay.

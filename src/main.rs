@@ -736,7 +736,7 @@ async fn try_main() -> Result<()> {
             let tui_options = TuiOptions::from_cli_and_user_config(&cli, &user_config);
             run_tui(
                 &config_path,
-                target.socket(),
+                &target,
                 &tui_options,
                 cli.debug,
                 daemon_log_file.as_deref(),
@@ -1977,12 +1977,13 @@ pub(crate) fn start_daemon_via_launcher(
 
 async fn run_tui(
     config_path: &Path,
-    socket_path: &Path,
+    target: &DaemonTarget,
     options: &TuiOptions,
     debug: bool,
     daemon_log_file: Option<&Path>,
     daemon_output_log: &Path,
 ) -> Result<()> {
+    let socket_path = target.socket();
     tracing::info!(
         config = %config_path.display(),
         style = ?options.style,
@@ -2114,7 +2115,7 @@ async fn run_tui(
     }
 
     // Create TUI app
-    use zaz_tui::{App, TuiStyle};
+    use zaz_tui::{App, QuitAction, TuiStyle};
     let style = TuiStyle::from(options.style);
     let user_config = zaz_config::UserConfig {
         no_autostart: options.no_autostart,
@@ -2140,12 +2141,16 @@ async fn run_tui(
     // Run TUI
     let result = app.run();
     match &result {
-        Ok(()) => tracing::debug!("TUI exited cleanly"),
+        Ok(action) => tracing::debug!(?action, "TUI exited cleanly"),
         Err(e) => tracing::debug!(error = %e, "TUI exited with error"),
     }
-    result?;
 
-    Ok(())
+    // The stop runs on the restored terminal and is awaited like `zaz stop`, so the process
+    // cannot exit before the daemon has the request, and a refused stop is reported.
+    match result? {
+        QuitAction::Detach => Ok(()),
+        QuitAction::StopDaemon => stop_daemon(target).await,
+    }
 }
 
 fn now_ms() -> u64 {

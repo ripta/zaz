@@ -12,7 +12,7 @@ pub mod logs;
 pub mod styles;
 mod ui;
 
-pub use app::{App, Focus, InputMode, TuiStyle};
+pub use app::{App, Focus, InputMode, QuitAction, TuiStyle};
 pub use daemon::{ClientCommand, DaemonConnection, LogLine, LogSource};
 pub use error::TuiError;
 pub use events::Event;

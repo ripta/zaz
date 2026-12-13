@@ -141,12 +141,18 @@ re-enables lazy loading.
 
 | Key | Action |
 |-----|--------|
-| `q` | Quit the TUI |
-| `Ctrl+C` | Quit the TUI (alternative) |
+| `q` | Quit the TUI and leave the daemon running |
+| `Q` | Quit the TUI and stop the daemon |
+| `Ctrl+C` | Quit the TUI (alternative to `q`) |
 | `?` | Open the help overlay |
 
-`q` only quits when no modifier is held; `Shift+q` (uppercase `Q`) is
-ignored. With `--stop-on-exit`, quitting also stops the connected daemon.
+`q` only quits when no modifier is held. While typing a filter or search, `q`
+and `Q` are typed into the input, and only `Ctrl+C` quits.
+
+`Q` always stops the connected daemon. With `--stop-on-exit`, `q` and `Ctrl+C`
+stop it too. The stop runs after the terminal is restored, the same way
+`zaz stop` does. If the daemon refuses it, zaz prints the error and exits
+nonzero.
 
 ## Esc behavior
 

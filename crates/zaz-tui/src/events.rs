@@ -3,6 +3,8 @@
 use crossterm::event::{self, KeyCode, KeyEvent, KeyModifiers};
 use std::time::Duration;
 
+use crate::app::InputMode;
+
 /// Events that can occur in the TUI.
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -29,18 +31,22 @@ pub fn poll(timeout: Duration) -> std::io::Result<Option<Event>> {
     }
 }
 
-/// Check if the event is a quit command.
-pub fn is_quit(event: &Event) -> bool {
-    matches!(
-        event,
+/// Check if the event quits the TUI.
+///
+/// `Ctrl+C` quits from every input mode. A plain `q` quits only in normal mode, since filter
+/// and search input must accept it as a character.
+pub fn is_quit(event: &Event, mode: InputMode) -> bool {
+    match event {
+        Event::Key(KeyEvent {
+            code: KeyCode::Char('c'),
+            modifiers: KeyModifiers::CONTROL,
+            ..
+        }) => true,
         Event::Key(KeyEvent {
             code: KeyCode::Char('q'),
             modifiers: KeyModifiers::NONE,
             ..
-        }) | Event::Key(KeyEvent {
-            code: KeyCode::Char('c'),
-            modifiers: KeyModifiers::CONTROL,
-            ..
-        })
-    )
+        }) => mode == InputMode::Normal,
+        _ => false,
+    }
 }
