@@ -321,6 +321,37 @@ fn workspace_supervisor_stops_its_members_on_sigterm() {
     );
 }
 
+/// A supervisor killed outright takes the members it spawned down with it, and leaves a member
+/// it adopted alone. Catches a member that cannot tell its supervisor is gone, which then runs
+/// on with every service and no owner.
+#[test]
+fn workspace_members_shut_down_when_the_supervisor_is_killed() {
+    let ws = Workspace::new();
+    let a = ws.member("a", long_running_config());
+    let b = ws.member("b", long_running_config());
+    let a_sock = ws.member_socket(&a);
+    let b_sock = ws.member_socket(&b);
+
+    // a is pre-started and adopted; b is spawned by the supervisor.
+    assert!(ws.start_single(&a).status.success());
+    assert!(ws.wait_running(&a_sock, Duration::from_secs(10)));
+
+    let start = ws.start_workspace(&[&a, &b]);
+    assert!(start.status.success());
+    assert!(ws.wait_running(&b_sock, Duration::from_secs(10)));
+
+    signal(&supervisor_pid(&start), "KILL");
+
+    assert!(
+        ws.wait_socket_gone(&b_sock, Duration::from_secs(10)),
+        "spawned member b outlived the supervisor"
+    );
+    assert!(
+        ws.status_running(&a_sock),
+        "adopted member a should be left running"
+    );
+}
+
 /// A member config whose service ignores SIGTERM, so only its daemon's escalation stops it.
 fn stubborn_service_config(pid_file: &Path) -> String {
     format!(

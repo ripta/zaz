@@ -392,7 +392,7 @@ impl Supervisor {
         }
 
         let mut handle =
-            crate::start_daemon_via_launcher(config_path, &socket, self.debug, None, &output_log)?;
+            crate::start_owned_daemon_via_launcher(config_path, &socket, self.debug, &output_log)?;
 
         // The member returns on its first reply and stays up whatever its first load reports.
         // Its load error shows in the aggregate, and a workspace reload retries it.

@@ -19,11 +19,13 @@ use zaz_mcp::McpError;
 use zaz_process::{CancelHandle, DaemonLauncher, LaunchHandle, TERMINATE_GRACE};
 
 mod env_view;
+mod lifeline;
 mod signals;
 mod startup;
 mod status_view;
 mod supervisor;
 
+use lifeline::Lifeline;
 use signals::{ShutdownSignal, ShutdownSignals};
 use startup::{
     check_daemon_availability, print_load_error, shut_down_spawned, wait_for_first_reply,
@@ -518,13 +520,22 @@ async fn try_main() -> Result<()> {
             let config_path = find_config(&config, &current_dir)?;
             run_tasks(&config_path).await
         }
-        Some(Commands::Daemon { quiet }) => {
+        Some(Commands::Daemon {
+            quiet,
+            exit_when_stdin_closes,
+        }) => {
             prepare_log_files(&explicit_log_paths)?;
             _log_guard = init_tracing(cli.debug, false, cli.log_file.as_deref());
             let config = at_most_one_config(&cli.config)?;
             let config_path = find_config(&config, &current_dir)?;
             let target = resolve_command_target(&config, cli.socket.clone(), &current_dir)?;
-            run_daemon(&config_path, target.socket(), quiet).await
+            let lifeline = if exit_when_stdin_closes {
+                Lifeline::watch_stdin()?
+            } else {
+                Lifeline::none()
+            };
+
+            run_daemon(&config_path, target.socket(), quiet, lifeline).await
         }
         Some(Commands::Start) => {
             let daemon_log_file =
@@ -1050,7 +1061,12 @@ async fn run_tasks(config_path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn run_daemon(config_path: &Path, socket_path: &Path, quiet: bool) -> Result<()> {
+async fn run_daemon(
+    config_path: &Path,
+    socket_path: &Path,
+    quiet: bool,
+    mut lifeline: Lifeline,
+) -> Result<()> {
     // Check if a daemon is already running by trying to connect and send a request
     let check_timeout = Duration::from_secs(1);
     match tokio::time::timeout(check_timeout, Client::connect(socket_path)).await {
@@ -1108,6 +1124,11 @@ async fn run_daemon(config_path: &Path, socket_path: &Path, quiet: bool) -> Resu
         tokio::select! {
             signal = signals.recv() => {
                 tracing::info!(%signal, "received shutdown signal");
+                break;
+            }
+
+            _ = lifeline.closed() => {
+                tracing::warn!("the supervisor that launched this daemon is gone; shutting down");
                 break;
             }
 
@@ -1927,6 +1948,26 @@ pub(crate) fn start_daemon_via_launcher(
     let args = build_daemon_args(config_path, socket_path, debug, log_file)?;
     let mut launcher = DaemonLauncher::new(exe, output_log);
     launcher.args(args);
+    Ok(launcher.launch()?)
+}
+
+/// Launch a daemon that lives only as long as the returned handle's owner does.
+///
+/// The daemon shuts itself down once the handle is dropped or this process exits, however it
+/// exits. A workspace supervisor launches its members this way, so a supervisor that is killed
+/// outright does not leave them running.
+pub(crate) fn start_owned_daemon_via_launcher(
+    config_path: &Path,
+    socket_path: &Path,
+    debug: bool,
+    output_log: &Path,
+) -> Result<LaunchHandle> {
+    let exe = resolve_autostart_executable()?;
+    let mut args = build_daemon_args(config_path, socket_path, debug, None)?;
+    args.push(OsString::from("--exit-when-stdin-closes"));
+
+    let mut launcher = DaemonLauncher::new(exe, output_log);
+    launcher.lifeline().args(args);
     Ok(launcher.launch()?)
 }
 

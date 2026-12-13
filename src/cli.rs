@@ -73,6 +73,11 @@ pub enum Commands {
         /// Suppress process output logging
         #[arg(short, long)]
         quiet: bool,
+
+        /// Shut down when stdin reaches end-of-file (internal; set by a workspace supervisor,
+        /// which holds the other end of the pipe for as long as it lives)
+        #[arg(long, hide = true)]
+        exit_when_stdin_closes: bool,
     },
 
     /// Start the daemon in the background, wait for it to load its configuration, and exit
