@@ -23,7 +23,7 @@ use tokio::sync::{broadcast, mpsc};
 use zaz_config::{Config, Group, LogStorageBackend};
 use zaz_process::{
     CancelHandle, CommandOutput, Executor, GroupRegistry, HookRun, KillAction, OutputLine,
-    ProcessError, ReadyPoll, Service, StopEscalation, TaskRunner,
+    ProcessError, ReadyPoll, Service, StopEscalation, TaskRunner, TERMINATE_GRACE,
 };
 use zaz_vars::Context;
 use zaz_watch::{FileEvent, PatternSet, Watcher, WatcherConfig};
@@ -2708,11 +2708,21 @@ impl Engine {
     /// Stops every service, through its `stop_command` where one is configured and by
     /// SIGTERM otherwise, waits up to each service's own `stop_timeout` for it to exit, then
     /// force kills whatever is still running.
+    ///
+    /// A task still running is sent SIGTERM alongside the services, and SIGKILL once
+    /// [`TERMINATE_GRACE`] has passed.
     pub async fn shutdown(&mut self) -> Result<(), DaemonError> {
         const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
         tracing::info!("shutting down");
         self.state.status = DaemonStatus::Stopping;
+
+        let running_tasks = self.task_groups.pgids();
+        if !running_tasks.is_empty() {
+            tracing::info!(groups = ?running_tasks, "stopping running tasks");
+            self.task_groups.terminate();
+        }
+        let task_deadline = tokio::time::Instant::now() + TERMINATE_GRACE;
 
         let config_dir = self
             .config_path
@@ -2775,12 +2785,40 @@ impl Engine {
             tokio::time::sleep(POLL_INTERVAL).await;
         }
 
+        self.wait_for_task_groups(task_deadline).await;
+
         // Drain any residual log lines from the ingestion channel and run the
         // shutdown-time flush hook. The memory backend's `flush_now` is a
         // no-op; persistent backends commit and checkpoint here.
         self.log_store.drain_and_flush_now()?;
 
         Ok(())
+    }
+
+    /// Wait for the signalled task groups to exit, and kill whatever is left at `deadline`.
+    ///
+    /// The wait watches the group registry, not the completion channel. Processing a completion
+    /// here would start the services of a group whose tasks had just finished.
+    async fn wait_for_task_groups(&self, deadline: tokio::time::Instant) {
+        const POLL_INTERVAL: Duration = Duration::from_millis(20);
+        const KILL_GRACE: Duration = Duration::from_secs(1);
+
+        while !self.task_groups.is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+
+        let stubborn = self.task_groups.pgids();
+        if stubborn.is_empty() {
+            return;
+        }
+
+        tracing::warn!(groups = ?stubborn, "tasks ignored SIGTERM; sending SIGKILL");
+        self.task_groups.kill();
+
+        let killed_by = tokio::time::Instant::now() + KILL_GRACE;
+        while !self.task_groups.is_empty() && tokio::time::Instant::now() < killed_by {
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
     }
 
     /// Restart a specific group.
@@ -6960,6 +6998,89 @@ stop_timeout = "{timeout}"
             "shutdown fell back to the fixed grace period instead of the service's own \
              stop_timeout, taking {:?}",
             elapsed
+        );
+    }
+
+    /// Write a config whose only task records its process group and then outlives the test.
+    fn write_long_task_config(config_path: &Path, pid_path: &Path, body: &str) {
+        let config = format!(
+            r#"
+[[group]]
+name = "slow"
+patterns = ["*.never-matches"]
+
+[[group.task]]
+name = "slow"
+command = "{body}"
+"#,
+            body = body.replace("{pid}", &pid_path.display().to_string()),
+        );
+        std::fs::write(config_path, config).unwrap();
+    }
+
+    /// Poll until the task has written its process group, and return it.
+    async fn wait_for_task_group(pid_path: &Path) -> i32 {
+        for _ in 0..200 {
+            if let Ok(text) = std::fs::read_to_string(pid_path) {
+                if let Ok(pgid) = text.trim().parse() {
+                    return pgid;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        panic!("task never recorded its process group");
+    }
+
+    /// A task still running at shutdown is stopped with the daemon. Catches a shutdown that
+    /// walks only the services, which leaves the task's process group running with no owner.
+    #[tokio::test]
+    async fn test_shutdown_stops_a_running_task() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        let pid_path = temp_dir.path().join("pid");
+
+        write_long_task_config(&config_path, &pid_path, "echo $$ > '{pid}'; exec sleep 60");
+
+        let mut engine = Engine::new(&config_path).unwrap();
+        engine.startup().await.unwrap();
+        let pgid = wait_for_task_group(&pid_path).await;
+
+        engine.shutdown().await.unwrap();
+
+        assert!(
+            !zaz_process::SignalHandler::group_is_alive(pgid),
+            "task group {pgid} outlived the shutdown"
+        );
+    }
+
+    /// A task that ignores SIGTERM is killed once the grace period runs out. The wait is the
+    /// real grace period, since the escalation is the contract and nothing cheaper reaches it.
+    #[tokio::test]
+    async fn test_shutdown_kills_a_task_that_ignores_sigterm() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        let pid_path = temp_dir.path().join("pid");
+
+        write_long_task_config(
+            &config_path,
+            &pid_path,
+            "trap '' TERM; echo $$ > '{pid}'; while true; do sleep 1; done",
+        );
+
+        let mut engine = Engine::new(&config_path).unwrap();
+        engine.startup().await.unwrap();
+        let pgid = wait_for_task_group(&pid_path).await;
+
+        engine.shutdown().await.unwrap();
+
+        assert!(
+            !zaz_process::SignalHandler::group_is_alive(pgid),
+            "task group {pgid} ignored SIGTERM and outlived the shutdown"
         );
     }
 
