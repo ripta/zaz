@@ -288,7 +288,8 @@ removes or rebuilds. A rebuilt group's services start only after the old
 ones are gone. So a reload can take as long as its slowest stop:
 `stop_timeout`, plus `kill_timeout` where a `kill_command` does the force
 kill. The daemon answers status and log requests meanwhile, and refuses a
-restart as `daemon_busy`.
+restart as `daemon_busy`. It does not poll the services of the other groups
+during the wait. An exit there is noticed once the reload returns.
 
 Every hook is best-effort and never blocks the lifecycle step it belongs
 to. A nonzero exit is reported and the start or stop proceeds anyway.

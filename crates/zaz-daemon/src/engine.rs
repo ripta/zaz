@@ -8180,6 +8180,21 @@ stop_timeout = "{timeout}"
             .unwrap()
     }
 
+    /// Whether a process group is still there after it was given a second to be reaped. A
+    /// killed group reads alive until its last member is reaped, which the reload does not
+    /// wait for.
+    async fn group_survives(pgid: i32) -> bool {
+        for _ in 0..50 {
+            if !zaz_process::SignalHandler::group_is_alive(pgid) {
+                return false;
+            }
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        true
+    }
+
     /// A reload that removes a group sees its services through their stop, force kill
     /// included. Catches a reload that drops a service still ignoring its stop signal, which
     /// leaves it running with nothing left to enforce its stop timeout.
@@ -8213,13 +8228,62 @@ command = "true"
         .unwrap();
 
         let result = engine.reload_config().await;
-        let alive_after_reload = zaz_process::SignalHandler::group_is_alive(removed);
+        let alive_after_reload = group_survives(removed).await;
         engine.shutdown().await.unwrap();
 
         assert!(
             matches!(result, ReloadResult::Success { .. }),
             "the reload failed: {result:?}"
         );
+        assert!(
+            !alive_after_reload,
+            "the reload dropped service group {removed} while it was still running"
+        );
+    }
+
+    /// A reload hands the force kill of a removed service to its `kill_command`, as a
+    /// restart and a shutdown do. Catches a reload that drops the service before the hook
+    /// could run, or that kills by signal past a configured hook.
+    #[tokio::test]
+    async fn test_reload_runs_the_kill_command_of_a_removed_service() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let paths = hook_paths(temp_dir.path());
+
+        let kill_command = format!("kill_command = \"{}\"", tracing_killer(&paths, "kill"));
+        write_stop_hook_config(&paths, "200ms", true, &kill_command);
+
+        let mut engine = stubborn_engine(&paths.config);
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+        wait_until_trapping(&paths.ready).await;
+        let removed = recorded_pgid(&paths.pid);
+
+        std::fs::write(
+            &paths.config,
+            r#"
+[[group]]
+name = "other"
+patterns = ["*.never-matches"]
+
+[[group.task]]
+name = "noop"
+command = "true"
+"#,
+        )
+        .unwrap();
+
+        let result = engine.reload_config().await;
+        let alive_after_reload = group_survives(removed).await;
+        let trace = read_trace(&paths.trace);
+        engine.shutdown().await.unwrap();
+
+        assert!(
+            matches!(result, ReloadResult::Success { .. }),
+            "the reload failed: {result:?}"
+        );
+        assert_eq!(trace, ["start", "kill"], "the kill hook did not run");
         assert!(
             !alive_after_reload,
             "the reload dropped service group {removed} while it was still running"
@@ -8246,7 +8310,7 @@ command = "true"
         write_stop_hook_config(&paths, "250ms", true, "");
 
         let result = engine.reload_config().await;
-        let old_alive_after_reload = zaz_process::SignalHandler::group_is_alive(old);
+        let old_alive_after_reload = group_survives(old).await;
 
         let trace = pump_until_trace(&mut engine, &paths.trace, 2).await;
         let logs = service_logs(&mut engine);
