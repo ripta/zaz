@@ -7067,6 +7067,47 @@ stop_timeout = "{timeout}"
         std::fs::write(config_path, config).unwrap();
     }
 
+    /// An engine whose process groups are force killed when the test lets go of it.
+    ///
+    /// A test that fails before its `shutdown` drops the engine with its services still
+    /// running. One that ignores SIGTERM would then loop on after the test run is over.
+    /// After a clean shutdown nothing is left to kill, and the drop does nothing.
+    struct KillOnDrop(Engine);
+
+    impl std::ops::Deref for KillOnDrop {
+        type Target = Engine;
+
+        fn deref(&self) -> &Engine {
+            &self.0
+        }
+    }
+
+    impl std::ops::DerefMut for KillOnDrop {
+        fn deref_mut(&mut self) -> &mut Engine {
+            &mut self.0
+        }
+    }
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let leftover = GroupRegistry::new();
+            let _tracked: Vec<_> = self
+                .0
+                .ledger
+                .live_groups()
+                .iter()
+                .map(|group| leftover.track(group.pgid))
+                .collect();
+
+            leftover.kill();
+        }
+    }
+
+    /// Build an engine for a test whose processes ignore SIGTERM.
+    fn stubborn_engine(config_path: &Path) -> KillOnDrop {
+        KillOnDrop(Engine::new(config_path).unwrap())
+    }
+
     /// Poll until the stubborn service has installed its SIGTERM trap.
     async fn wait_until_trapping(ready_path: &Path) {
         for _ in 0..200 {
@@ -7090,7 +7131,7 @@ stop_timeout = "{timeout}"
 
         write_stubborn_service_config(&config_path, &trace_path, &ready_path, "200ms");
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = stubborn_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&ready_path).await;
@@ -7232,7 +7273,7 @@ kill_command = "true"
 
         write_stubborn_service_config(&config_path, &trace_path, &ready_path, "200ms");
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = stubborn_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&ready_path).await;
@@ -7325,7 +7366,7 @@ command = "{body}"
             "trap '' TERM; echo $$ > '{pid}'; while true; do sleep 1; done",
         );
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = stubborn_engine(&config_path);
         engine.startup().await.unwrap();
         let pgid = wait_for_task_group(&pid_path).await;
 
@@ -7493,6 +7534,40 @@ stop_timeout = "{timeout}"
             .collect()
     }
 
+    /// The guard these tests build their engines through ends what a test left running.
+    /// Catches a failed test leaving a SIGTERM-ignoring service behind for good, which the
+    /// failing test itself cannot report.
+    #[tokio::test]
+    async fn test_an_engine_dropped_without_a_shutdown_kills_its_services() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let paths = hook_paths(temp_dir.path());
+
+        write_stop_hook_config(&paths, "5s", true, "");
+
+        let mut engine = stubborn_engine(&paths.config);
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+        wait_until_trapping(&paths.ready).await;
+
+        let pgid: i32 = std::fs::read_to_string(&paths.pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        drop(engine);
+
+        for _ in 0..100 {
+            if !zaz_process::SignalHandler::group_is_alive(pgid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        panic!("service group {pgid} outlived the engine that started it");
+    }
+
     #[tokio::test]
     async fn test_stop_command_replaces_the_restart_signal() {
         use tempfile::TempDir;
@@ -7510,7 +7585,7 @@ stop_timeout = "{timeout}"
             ),
         );
 
-        let mut engine = Engine::new(&paths.config).unwrap();
+        let mut engine = stubborn_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -7558,7 +7633,7 @@ stop_timeout = "{timeout}"
             ),
         );
 
-        let mut engine = Engine::new(&paths.config).unwrap();
+        let mut engine = stubborn_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -7599,7 +7674,7 @@ stop_timeout = "{timeout}"
             ),
         );
 
-        let mut engine = Engine::new(&paths.config).unwrap();
+        let mut engine = stubborn_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -7646,7 +7721,7 @@ stop_timeout = "{timeout}"
             ),
         );
 
-        let mut engine = Engine::new(&paths.config).unwrap();
+        let mut engine = stubborn_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -7684,7 +7759,7 @@ stop_timeout = "{timeout}"
             ),
         );
 
-        let mut engine = Engine::new(&paths.config).unwrap();
+        let mut engine = stubborn_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -7736,7 +7811,7 @@ stop_timeout = "{timeout}"
             ),
         );
 
-        let mut engine = Engine::new(&paths.config).unwrap();
+        let mut engine = stubborn_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -7798,7 +7873,7 @@ stop_timeout = "{timeout}"
             ),
         );
 
-        let mut engine = Engine::new(&paths.config).unwrap();
+        let mut engine = stubborn_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -7847,7 +7922,7 @@ stop_timeout = "{timeout}"
             ),
         );
 
-        let mut engine = Engine::new(&paths.config).unwrap();
+        let mut engine = stubborn_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -7896,7 +7971,7 @@ stop_timeout = "{timeout}"
             ),
         );
 
-        let mut engine = Engine::new(&paths.config).unwrap();
+        let mut engine = stubborn_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -7947,7 +8022,7 @@ stop_timeout = "{timeout}"
             ),
         );
 
-        let mut engine = Engine::new(&paths.config).unwrap();
+        let mut engine = stubborn_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;

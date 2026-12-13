@@ -1086,13 +1086,43 @@ mod tests {
         config
     }
 
+    /// A service that is force killed when the test lets go of it.
+    ///
+    /// A `Service` leaves its child running when dropped. A test that ends with a
+    /// SIGTERM-ignoring service still up, by design or by a failed assertion, would
+    /// otherwise leave that shell looping after the test run is over.
+    struct KillOnDrop(Service);
+
+    impl std::ops::Deref for KillOnDrop {
+        type Target = Service;
+
+        fn deref(&self) -> &Service {
+            &self.0
+        }
+    }
+
+    impl std::ops::DerefMut for KillOnDrop {
+        fn deref_mut(&mut self) -> &mut Service {
+            &mut self.0
+        }
+    }
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            self.0.force_kill();
+        }
+    }
+
     /// Build a service whose only way out is the escalation to SIGKILL.
-    fn stubborn_service(stop_timeout: Option<Duration>) -> Service {
+    fn stubborn_service(stop_timeout: Option<Duration>) -> KillOnDrop {
         let mut config = ServiceCommand::new("svc", "unused");
         config.no_pty = true;
         config.stop_timeout = stop_timeout.map(zaz_config::HumanDuration::new);
 
-        Service::new(config, Executor::new(Some("/bin/sh".to_string())))
+        KillOnDrop(Service::new(
+            config,
+            Executor::new(Some("/bin/sh".to_string())),
+        ))
     }
 
     /// A command that ignores SIGTERM, touching `ready` once the trap is installed.
@@ -1420,6 +1450,31 @@ mod tests {
         );
     }
 
+    /// The guard these tests build their services through ends a service nothing else
+    /// stopped. Catches a test run that leaves SIGTERM-ignoring shells behind, which no
+    /// assertion in the test that started them would notice.
+    #[tokio::test]
+    async fn test_a_service_still_running_when_its_test_ends_is_killed() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let ready = temp_dir.path().join("trapping");
+
+        let mut service = stubborn_service(None);
+        service.start(&stubborn_command(&ready)).unwrap();
+        wait_until_trapping(&ready).await;
+
+        let pgid = service.pid().expect("a started service has a pid") as i32;
+        drop(service);
+
+        for _ in 0..100 {
+            if !SignalHandler::group_is_alive(pgid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        panic!("service group {pgid} outlived the test that started it");
+    }
+
     #[tokio::test]
     async fn test_a_kill_command_replaces_the_escalation_signal() {
         let temp_dir = tempfile::TempDir::new().unwrap();
@@ -1429,7 +1484,10 @@ mod tests {
         config.no_pty = true;
         config.stop_timeout = Some(zaz_config::HumanDuration::new(Duration::from_millis(100)));
         config.kill_command = Some("true".to_string());
-        let mut service = Service::new(config, Executor::new(Some("/bin/sh".to_string())));
+        let mut service = KillOnDrop(Service::new(
+            config,
+            Executor::new(Some("/bin/sh".to_string())),
+        ));
 
         service.start(&stubborn_command(&ready)).unwrap();
         wait_until_trapping(&ready).await;
@@ -1446,14 +1504,17 @@ mod tests {
     }
 
     /// Build a stubborn service whose force kill runs through a kill command.
-    fn kill_command_service(kill_timeout: Option<Duration>) -> Service {
+    fn kill_command_service(kill_timeout: Option<Duration>) -> KillOnDrop {
         let mut config = ServiceCommand::new("svc", "unused");
         config.no_pty = true;
         config.stop_timeout = Some(zaz_config::HumanDuration::new(Duration::from_millis(100)));
         config.kill_command = Some("true".to_string());
         config.kill_timeout = kill_timeout.map(zaz_config::HumanDuration::new);
 
-        Service::new(config, Executor::new(Some("/bin/sh".to_string())))
+        KillOnDrop(Service::new(
+            config,
+            Executor::new(Some("/bin/sh".to_string())),
+        ))
     }
 
     #[test]
@@ -1736,14 +1797,21 @@ mod tests {
     }
 
     /// Build a service whose readiness window is under the test's control.
-    fn ready_service(check: Option<&str>, interval: Option<u64>, timeout: Option<u64>) -> Service {
+    fn ready_service(
+        check: Option<&str>,
+        interval: Option<u64>,
+        timeout: Option<u64>,
+    ) -> KillOnDrop {
         let mut config = ServiceCommand::new("svc", "sleep 30");
         config.no_pty = true;
         config.ready_check = check.map(str::to_string);
         config.ready_poll_interval = interval.map(zaz_config::HumanDuration::from_millis);
         config.ready_timeout = timeout.map(zaz_config::HumanDuration::from_millis);
 
-        Service::new(config, Executor::new(Some("/bin/sh".to_string())))
+        KillOnDrop(Service::new(
+            config,
+            Executor::new(Some("/bin/sh".to_string())),
+        ))
     }
 
     /// Start a probe and drive it to completion, the way the daemon's detached task does.
