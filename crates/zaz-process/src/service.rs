@@ -1,7 +1,7 @@
 //! Service process management.
 
 use crate::executor::{CommandOutput, OutputLine, StreamingRun};
-use crate::pty::ManagedChild;
+use crate::pty::{ManagedChild, OutputPipes};
 use crate::{Executor, ProcessError, SignalHandler};
 use nix::sys::signal::Signal;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -166,6 +166,10 @@ struct ReadyState {
     next_attempt: Instant,
     probe: Option<TrackedProbe>,
     attempts: u32,
+
+    /// Set once a window past its deadline has handed out the probe it still owed. It is
+    /// when that probe's time runs out.
+    owed_probe_deadline: Option<Instant>,
 
     /// What the most recent failing probe printed, kept across probes for the message a
     /// readiness timeout logs.
@@ -545,6 +549,7 @@ impl Service {
             next_attempt: now,
             probe: None,
             attempts: 0,
+            owed_probe_deadline: None,
             last_failure: None,
         });
     }
@@ -579,6 +584,10 @@ impl Service {
     ///
     /// A window that has never dispatched a probe cannot time out. A `ready_timeout` too
     /// short to contain one poll tick still gets its one check.
+    ///
+    /// Nor can a window time out while it owes a probe. A caller that polls late, past a
+    /// probe that fell due inside the window, gets that probe as `Due` once before the
+    /// timeout.
     pub fn poll_readiness(&mut self, now: Instant) -> ReadyPoll {
         let Some(ready) = self.ready.as_mut() else {
             return ReadyPoll::Idle;
@@ -612,6 +621,24 @@ impl Service {
             return ReadyPoll::Due {
                 first: ready.attempts == 0,
             };
+        }
+
+        // The caller may not have polled for a while, and a probe that fell due inside the
+        // window may never have run. The window owes that one probe before it closes, or a
+        // service that became ready during the gap is reported as timed out.
+        //
+        // The owed probe gets the time it would have had left when it fell due. A check that
+        // hangs is still killed, and a late poll never buys more than the window allowed.
+        match ready.owed_probe_deadline {
+            Some(owed_until) if probe_running && now < owed_until => return ReadyPoll::Waiting,
+            Some(_) => {}
+            None if !probe_running && ready.next_attempt <= ready.deadline => {
+                let left = ready.deadline.duration_since(ready.next_attempt);
+                ready.owed_probe_deadline = Some(now + left);
+
+                return ReadyPoll::Due { first: false };
+            }
+            None => {}
         }
 
         let last_failure = ready.last_failure.take();
@@ -1083,6 +1110,14 @@ impl Service {
     /// - The service is not using a PTY
     pub fn try_clone_reader(&self) -> Option<Box<dyn std::io::Read + Send>> {
         self.child.as_ref().and_then(|c| c.try_clone_reader())
+    }
+
+    /// Take the output pipes of a service running without a PTY.
+    ///
+    /// Returns None when the service is not running or uses a PTY. The caller has to read
+    /// both pipes to the end, or the service blocks once one fills.
+    pub fn take_output_pipes(&mut self) -> Option<OutputPipes> {
+        self.child.as_mut().and_then(|c| c.take_pipes())
     }
 
     /// Check if this service uses a PTY.
@@ -1973,6 +2008,89 @@ mod tests {
             ),
             "the window bounds waiting; it must not overrule an answer already in"
         );
+    }
+
+    /// The daemon can go seconds without polling a service, such as while a reload waits on a
+    /// slow stop elsewhere. Catches a window that times out on the first poll after such a gap
+    /// without running the probe that fell due inside it, which fails a service that became
+    /// ready meanwhile. It cannot show what makes the daemon poll late.
+    #[tokio::test]
+    async fn test_a_probe_that_fell_due_inside_the_window_runs_after_a_late_poll() {
+        let mut service = ready_service(Some("unused"), Some(100), Some(4_000));
+        service.arm_readiness();
+
+        probe(&mut service, "false").await;
+
+        let late = Instant::now() + Duration::from_secs(60);
+        assert_eq!(
+            service.poll_readiness(late),
+            ReadyPoll::Due { first: false },
+            "a probe was due at 100ms, so the window owes it before it can close"
+        );
+
+        probe(&mut service, "true").await;
+
+        assert!(matches!(
+            service.poll_readiness(late),
+            ReadyPoll::Passed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_a_late_poll_owes_one_probe_and_no_more() {
+        let mut service = ready_service(Some("unused"), Some(100), Some(4_000));
+        service.arm_readiness();
+
+        probe(&mut service, "false").await;
+
+        let late = Instant::now() + Duration::from_secs(60);
+        assert_eq!(
+            service.poll_readiness(late),
+            ReadyPoll::Due { first: false }
+        );
+
+        probe(&mut service, "echo still down >&2; exit 7").await;
+
+        let ReadyPoll::TimedOut { last_failure, .. } = service.poll_readiness(late) else {
+            panic!("the owed probe failed, so the window must close");
+        };
+
+        let failure = last_failure.expect("the owed probe's verdict must survive");
+        assert!(
+            failure.contains("still down"),
+            "the timeout should carry the owed probe's words, got {:?}",
+            failure
+        );
+    }
+
+    #[tokio::test]
+    async fn test_an_owed_probe_gets_the_time_it_had_left_and_is_then_killed() {
+        let mut service = ready_service(Some("sleep 30"), Some(100), Some(4_000));
+        service.arm_readiness();
+
+        probe(&mut service, "false").await;
+
+        let late = Instant::now() + Duration::from_secs(60);
+        assert_eq!(
+            service.poll_readiness(late),
+            ReadyPoll::Due { first: false }
+        );
+
+        let running = service.begin_ready_probe("sleep 30").unwrap();
+
+        // Due at 100ms into a 4s window, the probe had about 3.9s left.
+        assert_eq!(
+            service.poll_readiness(late + Duration::from_secs(3)),
+            ReadyPoll::Waiting
+        );
+        assert!(matches!(
+            service.poll_readiness(late + Duration::from_secs(5)),
+            ReadyPoll::TimedOut { .. }
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), running.run())
+            .await
+            .expect("the closed window left its owed probe running, leaking a shell");
     }
 
     #[test]

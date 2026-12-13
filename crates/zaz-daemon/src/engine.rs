@@ -2,7 +2,7 @@
 //!
 //! The engine ties together configuration, file watching, and process management.
 
-use crate::api::LogLine;
+use crate::api::{LogLine, OutputKind};
 use crate::dependency::DependencyResolver;
 use crate::env::{self, GroupEnv, ProcessRef};
 use crate::evaluate::{self, EvaluatedEnv, Prepared};
@@ -24,7 +24,8 @@ use tokio::sync::{broadcast, mpsc};
 use zaz_config::{Config, Group, LogStorageBackend};
 use zaz_process::{
     CancelHandle, CommandOutput, Executor, ExpiredDeadline, GroupRegistry, HookRun, KillAction,
-    OutputLine, ProcessError, ReadyPoll, Service, StopEscalation, TaskRunner, TERMINATE_GRACE,
+    OutputLine, OutputPipes, ProcessError, ReadyPoll, Service, StopEscalation, TaskRunner,
+    TERMINATE_GRACE,
 };
 use zaz_vars::Context;
 use zaz_watch::{FileEvent, PatternSet, Watcher, WatcherConfig};
@@ -94,6 +95,86 @@ struct TaskExecutionContext {
     groups: GroupRegistry,
     /// The clock the finish is read from.
     clock: SharedClock,
+}
+
+/// Where a running service's output comes from.
+enum OutputSource {
+    /// One stream, with stdout and stderr already merged by the terminal.
+    Pty(Box<dyn std::io::Read + Send>),
+
+    /// The two pipes of a service spawned without a PTY.
+    Pipes(OutputPipes),
+}
+
+/// The output of a service that just spawned, waiting for its readers to start.
+struct ServiceOutput {
+    process: String,
+    group: String,
+    source: OutputSource,
+}
+
+impl ServiceOutput {
+    /// Claim the output of a service that just spawned. Returns None for a service that is
+    /// not running.
+    ///
+    /// Call it once per spawn. A second call hands back pipes that are already taken.
+    fn claim(service: &mut Service, group_name: &str) -> Option<Self> {
+        let source = match service.try_clone_reader() {
+            Some(reader) => OutputSource::Pty(reader),
+            None => OutputSource::Pipes(service.take_output_pipes()?),
+        };
+
+        Some(Self {
+            process: service.name().to_string(),
+            group: group_name.to_string(),
+            source,
+        })
+    }
+}
+
+/// Read one pipe of a service to its end, sending each line to the log store.
+///
+/// The pipe is read even when nobody wants the lines. A pipe left unread fills, and the
+/// service then blocks on its next write. So bytes that are not UTF-8 are replaced, not
+/// treated as an error, and a closed log channel does not end the read.
+async fn read_pipe(
+    pipe: impl tokio::io::AsyncRead + Unpin,
+    process: String,
+    group: String,
+    kind: OutputKind,
+    log_tx: mpsc::Sender<LogLine>,
+) {
+    use tokio::io::AsyncBufReadExt;
+
+    let mut reader = tokio::io::BufReader::new(pipe);
+    let mut line = Vec::new();
+    let mut storing = true;
+
+    loop {
+        line.clear();
+
+        match reader.read_until(b'\n', &mut line).await {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!(process = %process, error = %e, "service pipe read error");
+                break;
+            }
+        }
+
+        let text = String::from_utf8_lossy(&line);
+        let content = text.trim_end();
+        if content.is_empty() || !storing {
+            continue;
+        }
+
+        let log_line = LogLine::process(&process, content)
+            .with_output_kind(kind)
+            .with_group(group.clone());
+        storing = log_tx.send(log_line).await.is_ok();
+    }
+
+    tracing::debug!(process = %process, "service pipe reader finished");
 }
 
 /// Check if output should be suppressed based on silence setting and output kind.
@@ -1700,6 +1781,40 @@ impl Engine {
         Ok(self.log_store.query(query)?)
     }
 
+    /// Start reading a freshly spawned service's output into the logs.
+    fn spawn_output_readers(&self, output: ServiceOutput) {
+        let ServiceOutput {
+            process,
+            group,
+            source,
+        } = output;
+
+        match source {
+            OutputSource::Pty(reader) => self.spawn_pty_reader(process, Some(group), reader),
+            OutputSource::Pipes(pipes) => {
+                if let Some(stdout) = pipes.stdout {
+                    tokio::spawn(read_pipe(
+                        stdout,
+                        process.clone(),
+                        group.clone(),
+                        OutputKind::Stdout,
+                        self.log_store.sender(),
+                    ));
+                }
+
+                if let Some(stderr) = pipes.stderr {
+                    tokio::spawn(read_pipe(
+                        stderr,
+                        process,
+                        group,
+                        OutputKind::Stderr,
+                        self.log_store.sender(),
+                    ));
+                }
+            }
+        }
+    }
+
     /// Spawn a background task to read PTY output and push to logs.
     fn spawn_pty_reader(
         &self,
@@ -2436,8 +2551,7 @@ impl Engine {
         }
 
         // Collect PTY readers for newly started services
-        let mut pty_readers: Vec<(String, Option<String>, Box<dyn std::io::Read + Send>)> =
-            Vec::new();
+        let mut outputs: Vec<ServiceOutput> = Vec::new();
 
         // Build expansion context up front so the mutable borrow on `self.groups`
         // below does not conflict with reads of `self.config` / `self.config_path`.
@@ -2505,14 +2619,7 @@ impl Engine {
                     // respawn it leads to is stamped where it happens.
                     group.state.services[idx].last_started_at = Some(clock.now());
 
-                    // Get PTY reader for streaming output
-                    if let Some(reader) = service.try_clone_reader() {
-                        pty_readers.push((
-                            service.name().to_string(),
-                            Some(group_name.to_string()),
-                            reader,
-                        ));
-                    }
+                    outputs.extend(ServiceOutput::claim(service, group_name));
                 } else {
                     // Signal existing service to restart
                     tracing::info!(service = %service.name(), "signaling service restart");
@@ -2554,9 +2661,9 @@ impl Engine {
             };
         }
 
-        // Spawn PTY reader tasks (outside the mutable borrow)
-        for (process, group, reader) in pty_readers {
-            self.spawn_pty_reader(process, group, reader);
+        // Spawn the output readers outside the mutable borrow.
+        for output in outputs {
+            self.spawn_output_readers(output);
         }
 
         // Note: Cascade to dependents is handled by the caller via propagate_to_dependents()
@@ -2622,8 +2729,7 @@ impl Engine {
             self.ledger_pruned_at = Instant::now();
         }
 
-        let mut pty_readers: Vec<(String, Option<String>, Box<dyn std::io::Read + Send>)> =
-            Vec::new();
+        let mut outputs: Vec<ServiceOutput> = Vec::new();
 
         // Groups whose readiness settled this tick, applied once the borrow below ends. The
         // transition they owe reaches for `&mut self` through the dependency cascade.
@@ -2681,13 +2787,7 @@ impl Engine {
                         service.start(&command).map_err(DaemonError::Process)?;
                         service.arm_readiness();
 
-                        if let Some(reader) = service.try_clone_reader() {
-                            pty_readers.push((
-                                service.name().to_string(),
-                                Some(group_name.clone()),
-                                reader,
-                            ));
-                        }
+                        outputs.extend(ServiceOutput::claim(service, group_name));
 
                         group.state.services[idx].last_started_at = Some(clock.now());
                         group.state.services[idx].status = if service.awaiting_readiness() {
@@ -2771,8 +2871,8 @@ impl Engine {
             }
         }
 
-        for (process, group, reader) in pty_readers {
-            self.spawn_pty_reader(process, group, reader);
+        for output in outputs {
+            self.spawn_output_readers(output);
         }
 
         for (group_name, all_ready) in settled {
@@ -6898,6 +6998,76 @@ no_pty = true
             "service command was not expanded; file contained {:?}",
             contents
         );
+    }
+
+    /// A service without a PTY writes to two pipes. Catches an engine that leaves them unread,
+    /// which loses the output and blocks the service once a pipe's buffer fills. The 20000
+    /// lines are about 109 KB, which blocked the service before its pipes were read.
+    #[tokio::test]
+    async fn test_a_service_without_a_pty_has_both_pipes_read_into_the_logs() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        let marker_path = temp_dir.path().join("done.marker");
+
+        let config = format!(
+            r#"
+[[group]]
+name = "app"
+patterns = ["*.never-matches"]
+
+[[group.service]]
+name = "svc"
+command = "seq 1 20000; echo oops >&2; touch '{marker}'; sleep 30"
+no_pty = true
+"#,
+            marker = marker_path.display(),
+        );
+        std::fs::write(&config_path, config).unwrap();
+
+        let mut engine = Engine::new(&config_path).unwrap();
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+
+        let kind_of = |engine: &Engine, content: &str| {
+            engine
+                .get_logs("svc", None)
+                .unwrap()
+                .into_iter()
+                .find(|line| line.content == content)
+                .map(|line| line.output_kind)
+        };
+
+        // The readers hand lines to a bounded channel, so the test drains it as the daemon's
+        // loop does.
+        let mut finished = false;
+        for _ in 0..400 {
+            engine.process_incoming_logs().unwrap();
+
+            if marker_path.exists()
+                && kind_of(&engine, "20000").is_some()
+                && kind_of(&engine, "oops").is_some()
+            {
+                finished = true;
+                break;
+            }
+
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        let wrote_everything = marker_path.exists();
+        let last_stdout = kind_of(&engine, "20000");
+        let stderr = kind_of(&engine, "oops");
+        engine.shutdown().await.unwrap();
+
+        assert!(
+            wrote_everything,
+            "the service never got past its output, so a pipe filled and blocked it"
+        );
+        assert!(finished, "the service's last lines never reached the logs");
+        assert_eq!(last_stdout, Some(OutputKind::Stdout));
+        assert_eq!(stderr, Some(OutputKind::Stderr));
     }
 
     /// Write a config whose service traces its own spawn and whose hook traces itself.

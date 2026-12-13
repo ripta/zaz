@@ -8,6 +8,12 @@ use std::io::{Read, Write};
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
 
+/// The two output pipes of a process spawned without a PTY.
+pub struct OutputPipes {
+    pub stdout: Option<tokio::process::ChildStdout>,
+    pub stderr: Option<tokio::process::ChildStderr>,
+}
+
 /// A child process that may be running in a PTY.
 pub enum ManagedChild {
     /// Regular process spawned via tokio.
@@ -210,6 +216,23 @@ impl ManagedChild {
                 let master = master.lock().ok()?;
                 master.try_clone_reader().ok()
             }
+        }
+    }
+
+    /// Take the stdout and stderr pipes of a process spawned without a PTY.
+    ///
+    /// Returns None for a PTY process, whose output comes through `try_clone_reader`. Either
+    /// pipe is absent once it has been taken.
+    ///
+    /// The caller has to read both to the end. A pipe nobody reads fills, and the process
+    /// then blocks on its next write.
+    pub fn take_pipes(&mut self) -> Option<OutputPipes> {
+        match self {
+            ManagedChild::Regular(child) => Some(OutputPipes {
+                stdout: child.stdout.take(),
+                stderr: child.stderr.take(),
+            }),
+            ManagedChild::Pty { .. } => None,
         }
     }
 

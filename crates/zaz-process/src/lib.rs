@@ -19,7 +19,7 @@ pub use error::ProcessError;
 pub use executor::{CommandOutput, Executor, OutputLine, SpawnHook, StreamingRun};
 pub use groups::{GroupGuard, GroupRegistry};
 pub use launcher::{DaemonLauncher, LaunchHandle};
-pub use pty::ManagedChild;
+pub use pty::{ManagedChild, OutputPipes};
 pub use service::{
     ExpiredDeadline, HookRun, KillAction, ReadyPoll, ReadyProbeRun, Service, ServiceExitInfo,
     ServiceState, StopEscalation,

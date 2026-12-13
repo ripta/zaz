@@ -219,7 +219,7 @@ deprecated aliases for backwards compatibility. New configs should use
 | `kill_timeout` | duration | `10s` | How long `kill_command` gets to end the service before SIGKILL takes over. Requires `kill_command`. |
 | `ready_poll_interval` | duration | `100ms` | How long to wait between `ready_check` runs. Requires `ready_check`; must be non-zero. |
 | `ready_timeout` | duration | `30s` | How long `ready_check` may keep failing before the service is treated as failed to start. Requires `ready_check`. |
-| `no_pty` | bool | `false` | Disable PTY allocation. PTY is on by default so tools like `tailwind --watch` work. |
+| `no_pty` | bool | `false` | Disable PTY allocation. PTY is on by default so tools like `tailwind --watch` work. Without a PTY, the service's stdout and stderr are logged as separate streams. |
 | `silence` | enum | `none` | TUI suppression level. See [`Silence`](#silence). |
 | `delay` | duration | unset | Wait this long after preceding tasks before starting. Alias: `delay_ms`. |
 | `working_dir` | string | inherits | Overrides the group's `working_dir` for this service. A relative path resolves against the config directory. |
@@ -337,6 +337,13 @@ overlap. A check slower than its own interval simply runs back to back.
 `ready_timeout` bounds the whole window. A window always runs its check at
 least once, so a timeout too short to contain a poll tick, zero included,
 means run the check and give up rather than give up without running it.
+
+The daemon can go a while without running checks, such as during a config
+reload that waits on a slow stop. A check that fell due inside the window
+and did not run then still runs once before the window closes. So a service
+that became ready during the pause is not marked `Failed`. A service that
+became ready only after its `ready_timeout`, but before that late check, is
+treated as ready too.
 
 A service reads `Starting` while its window is open. A zero exit promotes it
 to `Running`. A window that closes without one marks it `Failed` and leaves
