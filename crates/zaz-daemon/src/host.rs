@@ -1389,6 +1389,13 @@ mod tests {
         );
         assert!(fixture.host.is_loaded());
 
+        // The engine is built by then, so the budget covers its service's default 10s stop.
+        let budget = stop_budget(&reply);
+        assert!(
+            budget >= Duration::from_secs(10),
+            "the budget should cover the default stop timeout, got {budget:?}"
+        );
+
         fixture.host.shutdown().await.unwrap();
     }
 
@@ -1644,13 +1651,24 @@ mod tests {
     const SLOW_STOP_CONFIG: &str = "[[group]]\nname = \"slow\"\n\n\
                                     [[group.service]]\nname = \"stubborn\"\ncommand = \"sleep 60\"\nstop_timeout = \"30s\"\n\n";
 
-    /// A launcher kills the daemon once the budget it was told runs out. Catches a budget that
-    /// leaves out the services a reload was holding when the shutdown arrived, which would let
-    /// the launcher cut off their stop. It cannot show the launcher's side of that kill.
-    #[tokio::test]
-    async fn a_shutdown_during_a_reload_reports_a_budget_that_covers_the_running_services() {
+    /// The same service with no `stop_timeout`, so it stops within the 10s default.
+    const DEFAULT_STOP_CONFIG: &str = "[[group]]\nname = \"slow\"\n\n\
+                                       [[group.service]]\nname = \"stubborn\"\ncommand = \"sleep 60\"\n\n";
+
+    /// The budget a shutdown answer carries.
+    fn stop_budget(reply: &ApiResponse) -> Duration {
+        let ApiResponse::Ok { stop_budget_ms, .. } = reply else {
+            panic!("expected the shutdown to be accepted, got {reply:?}");
+        };
+
+        Duration::from_millis(stop_budget_ms.expect("a shutdown reports its budget"))
+    }
+
+    /// Load `running`, reload into `incoming` with a group whose start delay holds the apply
+    /// open, and shut down while it applies. Returns the budget the shutdown answered with.
+    async fn stop_budget_of_a_shutdown_during_a_reload(running: &str, incoming: &str) -> Duration {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("zaz.toml"), SLOW_STOP_CONFIG).unwrap();
+        std::fs::write(dir.path().join("zaz.toml"), running).unwrap();
         let mut fixture = Fixture::at(dir);
         fixture.host.begin_first_load();
         fixture.next_outcome().await;
@@ -1658,7 +1676,7 @@ mod tests {
 
         std::fs::write(
             fixture.dir.path().join("zaz.toml"),
-            format!("{SLOW_STOP_CONFIG}{LONG_DELAYED_CONFIG}"),
+            format!("{incoming}{LONG_DELAYED_CONFIG}"),
         )
         .unwrap();
         let _reply = fixture.reload().await;
@@ -1674,16 +1692,36 @@ mod tests {
             ),
         );
 
-        let ApiResponse::Ok { stop_budget_ms, .. } = reply else {
-            panic!("expected the shutdown to be accepted, got {reply:?}");
-        };
-        let budget = Duration::from_millis(stop_budget_ms.expect("a shutdown reports its budget"));
+        fixture.host.shutdown().await.unwrap();
+
+        stop_budget(&reply)
+    }
+
+    /// A launcher kills the daemon once the budget it was told runs out. Catches a budget that
+    /// leaves out the services a reload was holding when the shutdown arrived, which would let
+    /// the launcher cut off their stop. It cannot show the launcher's side of that kill.
+    #[tokio::test]
+    async fn a_shutdown_during_a_reload_reports_a_budget_that_covers_the_running_services() {
+        let budget =
+            stop_budget_of_a_shutdown_during_a_reload(SLOW_STOP_CONFIG, SLOW_STOP_CONFIG).await;
+
         assert!(
             budget >= Duration::from_secs(30),
             "the budget should cover the 30s stop_timeout, got {budget:?}"
         );
+    }
 
-        fixture.host.shutdown().await.unwrap();
+    /// The shutdown can land after the apply swapped the configs, when the incoming services
+    /// are the ones running. Catches a budget taken from the running config alone.
+    #[tokio::test]
+    async fn a_shutdown_during_a_reload_reports_a_budget_that_covers_the_incoming_services() {
+        let budget =
+            stop_budget_of_a_shutdown_during_a_reload(DEFAULT_STOP_CONFIG, SLOW_STOP_CONFIG).await;
+
+        assert!(
+            budget >= Duration::from_secs(30),
+            "the budget should cover the incoming 30s stop_timeout, got {budget:?}"
+        );
     }
 
     #[tokio::test]
