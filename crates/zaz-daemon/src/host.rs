@@ -35,6 +35,9 @@ use zaz_process::{CancelHandle, TERMINATE_GRACE};
 
 type Waiter = oneshot::Sender<ApiResponse>;
 
+/// How long a shutdown waits for a command that an abandoned load was running.
+const ABANDONED_WAIT: Duration = Duration::from_secs(TERMINATE_GRACE.as_secs() + 1);
+
 enum Slot {
     /// No engine is built. `error` is why the first load failed, once one has.
     Unloaded {
@@ -339,8 +342,7 @@ impl DaemonHost {
     }
 
     async fn wait_for_abandoned(&self) {
-        let limit = TERMINATE_GRACE + Duration::from_secs(1);
-        let deadline = tokio::time::Instant::now() + limit;
+        let deadline = tokio::time::Instant::now() + ABANDONED_WAIT;
 
         while self.abandoned.iter().any(|cancel| !cancel.is_idle()) {
             if tokio::time::Instant::now() >= deadline {
@@ -448,7 +450,18 @@ impl DaemonHost {
             let _ = waiter.send(shutting_down_response());
         }
 
-        ApiResponse::ok_with_message("shutting down")
+        ApiResponse::shutting_down(self.stop_budget())
+    }
+
+    /// How long [`DaemonHost::shutdown`] may take: the engine's own stop, then the wait for a
+    /// command an abandoned load was running.
+    fn stop_budget(&self) -> Duration {
+        let engine = match &self.slot {
+            Slot::Loaded(engine) => engine.stop_budget(),
+            Slot::Unloaded { .. } => Duration::ZERO,
+        };
+
+        engine + ABANDONED_WAIT
     }
 
     /// Apply a finished run to whatever the host holds, and say how it went.
@@ -832,7 +845,7 @@ mod tests {
 
     fn message(response: &ApiResponse) -> &str {
         match response {
-            ApiResponse::Ok { message } => message.as_deref().unwrap_or(""),
+            ApiResponse::Ok { message, .. } => message.as_deref().unwrap_or(""),
             ApiResponse::Error { message } => message,
             other => panic!("expected a message, got {other:?}"),
         }

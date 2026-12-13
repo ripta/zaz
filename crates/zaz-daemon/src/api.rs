@@ -224,7 +224,15 @@ pub struct EngineCommand {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ApiResponse {
     /// Success with optional message.
-    Ok { message: Option<String> },
+    Ok {
+        message: Option<String>,
+
+        /// How long the daemon may take to stop everything it runs, in milliseconds. Only the
+        /// answer to a `Shutdown` carries it. A caller that owns the daemon's process waits at
+        /// least this long before it gives up on a clean exit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_budget_ms: Option<u64>,
+    },
 
     /// Status response (one-shot).
     Status { state: DaemonState },
@@ -267,13 +275,25 @@ pub enum ApiResponse {
 impl ApiResponse {
     /// Create a success response.
     pub fn ok() -> Self {
-        Self::Ok { message: None }
+        Self::Ok {
+            message: None,
+            stop_budget_ms: None,
+        }
     }
 
     /// Create a success response with a message.
     pub fn ok_with_message(message: impl Into<String>) -> Self {
         Self::Ok {
             message: Some(message.into()),
+            stop_budget_ms: None,
+        }
+    }
+
+    /// The answer to a `Shutdown`, saying how long the shutdown may take.
+    pub fn shutting_down(stop_budget: std::time::Duration) -> Self {
+        Self::Ok {
+            message: Some("shutting down".to_string()),
+            stop_budget_ms: Some(u64::try_from(stop_budget.as_millis()).unwrap_or(u64::MAX)),
         }
     }
 
@@ -456,7 +476,7 @@ mod tests {
     fn test_response_deserialization() {
         let json = r#"{"type":"ok","message":null}"#;
         let resp: ApiResponse = serde_json::from_str(json).unwrap();
-        assert!(matches!(resp, ApiResponse::Ok { message: None }));
+        assert!(matches!(resp, ApiResponse::Ok { message: None, .. }));
 
         let json = r#"{"type":"error","message":"not found"}"#;
         let resp: ApiResponse = serde_json::from_str(json).unwrap();

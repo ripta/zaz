@@ -160,7 +160,7 @@ async fn send_mutation(
 ) -> Result<String, McpError> {
     let mut client = open_client(socket_path).await?;
     match client.request(&request).await? {
-        ApiResponse::Ok { message } => Ok(message.unwrap_or_else(|| "ok".to_string())),
+        ApiResponse::Ok { message, .. } => Ok(message.unwrap_or_else(|| "ok".to_string())),
         ApiResponse::Error { message } => Err(McpError::DaemonRefused { operation, message }),
         other => Err(McpError::UnexpectedResponse(format!(
             "expected Ok for {operation}, got {other:?}"

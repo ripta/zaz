@@ -321,6 +321,99 @@ fn workspace_supervisor_stops_its_members_on_sigterm() {
     );
 }
 
+/// A member config whose service ignores SIGTERM, so only its daemon's escalation stops it.
+fn stubborn_service_config(pid_file: &Path) -> String {
+    format!(
+        r#"
+[[group]]
+name = "g"
+patterns = []
+
+[[group.service]]
+name = "stubborn"
+command = "trap '' TERM; echo $$ > '{pid}'; while true; do sleep 1; done"
+no_pty = true
+stop_timeout = "1s"
+"#,
+        pid = pid_file.display()
+    )
+}
+
+fn wait_for_pid(path: &Path) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if !text.trim().is_empty() {
+                return text.trim().to_string();
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn is_alive(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("run kill")
+        .success()
+}
+
+/// Kill a process a failed assertion would otherwise leave running.
+struct Reap(String);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        let _ = Command::new("kill")
+            .args(["-KILL", &self.0])
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+fn wait_dead(pid: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+
+    while is_alive(pid) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    true
+}
+
+/// A workspace stop lets each member finish stopping its own services. Catches a supervisor
+/// that kills a member before the member's stop timeout has escalated, which leaves a service
+/// that ignores SIGTERM running for good.
+#[test]
+fn workspace_stop_waits_for_a_member_to_stop_its_services() {
+    let ws = Workspace::new();
+    let pid_file = ws.root.join("stubborn.pid");
+    let a = ws.member("a", &stubborn_service_config(&pid_file));
+    let b = ws.member("b", long_running_config());
+
+    assert!(ws.start_workspace(&[&a, &b]).status.success());
+    let service = wait_for_pid(&pid_file);
+    let _reap = Reap(service.clone());
+
+    let stop = ws.stop(&ws.ws_socket);
+    assert!(stop.status.success(), "workspace stop failed");
+
+    assert!(
+        wait_dead(&service, Duration::from_secs(10)),
+        "service {service} outlived its member daemon"
+    );
+}
+
 #[test]
 fn workspace_boot_attach_loop_spawns_member_daemons() {
     let ws = Workspace::new();

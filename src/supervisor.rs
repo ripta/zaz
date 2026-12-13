@@ -31,8 +31,9 @@ use zaz_process::LaunchHandle;
 
 use crate::signals::ShutdownSignals;
 use crate::startup::{
-    check_daemon_availability, is_daemon_responsive, wait_for_first_reply, DaemonAvailability,
-    FirstReply, DAEMON_READY_ATTEMPTS, DAEMON_READY_INTERVAL,
+    check_daemon_availability, is_daemon_responsive, reap_spawned, request_shutdown,
+    shut_down_spawned, wait_for_first_reply, DaemonAvailability, FirstReply, DAEMON_READY_ATTEMPTS,
+    DAEMON_READY_INTERVAL,
 };
 
 /// How long the aggregate waits for one member's `Status`. Control verbs are not bounded.
@@ -486,34 +487,39 @@ impl Supervisor {
         }
 
         let socket = member.socket_path.clone();
-        stop_child(&socket).await;
-
-        let member = &mut self.members[index];
-        if let Some(mut handle) = member.handle.take() {
-            let _ = handle.kill();
+        match member.handle.take() {
+            Some(mut handle) => shut_down_spawned(&socket, &mut handle).await,
+            None => {
+                request_shutdown(&socket).await;
+            }
         }
-        member.attached = false;
+
+        self.members[index].attached = false;
     }
 
     /// Stop every spawned child; adopted members are dropped without stopping.
     /// A spawned child is stopped cleanly; an adopted member's daemon is left
     /// running, honoring adopt's "don't kill" intent.
+    ///
+    /// Every member is asked to shut down before any is waited on, so the members stop side by
+    /// side. Each is then given the time it asked for. A member is killed only once that time has
+    /// run out, since an un-reaped child reparents to init when this supervisor exits.
     async fn detach_all(&mut self) {
         let members = std::mem::take(&mut self.members);
-        for mut member in members {
+        let mut stopping = Vec::new();
+
+        for member in members {
             if member.adopted || !member.attached {
                 continue;
             }
 
-            stop_child(&member.socket_path).await;
+            let deadline = request_shutdown(&member.socket_path).await;
+            stopping.push((member, deadline));
+        }
 
-            // Hard-reap the child we spawned after the graceful stop. A member
-            // under load can be slow to act on the socket shutdown. Once this
-            // supervisor exits, an un-reaped child reparents to init and leaks.
-            // The handle is present only for spawned members; adopted members
-            // are skipped above and left running.
+        for (mut member, deadline) in stopping {
             if let Some(mut handle) = member.handle.take() {
-                let _ = handle.kill();
+                reap_spawned(&member.socket_path, &mut handle, deadline).await;
             }
         }
     }
@@ -1187,22 +1193,6 @@ fn same_config(member: &Path, reported: &Path) -> bool {
     lhs == rhs
 }
 
-/// Send `Shutdown` to a child daemon and wait, bounded, for its socket file to
-/// disappear so a follow-up command does not race a half-stopped child.
-async fn stop_child(socket: &Path) {
-    if let Ok(mut client) = Client::connect(socket).await {
-        let _ = client.request(&ApiRequest::Shutdown).await;
-    }
-
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        if !socket.exists() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-}
-
 /// Answer every request already queued, without waiting for more. Returns whether one of them
 /// was a shutdown.
 ///
@@ -1555,7 +1545,7 @@ mod tests {
     fn combine_fanout_all_success() {
         let response = combine_fanout("config reloaded", 2, 2, Vec::new());
         match response {
-            ApiResponse::Ok { message } => {
+            ApiResponse::Ok { message, .. } => {
                 assert_eq!(
                     message.as_deref(),
                     Some("config reloaded across 2 project(s)")

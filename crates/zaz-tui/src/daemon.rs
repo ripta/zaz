@@ -503,7 +503,7 @@ async fn handle_command(
             );
             let _ = state_tx.send(state).await;
         }
-        ApiResponse::Ok { message } => {
+        ApiResponse::Ok { message, .. } => {
             tracing::debug!(
                 socket = %socket_path.display(),
                 request = request_name,

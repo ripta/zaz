@@ -858,7 +858,7 @@ async fn connect_or_no_daemon(target: &DaemonTarget) -> Result<Client> {
 /// other shape. `default_ok` is used when `ApiResponse::Ok` carries no message.
 fn handle_daemon_response(response: ApiResponse, verb: &str, default_ok: &str) -> Result<()> {
     match response {
-        ApiResponse::Ok { message } => {
+        ApiResponse::Ok { message, .. } => {
             println!("{}", message.unwrap_or_else(|| default_ok.to_string()));
             Ok(())
         }
@@ -2317,13 +2317,7 @@ mod tests {
 
     #[test]
     fn handle_daemon_response_ok_prints_message_and_succeeds() {
-        let result = handle_daemon_response(
-            ApiResponse::Ok {
-                message: Some("done".into()),
-            },
-            "restart",
-            "OK",
-        );
+        let result = handle_daemon_response(ApiResponse::ok_with_message("done"), "restart", "OK");
         assert!(result.is_ok());
     }
 

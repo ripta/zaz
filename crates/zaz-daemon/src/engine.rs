@@ -31,6 +31,9 @@ use zaz_watch::{FileEvent, PatternSet, Watcher, WatcherConfig};
 const SERVICE_START_TASK_ID: &str = "__service_start__";
 const SERVICE_RESTART_TASK_ID: &str = "__service_restart__";
 
+/// How long a process group gets to exit after SIGKILL before a shutdown stops waiting on it.
+const KILL_GRACE: Duration = Duration::from_secs(1);
+
 /// Period for the persistent-log retention tick.
 ///
 /// The after-batch path in `LogStore::push_batch` covers steady-state
@@ -2805,13 +2808,29 @@ impl Engine {
         Ok(())
     }
 
+    /// How long [`Engine::shutdown`] may take.
+    ///
+    /// Services and tasks stop side by side. The services take up to the longest `stop_timeout`
+    /// among them, and the tasks up to [`TERMINATE_GRACE`]. Whatever is killed after that gets
+    /// [`KILL_GRACE`] to go.
+    pub fn stop_budget(&self) -> Duration {
+        let services = self
+            .groups
+            .values()
+            .flat_map(|group| group.services.iter())
+            .map(Service::stop_timeout)
+            .max()
+            .unwrap_or(Duration::ZERO);
+
+        services.max(TERMINATE_GRACE) + KILL_GRACE
+    }
+
     /// Wait for the signalled task groups to exit, and kill whatever is left at `deadline`.
     ///
     /// The wait watches the group registry, not the completion channel. Processing a completion
     /// here would start the services of a group whose tasks had just finished.
     async fn wait_for_task_groups(&self, deadline: tokio::time::Instant) {
         const POLL_INTERVAL: Duration = Duration::from_millis(20);
-        const KILL_GRACE: Duration = Duration::from_secs(1);
 
         while !self.task_groups.is_empty() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(POLL_INTERVAL).await;
@@ -6976,6 +6995,53 @@ stop_timeout = "{timeout}"
             "escalation was not reported to the operator: {:?}",
             logs
         );
+    }
+
+    /// The stop budget covers the slowest service. Catches a budget that a caller would kill
+    /// the daemon inside of, before the stop timeout has escalated.
+    #[test]
+    fn test_stop_budget_covers_the_longest_stop_timeout() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[[group]]
+name = "app"
+patterns = ["*.never-matches"]
+
+[[group.service]]
+name = "quick"
+command = "sleep 60"
+stop_timeout = "200ms"
+
+[[group.service]]
+name = "slow"
+command = "sleep 60"
+stop_timeout = "45s"
+"#,
+        )
+        .unwrap();
+
+        let engine = Engine::new(&config_path).unwrap();
+
+        assert_eq!(engine.stop_budget(), Duration::from_secs(46));
+    }
+
+    /// With no service to wait on, the budget still covers a task that ignores SIGTERM.
+    #[test]
+    fn test_stop_budget_covers_the_task_grace_period() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        write_long_task_config(&config_path, &temp_dir.path().join("pid"), "true");
+
+        let engine = Engine::new(&config_path).unwrap();
+
+        assert_eq!(engine.stop_budget(), Duration::from_secs(3));
     }
 
     #[tokio::test]

@@ -233,25 +233,63 @@ pub(crate) fn print_load_error(error: &LoadError) {
     }
 }
 
-/// Shut down a daemon this launcher spawned, and make sure its process is gone.
-pub(crate) async fn shut_down_spawned(socket_path: &Path, handle: &mut LaunchHandle) {
-    if let Ok(mut client) = Client::connect(socket_path).await {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            client.request(&ApiRequest::Shutdown),
-        )
-        .await;
-    }
+/// How long a daemon gets beyond its own stop budget before its launcher kills it. A daemon
+/// that does not answer the shutdown request gets this long in all.
+const SHUTDOWN_MARGIN: Duration = Duration::from_secs(5);
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
+/// Ask a daemon to shut down. Returns when its launcher may stop waiting for it to exit.
+///
+/// The daemon answers with how long its shutdown may take, which covers the longest stop timeout
+/// among its services. Killing it sooner would cut off the escalation that stops a service which
+/// ignores its stop signal, and leave that service running with no owner.
+pub(crate) async fn request_shutdown(socket_path: &Path) -> Instant {
+    let request = async {
+        let mut client = Client::connect(socket_path).await.ok()?;
+
+        match client.request(&ApiRequest::Shutdown).await.ok()? {
+            ApiResponse::Ok { stop_budget_ms, .. } => stop_budget_ms,
+            _ => None,
+        }
+    };
+
+    let budget = tokio::time::timeout(SHUTDOWN_MARGIN, request)
+        .await
+        .ok()
+        .flatten()
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::ZERO);
+
+    Instant::now() + budget + SHUTDOWN_MARGIN
+}
+
+/// Wait until `deadline` for a daemon this launcher spawned to exit, then kill it.
+///
+/// A kill here means the daemon overran the time it asked for. Whatever it had not stopped yet
+/// is left running, so the kill is logged with the daemon's pid.
+pub(crate) async fn reap_spawned(socket_path: &Path, handle: &mut LaunchHandle, deadline: Instant) {
+    loop {
         if matches!(handle.try_wait(), Ok(Some(_))) {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        if Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
+    tracing::warn!(
+        pid = handle.id(),
+        socket = %socket_path.display(),
+        "daemon did not exit within its stop budget; killing it, and any process it had not \
+         stopped is left running"
+    );
     let _ = handle.kill();
+}
+
+/// Shut down a daemon this launcher spawned, and make sure its process is gone.
+pub(crate) async fn shut_down_spawned(socket_path: &Path, handle: &mut LaunchHandle) {
+    let deadline = request_shutdown(socket_path).await;
+    reap_spawned(socket_path, handle, deadline).await;
 }
 
 /// What a pre-check found when it waited on a daemon it did not spawn.
