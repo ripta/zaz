@@ -114,7 +114,10 @@ struct ServiceOutput {
 }
 
 impl ServiceOutput {
-    /// Claim the output of a service that just spawned. Returns None once it is claimed.
+    /// Claim the output of a service that just spawned. Returns None for a service that is
+    /// not running.
+    ///
+    /// Call it once per spawn. A second call hands back pipes that are already taken.
     fn claim(service: &mut Service, group_name: &str) -> Option<Self> {
         let source = match service.try_clone_reader() {
             Some(reader) => OutputSource::Pty(reader),
@@ -6999,7 +7002,7 @@ no_pty = true
 
     /// A service without a PTY writes to two pipes. Catches an engine that leaves them unread,
     /// which loses the output and blocks the service once a pipe's buffer fills. The 20000
-    /// lines are about 109 KB, past the 64 KB a pipe holds.
+    /// lines are about 109 KB, which blocked the service before its pipes were read.
     #[tokio::test]
     async fn test_a_service_without_a_pty_has_both_pipes_read_into_the_logs() {
         use tempfile::TempDir;
