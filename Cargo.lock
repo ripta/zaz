@@ -3121,6 +3121,7 @@ dependencies = [
 name = "zaz-tui"
 version = "2026.7.1"
 dependencies = [
+ "chrono",
  "criterion",
  "crossterm",
  "ratatui",

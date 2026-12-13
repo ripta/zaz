@@ -836,7 +836,7 @@ impl MultiPaneStyle {
         let reference_day = display_lines
             .iter()
             .find_map(|l| l.as_ref())
-            .map(|l| timestamp_to_day(l.log.timestamp))
+            .map(|l| timestamp_to_day(l.log.timestamp, &chrono::Local))
             .unwrap_or(0);
 
         let items: Vec<ListItem> = display_lines
@@ -846,9 +846,11 @@ impl MultiPaneStyle {
                     let is_match = app.logs.is_search_match(&paged.log.content);
                     let is_daemon_log = paged.log.source == crate::daemon::LogSource::Daemon;
 
-                    let timestamp = paged
-                        .log
-                        .format_timestamp(reference_day, app.show_full_timestamp);
+                    let timestamp = paged.log.format_timestamp(
+                        reference_day,
+                        app.show_full_timestamp,
+                        &chrono::Local,
+                    );
 
                     // Build prefix spans (timestamp only for multi-pane)
                     let prefix_spans = vec![Span::styled(

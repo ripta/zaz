@@ -2,6 +2,7 @@
 //!
 //! Provides per-process log storage with filtering and search capabilities.
 
+use chrono::{DateTime, Datelike, NaiveDateTime, TimeZone};
 use regex::Regex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::LazyLock;
@@ -74,150 +75,87 @@ impl StoredLog {
     ///
     /// - `reference_day`: The day number of the first log (for calculating +N days)
     /// - `full`: If true, show full date-time; if false, show compact time with day offset
-    pub fn format_timestamp(&self, reference_day: u64, full: bool) -> String {
-        format_timestamp_ms(self.timestamp, reference_day, full)
+    pub fn format_timestamp<Tz: TimeZone>(
+        &self,
+        reference_day: u64,
+        full: bool,
+        zone: &Tz,
+    ) -> String {
+        format_timestamp_ms(self.timestamp, reference_day, full, zone)
     }
 }
 
-/// Format a timestamp in milliseconds for display.
+/// The latest UTC millisecond count in year 9999. A later time never converts. A time at or
+/// below it can still land in year 10000 in a zone east of UTC, and `local_time` rejects that
+/// too, so every printed year has four digits.
+const MAX_FORMATTABLE_MILLIS: u64 = 253_402_300_799_999;
+
+/// Shown in place of a timestamp that cannot convert to a local time, at the same width.
+const UNKNOWN_TIME: &str = "--:--:--";
+const UNKNOWN_DATE_TIME: &str = "---------- --:--:--";
+
+/// Format a timestamp in milliseconds for display, in `zone` at the offset in effect at that
+/// instant.
 ///
 /// - `timestamp_ms`: Unix timestamp in milliseconds
 /// - `reference_day`: The day number of the first log (for calculating +N days)
 /// - `full`: If true, show full date-time; if false, show compact time with day offset
-pub fn format_timestamp_ms(timestamp_ms: u64, reference_day: u64, full: bool) -> String {
-    let secs = timestamp_ms / 1000;
-
-    // Convert to local time
-    let local_secs = secs as i64 + local_offset_secs();
-
-    // Calculate time components (handle negative values from timezone)
-    let adjusted_secs = if local_secs < 0 { 0 } else { local_secs };
-    let time_of_day = adjusted_secs % 86400;
-    let hours = (time_of_day / 3600) % 24;
-    let minutes = (time_of_day / 60) % 60;
-    let seconds = time_of_day % 60;
-
-    if full {
-        // Full format: YYYY-MM-DD HH:MM:SS
-        let days_since_epoch = adjusted_secs / 86400;
-        let (year, month, day) = days_to_ymd(days_since_epoch);
-        format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-            year, month, day, hours, minutes, seconds
-        )
-    } else {
-        // Compact format: HH:MM:SS or HH:MM:SS +N
-        let current_day = (adjusted_secs / 86400) as u64;
-        let day_offset = current_day.saturating_sub(reference_day);
-
-        if day_offset == 0 {
-            format!("{:02}:{:02}:{:02}", hours, minutes, seconds)
+pub fn format_timestamp_ms<Tz: TimeZone>(
+    timestamp_ms: u64,
+    reference_day: u64,
+    full: bool,
+    zone: &Tz,
+) -> String {
+    let Some(local) = local_time(timestamp_ms, zone) else {
+        return if full {
+            UNKNOWN_DATE_TIME
         } else {
-            format!("{:02}:{:02}:{:02} +{}", hours, minutes, seconds, day_offset)
+            UNKNOWN_TIME
         }
-    }
-}
-
-/// Get the day number for a timestamp (for reference calculations).
-pub fn timestamp_to_day(timestamp_ms: u64) -> u64 {
-    let secs = timestamp_ms / 1000;
-    let local_secs = secs as i64 + local_offset_secs();
-    let adjusted_secs = if local_secs < 0 { 0 } else { local_secs };
-    (adjusted_secs / 86400) as u64
-}
-
-/// Get local timezone offset in seconds.
-///
-/// Uses the system's current local time to calculate offset from UTC.
-fn local_offset_secs() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    // Get current time in both UTC and local
-    let now = SystemTime::now();
-    let utc_secs = now
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
-    // Use the tm_gmtoff from localtime if available (Unix)
-    // For simplicity, we'll calculate based on current time behavior
-    #[cfg(unix)]
-    {
-        use std::mem::MaybeUninit;
-
-        unsafe {
-            let time_t = utc_secs as i64;
-            let mut tm = MaybeUninit::<libc_tm>::uninit();
-
-            extern "C" {
-                fn localtime_r(timep: *const i64, result: *mut libc_tm) -> *mut libc_tm;
-            }
-
-            if !localtime_r(&time_t, tm.as_mut_ptr()).is_null() {
-                let tm = tm.assume_init();
-                return tm.tm_gmtoff;
-            }
-        }
-    }
-
-    0 // Default to UTC
-}
-
-/// Minimal tm struct for Unix localtime_r
-#[cfg(unix)]
-#[repr(C)]
-struct libc_tm {
-    tm_sec: i32,
-    tm_min: i32,
-    tm_hour: i32,
-    tm_mday: i32,
-    tm_mon: i32,
-    tm_year: i32,
-    tm_wday: i32,
-    tm_yday: i32,
-    tm_isdst: i32,
-    tm_gmtoff: i64,
-    tm_zone: *const i8,
-}
-
-/// Convert days since epoch to year/month/day.
-fn days_to_ymd(days: i64) -> (i32, u32, u32) {
-    // Simple algorithm - doesn't handle all edge cases perfectly
-    let mut remaining = days;
-    let mut year = 1970i32;
-
-    // Count years
-    loop {
-        let days_in_year = if is_leap_year(year) { 366 } else { 365 };
-        if remaining < days_in_year {
-            break;
-        }
-        remaining -= days_in_year;
-        year += 1;
-    }
-
-    // Count months
-    let month_days = if is_leap_year(year) {
-        [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    } else {
-        [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+        .to_string();
     };
 
-    let mut month = 1u32;
-    for &days_in_month in &month_days {
-        if remaining < days_in_month {
-            break;
-        }
-        remaining -= days_in_month;
-        month += 1;
+    if full {
+        return local.format("%Y-%m-%d %H:%M:%S").to_string();
     }
 
-    let day = remaining as u32 + 1;
-    (year, month, day)
+    let time = local.format("%H:%M:%S");
+    let day_offset = local_day(&local).saturating_sub(reference_day);
+
+    if day_offset == 0 {
+        time.to_string()
+    } else {
+        format!("{time} +{day_offset}")
+    }
 }
 
-fn is_leap_year(year: i32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+/// Get the local day number for a timestamp in `zone` (for reference calculations).
+///
+/// A timestamp that cannot convert counts as day 0.
+pub fn timestamp_to_day<Tz: TimeZone>(timestamp_ms: u64, zone: &Tz) -> u64 {
+    local_time(timestamp_ms, zone)
+        .map(|local| local_day(&local))
+        .unwrap_or(0)
+}
+
+fn local_time<Tz: TimeZone>(timestamp_ms: u64, zone: &Tz) -> Option<NaiveDateTime> {
+    if timestamp_ms > MAX_FORMATTABLE_MILLIS {
+        return None;
+    }
+
+    let local = zone
+        .timestamp_millis_opt(i64::try_from(timestamp_ms).ok()?)
+        .single()?
+        .naive_local();
+
+    (local.year() <= 9999).then_some(local)
+}
+
+/// Days from 1970-01-01 to the local date, clamped at zero.
+fn local_day(local: &NaiveDateTime) -> u64 {
+    let days = (local.date() - DateTime::UNIX_EPOCH.date_naive()).num_days();
+
+    u64::try_from(days).unwrap_or(0)
 }
 
 /// Default maximum lines per process.
@@ -1093,6 +1031,7 @@ impl LogBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Utc;
 
     #[test]
     fn test_new_log_buffer() {
@@ -1976,5 +1915,132 @@ mod tests {
         // All should be from the tail
         assert_eq!(lines.len(), 20);
         assert!(lines.iter().all(|l| l.is_some()));
+    }
+
+    /// A zone that is UTC-7 before 2026-11-01T09:00Z and UTC-8 from then on, so lines on both
+    /// sides of a fall-back change can be formatted without reading `TZ`.
+    #[derive(Debug, Clone, Copy)]
+    struct FakeDst;
+
+    impl FakeDst {
+        fn change() -> chrono::NaiveDateTime {
+            chrono::NaiveDate::from_ymd_opt(2026, 11, 1)
+                .unwrap()
+                .and_hms_opt(9, 0, 0)
+                .unwrap()
+        }
+
+        fn summer() -> chrono::FixedOffset {
+            chrono::FixedOffset::west_opt(7 * 3600).unwrap()
+        }
+
+        fn winter() -> chrono::FixedOffset {
+            chrono::FixedOffset::west_opt(8 * 3600).unwrap()
+        }
+    }
+
+    impl TimeZone for FakeDst {
+        type Offset = chrono::FixedOffset;
+
+        fn from_offset(_: &chrono::FixedOffset) -> Self {
+            FakeDst
+        }
+
+        fn offset_from_local_date(
+            &self,
+            local: &chrono::NaiveDate,
+        ) -> chrono::MappedLocalTime<chrono::FixedOffset> {
+            self.offset_from_local_datetime(&local.and_hms_opt(12, 0, 0).unwrap())
+        }
+
+        fn offset_from_local_datetime(
+            &self,
+            local: &chrono::NaiveDateTime,
+        ) -> chrono::MappedLocalTime<chrono::FixedOffset> {
+            let ambiguous_from = Self::change() - chrono::Duration::hours(8);
+            let ambiguous_to = ambiguous_from + chrono::Duration::hours(1);
+
+            if *local < ambiguous_from {
+                chrono::MappedLocalTime::Single(Self::summer())
+            } else if *local < ambiguous_to {
+                chrono::MappedLocalTime::Ambiguous(Self::summer(), Self::winter())
+            } else {
+                chrono::MappedLocalTime::Single(Self::winter())
+            }
+        }
+
+        fn offset_from_utc_date(&self, utc: &chrono::NaiveDate) -> chrono::FixedOffset {
+            self.offset_from_utc_datetime(&utc.and_hms_opt(12, 0, 0).unwrap())
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> chrono::FixedOffset {
+            if *utc < Self::change() {
+                Self::summer()
+            } else {
+                Self::winter()
+            }
+        }
+    }
+
+    fn utc_ms(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> u64 {
+        let utc = Utc
+            .with_ymd_and_hms(year, month, day, hour, minute, 0)
+            .single()
+            .unwrap();
+
+        u64::try_from(utc.timestamp_millis()).unwrap()
+    }
+
+    /// Each line converts at the offset in effect when it was stamped, not the offset in effect
+    /// now. One summer and one winter line are checked, so applying today's offset to both
+    /// fails in either season.
+    #[test]
+    fn each_timestamp_uses_the_offset_in_effect_at_that_instant() {
+        let summer = utc_ms(2026, 7, 1, 12, 0);
+        let winter = utc_ms(2026, 12, 1, 12, 0);
+
+        assert_eq!(
+            format_timestamp_ms(summer, 0, true, &FakeDst),
+            "2026-07-01 05:00:00"
+        );
+        assert_eq!(
+            format_timestamp_ms(winter, 0, true, &FakeDst),
+            "2026-12-01 04:00:00"
+        );
+    }
+
+    /// The day counter follows the local date at each line's own offset. 07:30Z on July 1 is
+    /// 00:30 on July 1 at UTC-7, but 23:30 on June 30 at the winter offset.
+    #[test]
+    fn the_day_counter_uses_each_lines_own_offset() {
+        let reference_day = timestamp_to_day(utc_ms(2026, 6, 30, 12, 0), &FakeDst);
+        let after_midnight = utc_ms(2026, 7, 1, 7, 30);
+
+        assert_eq!(
+            format_timestamp_ms(after_midnight, reference_day, false, &FakeDst),
+            "00:30:00 +1"
+        );
+
+        let winter_reference = timestamp_to_day(utc_ms(2026, 11, 30, 12, 0), &FakeDst);
+        let winter_after_midnight = utc_ms(2026, 12, 1, 8, 30);
+
+        assert_eq!(
+            format_timestamp_ms(winter_after_midnight, winter_reference, false, &FakeDst),
+            "00:30:00 +1"
+        );
+    }
+
+    /// A timestamp past year 9999 has no four-digit local time. It shows as a placeholder of the
+    /// same width instead of a clamped or wrapped date.
+    #[test]
+    fn a_timestamp_past_year_9999_shows_a_same_width_placeholder() {
+        let full = format_timestamp_ms(u64::MAX, 0, true, &FakeDst);
+        let compact = format_timestamp_ms(u64::MAX, 0, false, &FakeDst);
+
+        assert_eq!(full, UNKNOWN_DATE_TIME);
+        assert_eq!(full.len(), "2026-07-01 05:00:00".len());
+        assert_eq!(compact, UNKNOWN_TIME);
+        assert_eq!(compact.len(), "05:00:00".len());
+        assert_eq!(timestamp_to_day(u64::MAX, &FakeDst), 0);
     }
 }
