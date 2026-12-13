@@ -556,7 +556,7 @@ impl SqliteLogStorage {
     }
 }
 
-fn state_dir_base() -> PathBuf {
+pub(crate) fn state_dir_base() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
         if !xdg.is_empty() {
             return PathBuf::from(xdg);

@@ -38,6 +38,11 @@ impl Lifeline {
         })
     }
 
+    /// Whether a launcher holds a lifeline to this daemon.
+    pub(crate) fn is_watched(&self) -> bool {
+        self.closed.is_some()
+    }
+
     /// Wait until the launcher is gone.
     pub(crate) async fn closed(&mut self) {
         match self.closed.as_mut() {

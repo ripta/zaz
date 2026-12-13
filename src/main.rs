@@ -13,19 +13,21 @@ use zaz_config::{load_user_config, ConfigError, TuiStylePreference, UserConfig};
 use zaz_daemon::{
     discover_config_upward, resolve_target, resolve_workspace_socket, ApiRequest, ApiResponse,
     Client, ConfigOrigin, DaemonError, DaemonHost, DaemonState, DaemonTarget, Engine,
-    EngineCommand, EpochMillis, Server,
+    EngineCommand, EpochMillis, RunRecord, Server,
 };
 use zaz_mcp::McpError;
 use zaz_process::{CancelHandle, DaemonLauncher, LaunchHandle, TERMINATE_GRACE};
 
 mod env_view;
 mod lifeline;
+mod logfmt;
 mod signals;
 mod startup;
 mod status_view;
 mod supervisor;
 
 use lifeline::Lifeline;
+use logfmt::WithPid;
 use signals::{ShutdownSignal, ShutdownSignals};
 use startup::{
     check_daemon_availability, print_load_error, shut_down_spawned, wait_for_first_reply,
@@ -72,10 +74,24 @@ fn init_tracing(
     is_tui_mode: bool,
     log_file: Option<&Path>,
 ) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    use std::io::IsTerminal;
     use tracing_subscriber::prelude::*;
 
     let filter = if debug { "debug,globset=info" } else { "info" };
     let env_filter = tracing_subscriber::EnvFilter::new(filter);
+
+    // A console that is not a terminal is a log file, usually the one every daemon shares. Lines
+    // there carry the pid and no color codes.
+    let console_is_terminal = std::io::stdout().is_terminal();
+    let console_color =
+        console_is_terminal && std::env::var_os("NO_COLOR").map_or(true, |v| v.is_empty());
+    let console_format = || {
+        WithPid::when(
+            !console_is_terminal,
+            tracing_subscriber::fmt::format().with_target(false),
+        )
+    };
+    let file_format = || WithPid::when(true, tracing_subscriber::fmt::format());
 
     match (is_tui_mode, log_file) {
         // TUI mode with file logging: log to file only
@@ -87,9 +103,10 @@ fn init_tracing(
                 .expect("Failed to open log file");
             let (non_blocking, guard) = tracing_appender::non_blocking(file);
             tracing_subscriber::fmt()
+                .with_ansi(false)
+                .event_format(file_format())
                 .with_env_filter(env_filter)
                 .with_writer(non_blocking)
-                .with_ansi(false)
                 .init();
             Some(guard)
         }
@@ -103,10 +120,13 @@ fn init_tracing(
             let (non_blocking, guard) = tracing_appender::non_blocking(file);
 
             let file_layer = tracing_subscriber::fmt::layer()
+                .event_format(file_format())
                 .with_writer(non_blocking)
                 .with_ansi(false);
 
-            let console_layer = tracing_subscriber::fmt::layer().with_target(false);
+            let console_layer = tracing_subscriber::fmt::layer()
+                .event_format(console_format())
+                .with_ansi(console_color);
 
             tracing_subscriber::registry()
                 .with(env_filter)
@@ -118,8 +138,9 @@ fn init_tracing(
         // Non-TUI mode without file logging: console only
         (false, None) => {
             tracing_subscriber::fmt()
+                .with_ansi(console_color)
+                .event_format(console_format())
                 .with_env_filter(env_filter)
-                .with_target(false)
                 .init();
             None
         }
@@ -996,7 +1017,14 @@ async fn shutdown_or_interrupt(
 /// signalled. During tasks the tasks' groups are. Either way the run then ends with
 /// [`Interrupted`].
 async fn run_tasks(config_path: &Path) -> Result<()> {
-    tracing::info!(config = %config_path.display(), "running task commands");
+    logfmt::install_panic_hook();
+    tracing::info!(
+        pid = std::process::id(),
+        parent_pid = std::os::unix::process::parent_id(),
+        version = env!("CARGO_PKG_VERSION"),
+        config = %config_path.display(),
+        "running task commands"
+    );
 
     let mut signals = ShutdownSignals::install()?;
     let cancel = CancelHandle::new();
@@ -1095,7 +1123,16 @@ async fn run_daemon(
         }
     }
 
-    tracing::info!(config = %config_path.display(), "starting daemon");
+    logfmt::install_panic_hook();
+    tracing::info!(
+        pid = std::process::id(),
+        parent_pid = std::os::unix::process::parent_id(),
+        version = env!("CARGO_PKG_VERSION"),
+        config = %config_path.display(),
+        socket = %socket_path.display(),
+        supervised = lifeline.is_watched(),
+        "starting daemon"
+    );
 
     // Installed before anything is spawned, so a signal during the first load is held until the
     // loop below reads it.
@@ -1116,19 +1153,26 @@ async fn run_daemon(
         }
     });
 
+    // The socket is this daemon's from here, so the record kept for it belongs to a run that is
+    // over. A record is only ever left by a run that did not end cleanly.
+    let run_record = RunRecord::path_for_socket(socket_path);
+    if let Some(previous) = RunRecord::take(&run_record) {
+        previous.report();
+    }
+    host.record_run_at(run_record);
+
     host.begin_first_load();
 
     tracing::info!("watching for file changes...");
-    let mut shutdown_requested = false;
     loop {
         tokio::select! {
             signal = signals.recv() => {
-                tracing::info!(%signal, "received shutdown signal");
+                tracing::info!(%signal, "shutting down: received a signal");
                 break;
             }
 
             _ = lifeline.closed() => {
-                tracing::warn!("the supervisor that launched this daemon is gone; shutting down");
+                tracing::warn!("shutting down: the supervisor that launched this daemon is gone");
                 break;
             }
 
@@ -1144,7 +1188,7 @@ async fn run_daemon(
 
             // Tear down once a Shutdown response has been written to its client
             _ = shutdown_rx.recv() => {
-                shutdown_requested = true;
+                tracing::info!("shutting down: a client asked over the socket");
                 break;
             }
 
@@ -1160,9 +1204,7 @@ async fn run_daemon(
     server_handle.abort();
     host.shutdown().await?;
 
-    if shutdown_requested {
-        tracing::info!("shutdown complete");
-    }
+    tracing::info!("shutdown complete");
 
     Ok(())
 }
@@ -1405,10 +1447,9 @@ async fn start_supervisor_command(
             daemon_output_log.display()
         ),
         StartupOutcome::Hung => {
-            // NOTE: this stops the wedged supervisor process, but any member
-            // daemons it already spawned are not reaped here. Graceful cleanup
-            // would need the supervisor's own detach_all, which is unreachable
-            // while it does not answer.
+            // NOTE: nothing reaps the member daemons the wedged supervisor already spawned.
+            // Each one shuts itself down once the supervisor is gone, since the kill closes the
+            // pipe it watches.
             let _ = handle.kill();
             bail!(
                 "supervisor did not become ready: it stopped answering for {}s; see {} for details",

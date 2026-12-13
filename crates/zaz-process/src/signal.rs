@@ -31,6 +31,11 @@ impl SignalHandler {
         signal::kill(Pid::from_raw(-pgid), sig)
     }
 
+    /// Whether a process exists that this process could signal.
+    pub fn is_alive(pid: i32) -> bool {
+        signal::kill(Pid::from_raw(pid), None).is_ok()
+    }
+
     /// Whether a process group still has a member this process could signal.
     ///
     /// A group whose only members are unreaped zombies counts as gone. macOS answers the probe

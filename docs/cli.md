@@ -244,6 +244,41 @@ Rotation parameters:
 
 Oldest rotated files are pruned first when the budget is exceeded.
 
+### Shutdown diagnostics
+
+Every daemon and supervisor shares `daemon-output.log`, so each line starts
+with the pid of the process that wrote it, as `[4821]`. These lines trace one
+daemon's life:
+
+| Line | Meaning |
+|------|---------|
+| `starting daemon` | Carries the pid, the parent pid, the config, and the socket. |
+| `spawned process group` | One per task, service, or hook command, with its `pgid`, owner, and command line. Environment commands are not listed. |
+| `shutting down: ...` | Says what caused the shutdown: a signal, a client, or a supervisor that is gone. |
+| `service stopped` | A service exited after it was asked to stop. |
+| `no task is running` | Every running task exited, or none was running. |
+| `tasks ignored SIGTERM; sending SIGKILL` | Names the task groups that were force killed. |
+| `service outlived its stop timeout; killing it` | A service was force killed. |
+| `every process group this daemon spawned is gone` | The shutdown left nothing running. |
+| `a process group outlived the shutdown and is left running` | Names a group that was still alive when the daemon exited. |
+| `shutdown complete` | The last line of a shutdown. A daemon with no such line was killed or crashed. |
+| `panicked` | The daemon crashed, with the location and message. |
+
+Each daemon also keeps a run record under `runs/` in the same state
+directory, in a file named by a hash of its socket path. It holds the daemon's pid, its start
+time, and every process group it spawned that is still alive. A shutdown that
+leaves nothing running removes the file. A daemon that is killed, or that
+crashes, leaves it behind.
+
+The next daemon to start on that socket reads the record, logs what it finds,
+and removes it. It logs `the previous daemon run did not shut down cleanly`,
+then one `a process group from the previous run is still alive` line per
+survivor. Each of those lines carries the group's `pgid`, its owner, its
+command, and the start time `ps` reports for its leader. zaz never signals a
+group it finds this way. A process group ID can be reused, so compare the
+leader's start time with the recorded `spawned_at` before killing one by
+hand with `kill -- -<pgid>`.
+
 ## API log persistence
 
 The structured per-process log stream that `zaz_logs`, the TUI, and the
@@ -334,6 +369,9 @@ without the TUI or a persistent daemon.
 Exits `0` only if every task in every group exits cleanly; `1` if any task
 fails.
 
+SIGINT, SIGTERM, and SIGHUP stop the running tasks, then exit with 130, 143,
+or 129.
+
 <!-- BEGIN: zaz task -->
 This subcommand takes no arguments or flags.
 
@@ -344,6 +382,17 @@ This subcommand takes no arguments or flags.
 Runs the daemon in the foreground. Exits when the user interrupts it
 (Ctrl+C) or the daemon is asked to stop over its socket. This mode never
 daemonizes; use `zaz start` to launch a background daemon.
+
+SIGTERM and SIGHUP shut the daemon down the same way Ctrl+C does. It stops
+every service, through its `stop_command` where one is set. It sends SIGTERM
+to every running task, and SIGKILL two seconds later to any that remain. A
+workspace supervisor does the same, and waits for each member daemon to
+finish stopping. A member daemon also shuts down when its supervisor dies,
+however the supervisor died.
+
+SIGKILL cannot be handled. A daemon that is killed outright stops nothing,
+so services without a PTY and running tasks stay behind. The next daemon
+on the same socket reports them; see [Shutdown diagnostics](#shutdown-diagnostics).
 
 `--quiet` suppresses per-process stdout/stderr from the daemon's own log
 output; per-process logs are still recorded for the TUI and `zaz status` to

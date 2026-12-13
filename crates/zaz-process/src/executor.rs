@@ -5,6 +5,7 @@ use crate::ProcessError;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -27,12 +28,28 @@ pub struct CommandOutput {
     pub exit_code: Option<i32>,
 }
 
+/// Told about every command an executor spawns: its process group, then the command line.
+///
+/// Every spawn leads its own process group, so the group ID is also the pid of the shell that
+/// runs the command.
+#[derive(Clone)]
+pub struct SpawnHook(Arc<SpawnCallback>);
+
+type SpawnCallback = dyn Fn(u32, &str) + Send + Sync;
+
+impl SpawnHook {
+    pub fn new(hook: impl Fn(u32, &str) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(hook))
+    }
+}
+
 /// Executes shell commands.
 #[derive(Clone)]
 pub struct Executor {
     shell: String,
     working_dir: Option<String>,
     env: HashMap<OsString, OsString>,
+    on_spawn: Option<SpawnHook>,
 }
 
 const SHELL_ENV_VAR: &str = "SHELL";
@@ -49,6 +66,19 @@ impl Executor {
             shell,
             working_dir: None,
             env: std::env::vars_os().collect(),
+            on_spawn: None,
+        }
+    }
+
+    /// Call `hook` for every command this executor spawns, in a PTY or not.
+    pub fn with_spawn_hook(mut self, hook: SpawnHook) -> Self {
+        self.on_spawn = Some(hook);
+        self
+    }
+
+    fn note_spawn(&self, pgid: Option<u32>, command: &str) {
+        if let (Some(hook), Some(pgid)) = (&self.on_spawn, pgid) {
+            (hook.0)(pgid, command);
         }
     }
 
@@ -94,12 +124,16 @@ impl Executor {
 
     /// Spawn a command in a PTY.
     fn spawn_pty(&self, command: &str) -> Result<ManagedChild, ProcessError> {
-        ManagedChild::spawn_pty_with_env(
+        let child = ManagedChild::spawn_pty_with_env(
             &self.shell,
             command,
             self.working_dir.as_deref(),
             &self.env,
-        )
+        )?;
+
+        self.note_spawn(child.id(), command);
+
+        Ok(child)
     }
 
     /// Spawn a regular (non-PTY) command.
@@ -129,6 +163,8 @@ impl Executor {
             .stdin(Stdio::null())
             .spawn()
             .map_err(ProcessError::Spawn)?;
+
+        self.note_spawn(child.id(), command);
 
         Ok(ManagedChild::Regular(child))
     }
@@ -350,6 +386,29 @@ mod tests {
     use super::*;
 
     const PROBE: &str = "printf '%s' \"${ZAZ_TEST_ABSENT-unset}\"";
+
+    /// The hook hears about a command spawned either way, with the group a signal would reach.
+    /// Catches a spawn path that bypasses the hook, which would leave its group unrecorded.
+    #[tokio::test]
+    async fn spawn_hook_sees_regular_and_pty_spawns() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let executor = Executor::new(Some("/bin/sh".to_string())).with_spawn_hook(SpawnHook::new(
+            move |pgid, command| record.lock().unwrap().push((pgid, command.to_string())),
+        ));
+
+        let mut regular = executor.spawn("exit 0", false).unwrap();
+        let mut pty = executor.spawn("exit 1", true).unwrap();
+        let expected = vec![
+            (regular.id().unwrap(), "exit 0".to_string()),
+            (pty.id().unwrap(), "exit 1".to_string()),
+        ];
+
+        regular.wait().await.unwrap();
+        pty.wait().await.unwrap();
+
+        assert_eq!(*seen.lock().unwrap(), expected);
+    }
 
     /// Removes a process variable when dropped, so a failed assertion cannot leak it into other
     /// tests.

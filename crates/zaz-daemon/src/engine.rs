@@ -7,6 +7,7 @@ use crate::dependency::DependencyResolver;
 use crate::env::{self, GroupEnv, ProcessRef};
 use crate::evaluate::{self, EvaluatedEnv, Prepared};
 use crate::log_storage::{LogQuery, LogQueryResult};
+use crate::run_record::SpawnLedger;
 use crate::sources::{self, SourceIndex};
 use crate::state::{
     DaemonState, DaemonStatus, GroupState, GroupStatus, ProcessState, ProcessStatus,
@@ -33,6 +34,9 @@ const SERVICE_RESTART_TASK_ID: &str = "__service_restart__";
 
 /// How long a process group gets to exit after SIGKILL before a shutdown stops waiting on it.
 const KILL_GRACE: Duration = Duration::from_secs(1);
+
+/// How often the ledger of spawned process groups drops the ones that have died.
+const LEDGER_PRUNE_CADENCE: Duration = Duration::from_secs(1);
 
 /// Period for the persistent-log retention tick.
 ///
@@ -988,6 +992,12 @@ pub struct Engine {
     running_tasks: std::collections::HashSet<String>,
     task_groups: GroupRegistry,
 
+    /// Every process group this run spawned and has not yet seen gone.
+    ledger: SpawnLedger,
+
+    /// When the ledger last dropped the groups that have died.
+    ledger_pruned_at: Instant,
+
     /// Tasks that need to re-run after their current execution completes.
     /// Maximum 1 pending per task (HashSet deduplicates).
     pending_tasks: std::collections::HashSet<String>,
@@ -1321,6 +1331,11 @@ impl Engine {
         watcher.watch(&config_dir).map_err(DaemonError::Watch)?;
         let sources = register_sources(&mut watcher, &config, &config_dir);
 
+        // The ledger stamps spawns from the realtime clock, whatever clock the engine is given
+        // later. Its stamps are compared with what `ps` reports, never with the engine's.
+        let clock = system_clock();
+        let ledger = SpawnLedger::new(clock.clone());
+
         // Build pattern sets and managed groups
         let mut group_patterns = HashMap::new();
         let mut groups = IndexMap::new();
@@ -1337,6 +1352,7 @@ impl Engine {
                     config.settings.shell.clone(),
                     &config_dir,
                     group_env(&evaluated, &group.name)?,
+                    &ledger,
                 ),
             );
         }
@@ -1351,8 +1367,6 @@ impl Engine {
                 .iter()
                 .map(|g| (g.name.as_str(), g.depends_on.as_slice())),
         );
-
-        let clock = system_clock();
 
         let state = DaemonState {
             status: DaemonStatus::Starting,
@@ -1424,6 +1438,8 @@ impl Engine {
             log_store,
             running_tasks: std::collections::HashSet::new(),
             task_groups: GroupRegistry::new(),
+            ledger,
+            ledger_pruned_at: Instant::now(),
             pending_tasks: std::collections::HashSet::new(),
             dependency_resolver,
             task_completion_rx,
@@ -1471,6 +1487,13 @@ impl Engine {
     /// Read every wall-clock stamp from `clock` from here on.
     pub(crate) fn set_clock(&mut self, clock: SharedClock) {
         self.clock = clock;
+    }
+
+    /// Mirror the record of this run's process groups to `path`, for a later daemon to read if
+    /// this one never shuts down cleanly.
+    pub(crate) fn record_run_at(&self, path: PathBuf, started_at: EpochMillis) {
+        self.ledger
+            .record_at(path, self.config_path.clone(), started_at);
     }
 
     /// Report `started_at` as the daemon's start, for a daemon whose host started before the
@@ -2004,6 +2027,9 @@ impl Engine {
             }
         }
 
+        let executor =
+            executor.with_spawn_hook(self.ledger.hook(format!("{group_name}/{task_name}")));
+
         let ctx = TaskExecutionContext {
             task_id,
             group_name: group_name.to_string(),
@@ -2486,6 +2512,13 @@ impl Engine {
     /// for later rather than sleeping. This allows the main loop to remain responsive
     /// to API commands while waiting for restart delays.
     pub async fn check_services(&mut self) -> Result<(), DaemonError> {
+        // A dead group's ID can be handed to an unrelated process, so the ledger lets go of it
+        // within a second of its death.
+        if self.ledger_pruned_at.elapsed() >= LEDGER_PRUNE_CADENCE {
+            self.ledger.prune();
+            self.ledger_pruned_at = Instant::now();
+        }
+
         let mut pty_readers: Vec<(String, Option<String>, Box<dyn std::io::Read + Send>)> =
             Vec::new();
 
@@ -2741,10 +2774,17 @@ impl Engine {
         // is unusable while the borrow on `self.groups` below is live.
         let log_tx = self.log_store.sender();
 
+        let stop_began = Instant::now();
+        let mut stopping: HashSet<(String, String)> = HashSet::new();
+
         // A stop that fails is logged, never returned. Returning would leave every later
         // service running with no daemon to stop it.
         for (group_name, group) in self.groups.iter_mut() {
             for service in &mut group.services {
+                if service.is_running() {
+                    stopping.insert((group_name.clone(), service.name().to_string()));
+                }
+
                 let stopped = stop_service(
                     service,
                     group_name,
@@ -2775,11 +2815,34 @@ impl Engine {
 
             for (group_name, group) in self.groups.iter_mut() {
                 for service in &mut group.services {
-                    if !service.is_running() && !service.has_running_hook() {
+                    let running = service.is_running();
+                    let key = (group_name.clone(), service.name().to_string());
+
+                    if !running && stopping.remove(&key) {
+                        tracing::info!(
+                            service = %service.name(),
+                            group = %group_name,
+                            elapsed_ms = stop_began.elapsed().as_millis() as u64,
+                            "service stopped"
+                        );
+                    }
+
+                    if !running && !service.has_running_hook() {
                         continue;
                     }
 
                     if let Some(escalation) = service.enforce_stop_deadline(now) {
+                        if running {
+                            tracing::warn!(
+                                service = %service.name(),
+                                group = %group_name,
+                                pid = service.pid(),
+                                elapsed_ms = stop_began.elapsed().as_millis() as u64,
+                                "service outlived its stop timeout; killing it"
+                            );
+                            stopping.remove(&key);
+                        }
+
                         handle_escalation(service, group_name, escalation, &expander, &log_tx)
                             .await;
                         continue;
@@ -2799,6 +2862,7 @@ impl Engine {
         }
 
         self.wait_for_task_groups(task_deadline).await;
+        self.close_run_record().await;
 
         // Drain any residual log lines from the ingestion channel and run the
         // shutdown-time flush hook. The memory backend's `flush_now` is a
@@ -2811,8 +2875,8 @@ impl Engine {
     /// How long [`Engine::shutdown`] may take.
     ///
     /// Services and tasks stop side by side. The services take up to the longest `stop_timeout`
-    /// among them, and the tasks up to [`TERMINATE_GRACE`]. Whatever is killed after that gets
-    /// [`KILL_GRACE`] to go.
+    /// among them, and the tasks up to [`TERMINATE_GRACE`]. A killed task gets [`KILL_GRACE`] to
+    /// go, and the final sweep waits as long again for anything still on its way out.
     pub fn stop_budget(&self) -> Duration {
         let services = self
             .groups
@@ -2822,7 +2886,49 @@ impl Engine {
             .max()
             .unwrap_or(Duration::ZERO);
 
-        services.max(TERMINATE_GRACE) + KILL_GRACE
+        services.max(TERMINATE_GRACE) + KILL_GRACE + KILL_GRACE
+    }
+
+    /// Name every process group this run spawned that is still alive, then close the run record.
+    ///
+    /// A group killed a moment ago can still be on its way out, so the stragglers get
+    /// [`KILL_GRACE`] before they are reported. Each service is polled meanwhile, which reaps
+    /// one that has exited. On Linux a group whose leader is an unreaped zombie still counts as
+    /// alive.
+    async fn close_run_record(&mut self) {
+        const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+        let settle_by = tokio::time::Instant::now() + KILL_GRACE;
+
+        let left = loop {
+            for group in self.groups.values_mut() {
+                for service in &mut group.services {
+                    let _ = service.is_running();
+                }
+            }
+
+            let live = self.ledger.live_groups();
+            if live.is_empty() || tokio::time::Instant::now() >= settle_by {
+                break live;
+            }
+
+            tokio::time::sleep(POLL_INTERVAL).await;
+        };
+
+        if left.is_empty() {
+            tracing::info!("every process group this daemon spawned is gone");
+        }
+
+        for group in &left {
+            tracing::warn!(
+                pgid = group.pgid,
+                owner = %group.owner,
+                command = %group.command,
+                "a process group outlived the shutdown and is left running"
+            );
+        }
+
+        self.ledger.close();
     }
 
     /// Wait for the signalled task groups to exit, and kill whatever is left at `deadline`.
@@ -2838,6 +2944,7 @@ impl Engine {
 
         let stubborn = self.task_groups.pgids();
         if stubborn.is_empty() {
+            tracing::info!("no task is running");
             return;
         }
 
@@ -3143,6 +3250,7 @@ impl Engine {
                     new_config.settings.shell.clone(),
                     config_dir,
                     group_env(new_evaluated, &group.name)?,
+                    &self.ledger,
                 ),
             );
         }
@@ -3963,6 +4071,7 @@ fn build_managed_group(
     shell: Option<String>,
     config_dir: &Path,
     group_env: GroupEnv,
+    ledger: &SpawnLedger,
 ) -> ManagedGroup {
     let executor = env::group_executor(shell, config_dir, group.working_dir.as_deref(), &group_env);
 
@@ -3977,7 +4086,9 @@ fn build_managed_group(
                 d.working_dir.as_deref(),
                 &group_env,
                 ProcessRef::Service(idx),
-            );
+            )
+            .with_spawn_hook(ledger.hook(format!("{}/{}", group.name, d.name())));
+
             Service::new(d.clone(), service_executor)
         })
         .collect();
@@ -7027,7 +7138,7 @@ stop_timeout = "45s"
 
         let engine = Engine::new(&config_path).unwrap();
 
-        assert_eq!(engine.stop_budget(), Duration::from_secs(46));
+        assert_eq!(engine.stop_budget(), Duration::from_secs(47));
     }
 
     /// With no service to wait on, the budget still covers a task that ignores SIGTERM.
@@ -7041,7 +7152,7 @@ stop_timeout = "45s"
 
         let engine = Engine::new(&config_path).unwrap();
 
-        assert_eq!(engine.stop_budget(), Duration::from_secs(3));
+        assert_eq!(engine.stop_budget(), Duration::from_secs(4));
     }
 
     #[tokio::test]

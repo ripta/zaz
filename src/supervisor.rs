@@ -18,7 +18,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{bail, Result};
 use tokio::sync::{mpsc, oneshot};
@@ -1242,7 +1242,11 @@ pub(crate) async fn run_supervisor(
         );
     }
 
+    crate::logfmt::install_panic_hook();
     tracing::info!(
+        pid = std::process::id(),
+        parent_pid = std::os::unix::process::parent_id(),
+        version = env!("CARGO_PKG_VERSION"),
         members = config_paths.len(),
         socket = %socket_path.display(),
         quiet,
@@ -1305,7 +1309,7 @@ pub(crate) async fn run_supervisor(
     while !shutdown_requested {
         tokio::select! {
             signal = signals.recv() => {
-                tracing::info!(%signal, "received shutdown signal");
+                tracing::info!(%signal, "shutting down: received a signal");
                 break;
             }
 
@@ -1326,6 +1330,7 @@ pub(crate) async fn run_supervisor(
 
             // Tear down once a Shutdown response has been written to its client
             _ = shutdown_rx.recv() => {
+                tracing::info!("shutting down: a client asked over the socket");
                 shutdown_requested = true;
             }
 
@@ -1339,9 +1344,7 @@ pub(crate) async fn run_supervisor(
     server_handle.abort();
     supervisor.detach_all().await;
 
-    if shutdown_requested {
-        tracing::info!("workspace shutdown complete");
-    }
+    tracing::info!("workspace shutdown complete");
 
     Ok(())
 }
@@ -1971,7 +1974,7 @@ mod tests {
             sup.members.push(stuck);
         }
 
-        let begun = Instant::now();
+        let begun = std::time::Instant::now();
         let (response, _) = sup.handle_request(ApiRequest::Status).await;
         let took = begun.elapsed();
 

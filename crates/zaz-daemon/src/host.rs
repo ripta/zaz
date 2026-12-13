@@ -99,6 +99,9 @@ pub struct DaemonHost {
 
     /// The clock the engine is built with.
     clock: SharedClock,
+
+    /// Where the engine mirrors the record of the process groups it spawns.
+    run_record: Option<PathBuf>,
 }
 
 impl DaemonHost {
@@ -141,6 +144,7 @@ impl DaemonHost {
             refresh_rx,
             started_at: clock.now(),
             clock,
+            run_record: None,
         };
 
         Ok((host, outcomes_rx))
@@ -151,6 +155,14 @@ impl DaemonHost {
     fn with_read_deadline(mut self, deadline: Duration) -> Self {
         self.read_deadline = deadline;
         self
+    }
+
+    /// Keep a record of this run's process groups at `path`, once the engine is built.
+    ///
+    /// The record is removed by a shutdown that leaves nothing running. One that is still there
+    /// at the next start says this run was killed, crashed, or left something behind.
+    pub fn record_run_at(&mut self, path: PathBuf) {
+        self.run_record = Some(path);
     }
 
     /// Start the first load. The first load is the first run, so a reload that arrives before it
@@ -638,6 +650,10 @@ impl DaemonHost {
         engine.set_refresh_sender(self.refresh_tx.clone());
         engine.set_clock(self.clock.clone());
         engine.set_daemon_started_at(self.started_at);
+        if let Some(path) = &self.run_record {
+            engine.record_run_at(path.clone(), self.started_at);
+        }
+
         let mut snapshot = engine.busy_snapshot();
         snapshot.state.status = DaemonStatus::Running;
         snapshot.env.status = DaemonStatus::Running;
