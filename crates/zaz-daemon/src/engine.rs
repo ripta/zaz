@@ -1048,6 +1048,14 @@ pub struct TriggerContext {
 pub(crate) struct BusySnapshot {
     pub(crate) state: DaemonState,
     pub(crate) env: crate::EnvReport,
+
+    /// How long the engine's shutdown may take if it cuts the busy work short.
+    pub(crate) stop_budget: Duration,
+}
+
+/// The whole of a shutdown, given the longest stop among the services.
+fn shutdown_budget(longest_service_stop: Duration) -> Duration {
+    longest_service_stop.max(TERMINATE_GRACE) + KILL_GRACE + KILL_GRACE
 }
 
 /// The core orchestration engine.
@@ -1648,6 +1656,7 @@ impl Engine {
         BusySnapshot {
             state: self.status_snapshot(),
             env: self.env_report(),
+            stop_budget: self.stop_budget(),
         }
     }
 
@@ -2932,15 +2941,32 @@ impl Engine {
     /// kill. The tasks take up to [`TERMINATE_GRACE`]. A killed task gets [`KILL_GRACE`] to
     /// go, and the final sweep waits as long again for anything still on its way out.
     pub fn stop_budget(&self) -> Duration {
-        let services = self
+        shutdown_budget(self.longest_service_stop())
+    }
+
+    /// How long [`Engine::shutdown`] may take while `incoming` is being applied.
+    ///
+    /// An apply holds the running groups until their stops finish, and the incoming ones after.
+    /// A shutdown can cut it short on either side, so the budget covers the slower of the two.
+    pub(crate) fn stop_budget_through(&self, incoming: &Config) -> Duration {
+        let incoming = incoming
             .groups
+            .iter()
+            .flat_map(|group| group.services.iter())
+            .map(Service::stop_budget_of)
+            .max()
+            .unwrap_or(Duration::ZERO);
+
+        shutdown_budget(self.longest_service_stop().max(incoming))
+    }
+
+    fn longest_service_stop(&self) -> Duration {
+        self.groups
             .values()
             .flat_map(|group| group.services.iter())
             .map(Service::stop_budget)
             .max()
-            .unwrap_or(Duration::ZERO);
-
-        services.max(TERMINATE_GRACE) + KILL_GRACE + KILL_GRACE
+            .unwrap_or(Duration::ZERO)
     }
 
     /// Name every process group this run spawned that is still alive, then close the run record.

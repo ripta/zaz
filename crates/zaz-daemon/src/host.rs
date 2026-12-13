@@ -202,7 +202,7 @@ impl DaemonHost {
         match request {
             ApiRequest::ReloadConfig => self.request_reload(response_tx),
             ApiRequest::Shutdown => {
-                let response = self.begin_shutdown();
+                let response = self.begin_shutdown(self.engine_stop_budget());
                 let _ = response_tx.send(response);
             }
             other => {
@@ -449,7 +449,11 @@ impl DaemonHost {
     ///
     /// A command the load is running is signalled before the daemon exits, since the daemon runs
     /// under `setsid` and nothing else would reach the command's process group.
-    fn begin_shutdown(&mut self) -> ApiResponse {
+    ///
+    /// The answer carries how long [`DaemonHost::shutdown`] may take: `engine_stop`, then the
+    /// wait for a command an abandoned load was running. The caller passes `engine_stop`, since
+    /// the slot holds no engine while an apply has it.
+    fn begin_shutdown(&mut self, engine_stop: Duration) -> ApiResponse {
         self.shutting_down = true;
 
         if let Some(cancel) = self.in_flight.as_ref().map(|f| f.cancel.clone()) {
@@ -462,18 +466,16 @@ impl DaemonHost {
             let _ = waiter.send(shutting_down_response());
         }
 
-        ApiResponse::shutting_down(self.stop_budget())
+        ApiResponse::shutting_down(engine_stop + ABANDONED_WAIT)
     }
 
-    /// How long [`DaemonHost::shutdown`] may take: the engine's own stop, then the wait for a
-    /// command an abandoned load was running.
-    fn stop_budget(&self) -> Duration {
-        let engine = match &self.slot {
+    /// How long the engine in the slot may take to stop. Only an idle host may ask: an apply
+    /// empties the slot, and answers from its busy snapshot instead.
+    fn engine_stop_budget(&self) -> Duration {
+        match &self.slot {
             Slot::Loaded(engine) => engine.stop_budget(),
             Slot::Unloaded { .. } => Duration::ZERO,
-        };
-
-        engine + ABANDONED_WAIT
+        }
     }
 
     /// Apply a finished run to whatever the host holds, and say how it went.
@@ -493,7 +495,8 @@ impl DaemonHost {
             result,
         ) {
             (Slot::Loaded(mut engine), Ok(prepared)) => {
-                let snapshot = engine.busy_snapshot();
+                let mut snapshot = engine.busy_snapshot();
+                snapshot.stop_budget = engine.stop_budget_through(&prepared.config);
                 let logs = engine.log_handle();
                 let applied = match scope {
                     Scope::Full => {
@@ -593,7 +596,7 @@ impl DaemonHost {
 
         let response = match request {
             ApiRequest::ReloadConfig => return self.request_reload(response_tx),
-            ApiRequest::Shutdown => self.begin_shutdown(),
+            ApiRequest::Shutdown => self.begin_shutdown(snapshot.stop_budget),
             ApiRequest::Status | ApiRequest::ListGroups | ApiRequest::Subscribe => {
                 ApiResponse::Status {
                     state: snapshot.state.clone(),
@@ -1634,6 +1637,51 @@ mod tests {
         );
 
         assert!(Arc::ptr_eq(&before, &fixture.host.cache));
+
+        fixture.host.shutdown().await.unwrap();
+    }
+
+    const SLOW_STOP_CONFIG: &str = "[[group]]\nname = \"slow\"\n\n\
+                                    [[group.service]]\nname = \"stubborn\"\ncommand = \"sleep 60\"\nstop_timeout = \"30s\"\n\n";
+
+    /// A launcher kills the daemon once the budget it was told runs out. Catches a budget that
+    /// leaves out the services a reload was holding when the shutdown arrived, which would let
+    /// the launcher cut off their stop. It cannot show the launcher's side of that kill.
+    #[tokio::test]
+    async fn a_shutdown_during_a_reload_reports_a_budget_that_covers_the_running_services() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("zaz.toml"), SLOW_STOP_CONFIG).unwrap();
+        let mut fixture = Fixture::at(dir);
+        fixture.host.begin_first_load();
+        fixture.next_outcome().await;
+        assert!(fixture.host.is_loaded());
+
+        std::fs::write(
+            fixture.dir.path().join("zaz.toml"),
+            format!("{SLOW_STOP_CONFIG}{LONG_DELAYED_CONFIG}"),
+        )
+        .unwrap();
+        let _reply = fixture.reload().await;
+        let outcome = fixture.outcomes.recv().await.unwrap();
+
+        let (commands_tx, mut commands) = mpsc::channel(8);
+        let ((), (_, reply)) = tokio::join!(
+            fixture.host.finish_run(outcome, &mut commands),
+            probe(
+                &commands_tx,
+                Duration::from_millis(300),
+                ApiRequest::Shutdown
+            ),
+        );
+
+        let ApiResponse::Ok { stop_budget_ms, .. } = reply else {
+            panic!("expected the shutdown to be accepted, got {reply:?}");
+        };
+        let budget = Duration::from_millis(stop_budget_ms.expect("a shutdown reports its budget"));
+        assert!(
+            budget >= Duration::from_secs(30),
+            "the budget should cover the 30s stop_timeout, got {budget:?}"
+        );
 
         fixture.host.shutdown().await.unwrap();
     }

@@ -28,6 +28,20 @@ const DEFAULT_KILL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Gap between `ready_check` runs when a service sets no `ready_poll_interval`.
 const DEFAULT_READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+fn stop_timeout_of(config: &ServiceCommand) -> Duration {
+    config
+        .stop_timeout
+        .map(|t| t.as_duration())
+        .unwrap_or(DEFAULT_STOP_TIMEOUT)
+}
+
+fn kill_timeout_of(config: &ServiceCommand) -> Duration {
+    config
+        .kill_timeout
+        .map(|t| t.as_duration())
+        .unwrap_or(DEFAULT_KILL_TIMEOUT)
+}
+
 /// How long a `ready_check` may keep failing when a service sets no `ready_timeout`.
 ///
 /// Longer than the stop timeout because legitimate startup times vary far more widely than
@@ -711,27 +725,29 @@ impl Service {
 
     /// How long the service gets to exit after a stop signal before it is force killed.
     pub fn stop_timeout(&self) -> Duration {
-        self.config
-            .stop_timeout
-            .map(|t| t.as_duration())
-            .unwrap_or(DEFAULT_STOP_TIMEOUT)
+        stop_timeout_of(&self.config)
     }
 
     /// How long a `kill_command` gets to end the service before SIGKILL takes over.
     pub fn kill_timeout(&self) -> Duration {
-        self.config
-            .kill_timeout
-            .map(|t| t.as_duration())
-            .unwrap_or(DEFAULT_KILL_TIMEOUT)
+        kill_timeout_of(&self.config)
     }
 
     /// The longest a stop of this service can take: the stop timeout, then the kill timeout
     /// when a `kill_command` does the force kill.
     pub fn stop_budget(&self) -> Duration {
-        if self.config.kill_command.is_some() {
-            self.stop_timeout() + self.kill_timeout()
+        Self::stop_budget_of(&self.config)
+    }
+
+    /// The longest a stop of a service built from `config` can take.
+    ///
+    /// This answers for a config whose services are not built yet, such as one a reload is
+    /// about to apply.
+    pub fn stop_budget_of(config: &ServiceCommand) -> Duration {
+        if config.kill_command.is_some() {
+            stop_timeout_of(config) + kill_timeout_of(config)
         } else {
-            self.stop_timeout()
+            stop_timeout_of(config)
         }
     }
 
