@@ -73,6 +73,17 @@ struct TrackedHook {
     finished: Arc<AtomicBool>,
 }
 
+/// A hook still running after the stop it belonged to was over.
+///
+/// The stop's deadlines live on the service and describe its current child, so an exit
+/// clears them and the next start must not inherit them. The hook keeps the bound it was
+/// started under here instead, where it can only ever reach the hook's own process group.
+struct OutlivingHook {
+    hook: TrackedHook,
+    deadline: Instant,
+    expired: ExpiredDeadline,
+}
+
 /// A lifecycle hook handed to the caller to drive to completion.
 ///
 /// Driving it elsewhere is what keeps a cancelled poll from dropping the hook's child. The
@@ -307,6 +318,7 @@ pub struct Service {
     stop_deadline: Option<Instant>,
     kill_deadline: Option<Instant>,
     hook: Option<TrackedHook>,
+    outliving_hooks: Vec<OutlivingHook>,
     ready: Option<ReadyState>,
 }
 
@@ -323,6 +335,7 @@ impl Service {
             stop_deadline: None,
             kill_deadline: None,
             hook: None,
+            outliving_hooks: Vec::new(),
             ready: None,
         }
     }
@@ -422,6 +435,10 @@ impl Service {
         let run = self.executor.spawn_streaming(command)?;
         let finished = Arc::new(AtomicBool::new(false));
 
+        // A second stop can begin while the first one's hook is still running. That hook
+        // keeps its own bound rather than being forgotten when the slot is reused.
+        self.set_aside_running_hook();
+
         if let Some(pgid) = run.pgid() {
             self.hook = Some(TrackedHook {
                 pgid,
@@ -435,20 +452,60 @@ impl Service {
         })
     }
 
-    /// Returns true while a stop or kill hook this service started is still running.
+    /// Returns true while a stop or kill hook this service started is still running. That
+    /// includes a hook that outlived the stop it belonged to.
     pub fn has_running_hook(&self) -> bool {
-        self.hook
+        let current = self
+            .hook
             .as_ref()
-            .is_some_and(|hook| !hook.finished.load(Ordering::Acquire))
+            .is_some_and(|hook| !hook.finished.load(Ordering::Acquire));
+
+        current || self.has_outliving_hook()
+    }
+
+    fn has_outliving_hook(&self) -> bool {
+        self.outliving_hooks
+            .iter()
+            .any(|outliving| !outliving.hook.finished.load(Ordering::Acquire))
+    }
+
+    /// Move a hook that is still running out of the service's slot, keeping the deadline it
+    /// was started under.
+    ///
+    /// A kill hook runs under the kill deadline, which is only ever armed once the stop
+    /// deadline has cleared. A hook with neither armed began against a service that had no
+    /// child to stop, so its window opens now.
+    fn set_aside_running_hook(&mut self) {
+        let Some(hook) = self.hook.take() else {
+            return;
+        };
+
+        if hook.finished.load(Ordering::Acquire) {
+            return;
+        }
+
+        let (deadline, expired) = match (self.stop_deadline, self.kill_deadline) {
+            (Some(deadline), _) => (deadline, ExpiredDeadline::Stop),
+            (None, Some(deadline)) => (deadline, ExpiredDeadline::Kill),
+            (None, None) => (Instant::now() + self.stop_timeout(), ExpiredDeadline::Stop),
+        };
+
+        self.outliving_hooks.push(OutlivingHook {
+            hook,
+            deadline,
+            expired,
+        });
     }
 
     /// Start the stop timeout without sending a signal, for a service whose `stop_command`
     /// replaced the signal.
     ///
     /// Mirrors the guard in `stop`: a service with no live child owes no exit, so arming a
-    /// deadline against it would escalate at nothing.
+    /// deadline against it would escalate at nothing. A hook already started for such a
+    /// service is still bounded by the stop timeout, on its own.
     pub fn arm_stop_deadline(&mut self) {
         if self.child.as_ref().and_then(|child| child.id()).is_none() {
+            self.set_aside_running_hook();
             return;
         }
 
@@ -679,9 +736,10 @@ impl Service {
     }
 
     /// Returns true while the service owes an exit within its stop timeout, or its
-    /// `kill_command` owes one within the kill timeout.
+    /// `kill_command` owes one within the kill timeout. A hook that outlived its stop keeps
+    /// this true until it ends or `enforce_hook_deadline` kills it.
     pub fn has_stop_deadline(&self) -> bool {
-        self.stop_deadline.is_some() || self.kill_deadline.is_some()
+        self.stop_deadline.is_some() || self.kill_deadline.is_some() || self.has_outliving_hook()
     }
 
     /// Send restart signal to the service.
@@ -758,6 +816,34 @@ impl Service {
         }
 
         None
+    }
+
+    /// Kill a hook that outlived the stop it belonged to, once the deadline it was started
+    /// under has passed. Returns what was done, or None while every such hook is still
+    /// inside its window.
+    ///
+    /// A stop or kill hook may end its service and keep running. The service's exit ends
+    /// the stop, and the service may be running again by the time the hook's window
+    /// closes. So this only ever signals the hook's own process group, and the returned
+    /// escalation never carries a kill step for the service.
+    ///
+    /// One hook is handled per call. Like the stop deadline, a hook's deadline is one-shot:
+    /// it is dropped whether or not the kill lands.
+    pub fn enforce_hook_deadline(&mut self, now: Instant) -> Option<StopEscalation> {
+        self.outliving_hooks
+            .retain(|outliving| !outliving.hook.finished.load(Ordering::Acquire));
+
+        let due = self
+            .outliving_hooks
+            .iter()
+            .position(|outliving| now >= outliving.deadline)?;
+        let outliving = self.outliving_hooks.remove(due);
+
+        Some(StopEscalation {
+            expired: outliving.expired,
+            killed_hook: self.kill_hook(&outliving.hook, outliving.expired),
+            action: None,
+        })
     }
 
     fn escalate_past_stop_timeout(&mut self, now: Instant) -> StopEscalation {
@@ -867,6 +953,12 @@ impl Service {
             return false;
         };
 
+        self.kill_hook(hook, expired)
+    }
+
+    /// Kill a hook's process group unless its run is already over. Returns true if the
+    /// signal was delivered.
+    fn kill_hook(&self, hook: &TrackedHook, expired: ExpiredDeadline) -> bool {
         if hook.finished.load(Ordering::Acquire) {
             return false;
         }
@@ -938,6 +1030,10 @@ impl Service {
                     "service exited"
                 );
 
+                // Before the deadlines clear, since a hook still running takes its bound
+                // from them.
+                self.set_aside_running_hook();
+
                 self.child = None;
                 self.state = ServiceState::Stopped;
                 self.stop_deadline = None;
@@ -990,13 +1086,43 @@ mod tests {
         config
     }
 
+    /// A service that is force killed when the test lets go of it.
+    ///
+    /// A `Service` leaves its child running when dropped. A test that ends with a
+    /// SIGTERM-ignoring service still up, by design or by a failed assertion, would
+    /// otherwise leave that shell looping after the test run is over.
+    struct KillOnDrop(Service);
+
+    impl std::ops::Deref for KillOnDrop {
+        type Target = Service;
+
+        fn deref(&self) -> &Service {
+            &self.0
+        }
+    }
+
+    impl std::ops::DerefMut for KillOnDrop {
+        fn deref_mut(&mut self) -> &mut Service {
+            &mut self.0
+        }
+    }
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            self.0.force_kill();
+        }
+    }
+
     /// Build a service whose only way out is the escalation to SIGKILL.
-    fn stubborn_service(stop_timeout: Option<Duration>) -> Service {
+    fn stubborn_service(stop_timeout: Option<Duration>) -> KillOnDrop {
         let mut config = ServiceCommand::new("svc", "unused");
         config.no_pty = true;
         config.stop_timeout = stop_timeout.map(zaz_config::HumanDuration::new);
 
-        Service::new(config, Executor::new(Some("/bin/sh".to_string())))
+        KillOnDrop(Service::new(
+            config,
+            Executor::new(Some("/bin/sh".to_string())),
+        ))
     }
 
     /// A command that ignores SIGTERM, touching `ready` once the trap is installed.
@@ -1324,6 +1450,31 @@ mod tests {
         );
     }
 
+    /// The guard these tests build their services through ends a service nothing else
+    /// stopped. Catches a test run that leaves SIGTERM-ignoring shells behind, which no
+    /// assertion in the test that started them would notice.
+    #[tokio::test]
+    async fn test_a_service_still_running_when_its_test_ends_is_killed() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let ready = temp_dir.path().join("trapping");
+
+        let mut service = stubborn_service(None);
+        service.start(&stubborn_command(&ready)).unwrap();
+        wait_until_trapping(&ready).await;
+
+        let pgid = service.pid().expect("a started service has a pid") as i32;
+        drop(service);
+
+        for _ in 0..100 {
+            if !SignalHandler::group_is_alive(pgid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        panic!("service group {pgid} outlived the test that started it");
+    }
+
     #[tokio::test]
     async fn test_a_kill_command_replaces_the_escalation_signal() {
         let temp_dir = tempfile::TempDir::new().unwrap();
@@ -1333,7 +1484,10 @@ mod tests {
         config.no_pty = true;
         config.stop_timeout = Some(zaz_config::HumanDuration::new(Duration::from_millis(100)));
         config.kill_command = Some("true".to_string());
-        let mut service = Service::new(config, Executor::new(Some("/bin/sh".to_string())));
+        let mut service = KillOnDrop(Service::new(
+            config,
+            Executor::new(Some("/bin/sh".to_string())),
+        ));
 
         service.start(&stubborn_command(&ready)).unwrap();
         wait_until_trapping(&ready).await;
@@ -1350,14 +1504,17 @@ mod tests {
     }
 
     /// Build a stubborn service whose force kill runs through a kill command.
-    fn kill_command_service(kill_timeout: Option<Duration>) -> Service {
+    fn kill_command_service(kill_timeout: Option<Duration>) -> KillOnDrop {
         let mut config = ServiceCommand::new("svc", "unused");
         config.no_pty = true;
         config.stop_timeout = Some(zaz_config::HumanDuration::new(Duration::from_millis(100)));
         config.kill_command = Some("true".to_string());
         config.kill_timeout = kill_timeout.map(zaz_config::HumanDuration::new);
 
-        Service::new(config, Executor::new(Some("/bin/sh".to_string())))
+        KillOnDrop(Service::new(
+            config,
+            Executor::new(Some("/bin/sh".to_string())),
+        ))
     }
 
     #[test]
@@ -1473,15 +1630,188 @@ mod tests {
         assert!(!escalation.killed_hook);
     }
 
+    /// Poll `enforce_hook_deadline` until it acts on a hook, or give up after a second.
+    async fn wait_for_hook_escalation(service: &mut Service) -> Option<StopEscalation> {
+        for _ in 0..100 {
+            if let Some(escalation) = service.enforce_hook_deadline(Instant::now()) {
+                return Some(escalation);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        None
+    }
+
+    /// Await a hook driver whose hook was killed, asserting that a signal ended it.
+    async fn assert_killed(driver: tokio::task::JoinHandle<Result<CommandOutput, ProcessError>>) {
+        let output = driver
+            .await
+            .expect("the hook driver panicked")
+            .expect("the killed hook reported no exit");
+        assert_eq!(
+            output.exit_code, None,
+            "a signalled exit carries no exit code, so SIGKILL is what ended the hook"
+        );
+    }
+
+    /// A stop hook that outlives its service keeps the stop timeout as its own bound, across
+    /// the next start. Catches a hook left running for good once the exit disarms the stop,
+    /// and a stale deadline that would signal the next instance instead.
+    #[tokio::test]
+    async fn test_a_stop_hook_outliving_its_service_is_killed_at_the_stop_timeout() {
+        let mut service = stubborn_service(Some(Duration::from_millis(200)));
+        service.start("sleep 30").unwrap();
+
+        let hook = service.begin_hook("sleep 30").unwrap();
+        service.arm_stop_deadline();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let driver = tokio::spawn(hook.stream(tx));
+
+        assert!(service.force_kill());
+        wait_for_exit(&mut service)
+            .await
+            .expect("killed service never reported its exit");
+        assert!(
+            service.has_running_hook(),
+            "the exit must not make the service forget its hook"
+        );
+
+        service.start("sleep 30").unwrap();
+
+        let escalation = wait_for_hook_escalation(&mut service)
+            .await
+            .expect("nothing bounded the hook once its service had exited");
+        assert_eq!(escalation.expired, ExpiredDeadline::Stop);
+        assert!(escalation.killed_hook);
+        assert_eq!(escalation.action, None);
+        assert_killed(driver).await;
+
+        assert!(
+            service.enforce_stop_deadline(Instant::now()).is_none(),
+            "the old stop must leave no deadline against the next instance"
+        );
+        assert!(service.is_running());
+        assert!(!service.has_stop_deadline());
+
+        assert!(service.force_kill());
+        wait_for_exit(&mut service).await.unwrap();
+    }
+
+    /// A kill hook that outlives its service is bounded by the kill timeout it was started
+    /// under.
+    #[tokio::test]
+    async fn test_a_kill_hook_outliving_its_service_is_killed_at_the_kill_timeout() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let ready = temp_dir.path().join("trapping");
+
+        let mut service = kill_command_service(Some(Duration::from_millis(200)));
+        service.start(&stubborn_command(&ready)).unwrap();
+        wait_until_trapping(&ready).await;
+        service.arm_stop_deadline();
+
+        let escalation = wait_for_escalation(&mut service)
+            .await
+            .expect("a service with a kill command never escalated");
+        assert_eq!(escalation.action, Some(KillAction::RunKillCommand));
+
+        let hook = service.begin_hook("sleep 30").unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let driver = tokio::spawn(hook.stream(tx));
+
+        assert!(service.force_kill());
+        wait_for_exit(&mut service)
+            .await
+            .expect("killed service never reported its exit");
+
+        let escalation = wait_for_hook_escalation(&mut service)
+            .await
+            .expect("nothing bounded the kill hook once its service had exited");
+        assert_eq!(escalation.expired, ExpiredDeadline::Kill);
+        assert!(escalation.killed_hook);
+        assert_eq!(escalation.action, None);
+        assert_killed(driver).await;
+    }
+
+    /// A second stop that starts its own hook must not make the service forget the first
+    /// one. Each is killed at its deadline.
+    #[tokio::test]
+    async fn test_a_hook_replaced_by_a_later_stop_keeps_its_own_deadline() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let ready = temp_dir.path().join("trapping");
+
+        let mut service = stubborn_service(Some(Duration::from_millis(200)));
+        service.start(&stubborn_command(&ready)).unwrap();
+        wait_until_trapping(&ready).await;
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let first = service.begin_hook("sleep 30").unwrap();
+        service.arm_stop_deadline();
+        let first = tokio::spawn(first.stream(tx.clone()));
+
+        let second = service.begin_hook("sleep 30").unwrap();
+        service.arm_stop_deadline();
+        let second = tokio::spawn(second.stream(tx));
+
+        let escalation = wait_for_hook_escalation(&mut service)
+            .await
+            .expect("the replaced hook was never killed");
+        assert!(escalation.killed_hook);
+        assert_eq!(escalation.action, None);
+        assert_killed(first).await;
+
+        let escalation = wait_for_escalation(&mut service)
+            .await
+            .expect("the second stop never escalated");
+        assert!(escalation.killed_hook);
+        assert_eq!(escalation.action, Some(KillAction::SentSignal));
+        assert_killed(second).await;
+
+        wait_for_exit(&mut service)
+            .await
+            .expect("SIGKILLed service never reported its exit");
+    }
+
+    /// A stop hook run for a service with no child still gets the stop timeout. Catches a
+    /// hook nothing bounds because no stop deadline was armed for it.
+    #[tokio::test]
+    async fn test_a_stop_hook_for_a_service_with_no_child_is_bounded() {
+        let mut service = stubborn_service(Some(Duration::from_millis(100)));
+
+        let hook = service.begin_hook("sleep 30").unwrap();
+        service.arm_stop_deadline();
+        assert!(service.has_stop_deadline());
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let driver = tokio::spawn(hook.stream(tx));
+
+        let escalation = wait_for_hook_escalation(&mut service)
+            .await
+            .expect("nothing bounded a hook whose service had no child");
+        assert!(escalation.killed_hook);
+        assert_eq!(escalation.action, None);
+        assert_killed(driver).await;
+
+        assert!(!service.has_stop_deadline());
+    }
+
     /// Build a service whose readiness window is under the test's control.
-    fn ready_service(check: Option<&str>, interval: Option<u64>, timeout: Option<u64>) -> Service {
+    fn ready_service(
+        check: Option<&str>,
+        interval: Option<u64>,
+        timeout: Option<u64>,
+    ) -> KillOnDrop {
         let mut config = ServiceCommand::new("svc", "sleep 30");
         config.no_pty = true;
         config.ready_check = check.map(str::to_string);
         config.ready_poll_interval = interval.map(zaz_config::HumanDuration::from_millis);
         config.ready_timeout = timeout.map(zaz_config::HumanDuration::from_millis);
 
-        Service::new(config, Executor::new(Some("/bin/sh".to_string())))
+        KillOnDrop(Service::new(
+            config,
+            Executor::new(Some("/bin/sh".to_string())),
+        ))
     }
 
     /// Start a probe and drive it to completion, the way the daemon's detached task does.
