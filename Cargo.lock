@@ -3021,6 +3021,7 @@ name = "zaz"
 version = "2026.7.1"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "clap_complete",
  "clap_mangen",
@@ -3087,6 +3088,7 @@ dependencies = [
 name = "zaz-mcp"
 version = "2026.7.1"
 dependencies = [
+ "humantime",
  "indexmap",
  "rmcp",
  "schemars",

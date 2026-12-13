@@ -1,5 +1,6 @@
 //! Daemon state management.
 
+use crate::time::EpochMillis;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
@@ -15,8 +16,17 @@ pub struct DaemonState {
     /// Number of files being watched.
     pub watched_files: usize,
 
-    /// Last file change timestamp (Unix millis).
-    pub last_change: Option<u64>,
+    /// Last file change time, in milliseconds since the Unix epoch.
+    pub last_change: Option<EpochMillis>,
+
+    /// When the daemon process started, in milliseconds since the Unix epoch.
+    ///
+    /// Every time in this state is in memory, so all of them reset when the daemon restarts.
+    /// This says when that last happened. A state from a daemon that predates the field reads
+    /// as unknown. A workspace supervisor leaves it unset and reports each member's start in
+    /// `members`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_started_at: Option<EpochMillis>,
 
     /// Why the first load failed, when it did. Set only while nothing is built. A later reload
     /// failure never sets it, and a successful load clears it.
@@ -43,6 +53,11 @@ pub struct DaemonState {
     /// Errors per workspace member, reported only by a workspace supervisor.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub member_errors: Vec<MemberError>,
+
+    /// One record per workspace member, in member order, reported only by a workspace
+    /// supervisor. It lists every member, including one that failed to load or is unreachable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<MemberState>,
 }
 
 /// A coded failure to load a config.
@@ -90,6 +105,20 @@ pub struct MemberError {
 
     /// What went wrong.
     pub error: LoadError,
+}
+
+/// What a workspace supervisor knows about one member beyond its groups.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberState {
+    /// The member's project token, or its config path when it failed to load, as in
+    /// `MemberError`.
+    pub member: String,
+
+    /// When the member daemon process started, in milliseconds since the Unix epoch. It is
+    /// unknown for a member that failed to attach or collided, never replied, or predates the
+    /// field. A member that replied with a load error still reports its start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_started_at: Option<EpochMillis>,
 }
 
 /// Daemon status.
@@ -167,7 +196,36 @@ pub struct ProcessState {
     pub exit_code: Option<i32>,
 
     /// Duration of last run in milliseconds.
+    ///
+    /// The duration comes from a monotonic clock that does not advance while the machine sleeps.
+    /// A run that spanned a sleep reports only the time the machine was awake, so it can be much
+    /// shorter than `last_finished_at` minus `last_started_at`.
     pub duration_ms: Option<u64>,
+
+    /// When the process was last started, in milliseconds since the Unix epoch.
+    ///
+    /// For a service this is the moment it spawned, which is not the moment it became ready.
+    /// Unknown until the process has started since the daemon did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_started_at: Option<EpochMillis>,
+
+    /// When the process last finished, in milliseconds since the Unix epoch.
+    ///
+    /// This belongs to the last finished run, not the current one. A running task shows its
+    /// current start beside the finish of its previous run. It pairs with `exit_code` and
+    /// `duration_ms`, which describe the same run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_finished_at: Option<EpochMillis>,
+
+    /// Whether the last finished run started before the process's current definition was
+    /// built. It covers `last_finished_at`, `exit_code`, and `duration_ms` together.
+    ///
+    /// A config reload, an environment refresh, or a setting change rebuilds a group. The
+    /// rebuilt process carries its last finished run across, and a run already in flight when
+    /// the rebuild happened lands on it when it ends. Both can describe a superseded
+    /// definition. The marker clears when a run that started after the rebuild finishes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub last_finish_carried: bool,
 }
 
 /// Process status.
@@ -208,6 +266,102 @@ mod tests {
         assert_eq!(state.status, DaemonStatus::Running);
         assert!(state.load_error.is_none());
         assert!(state.member_errors.is_empty());
+    }
+
+    #[test]
+    fn state_without_time_fields_deserializes_with_the_times_unknown() {
+        let older = r#"{"status":"running","groups":{"app":{"name":"app","status":"ready","tasks":[{"name":"test","status":"success","pid":null,"exit_code":0,"duration_ms":120}],"services":[]}},"watched_files":0,"last_change":null}"#;
+
+        let state: DaemonState = serde_json::from_str(older).unwrap();
+        let task = &state.groups["app"].tasks[0];
+
+        assert_eq!(state.daemon_started_at, None);
+        assert_eq!(task.last_started_at, None);
+        assert_eq!(task.last_finished_at, None);
+        assert!(!task.last_finish_carried);
+        assert_eq!(task.exit_code, Some(0));
+    }
+
+    #[test]
+    fn member_records_are_absent_from_an_older_state_and_from_a_single_daemon() {
+        let older = r#"{"status":"running","groups":{},"watched_files":0,"last_change":null}"#;
+        let state: DaemonState = serde_json::from_str(older).unwrap();
+        assert!(state.members.is_empty());
+
+        let json = serde_json::to_value(DaemonState::default()).unwrap();
+        assert!(json.get("members").is_none());
+    }
+
+    #[test]
+    fn member_records_round_trip_with_and_without_a_start() {
+        let state = DaemonState {
+            members: vec![
+                MemberState {
+                    member: "api".to_string(),
+                    daemon_started_at: Some(EpochMillis::from_millis(42)),
+                },
+                MemberState {
+                    member: "/repo/web/zaz.toml".to_string(),
+                    daemon_started_at: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let json = serde_json::to_value(&state).unwrap();
+        assert_eq!(json["members"][0]["daemon_started_at"], 42);
+        assert!(json["members"][1].get("daemon_started_at").is_none());
+
+        let back: DaemonState = serde_json::from_value(json).unwrap();
+        assert_eq!(back.members, state.members);
+    }
+
+    #[test]
+    fn times_round_trip_as_epoch_milliseconds() {
+        let state = DaemonState {
+            last_change: Some(EpochMillis::from_millis(1_700_000_000_000)),
+            daemon_started_at: Some(EpochMillis::from_millis(1_699_999_000_000)),
+            groups: IndexMap::from([(
+                "app".to_string(),
+                GroupState {
+                    name: "app".to_string(),
+                    tasks: vec![ProcessState {
+                        name: "test".to_string(),
+                        last_started_at: Some(EpochMillis::from_millis(10)),
+                        last_finished_at: Some(EpochMillis::from_millis(20)),
+                        last_finish_carried: true,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+
+        let json = serde_json::to_string(&state).unwrap();
+        let back: DaemonState = serde_json::from_str(&json).unwrap();
+
+        assert!(json.contains("\"last_change\":1700000000000"), "{json}");
+        assert!(
+            json.contains("\"daemon_started_at\":1699999000000"),
+            "{json}"
+        );
+        assert!(json.contains("\"last_finished_at\":20"), "{json}");
+        assert_eq!(back.daemon_started_at, state.daemon_started_at);
+        assert_eq!(
+            back.groups["app"].tasks[0].last_finished_at,
+            Some(EpochMillis::from_millis(20))
+        );
+        assert!(back.groups["app"].tasks[0].last_finish_carried);
+    }
+
+    #[test]
+    fn a_process_without_times_serializes_without_the_new_fields() {
+        let json = serde_json::to_string(&ProcessState::default()).unwrap();
+
+        assert!(!json.contains("last_started_at"), "{json}");
+        assert!(!json.contains("last_finished_at"), "{json}");
+        assert!(!json.contains("last_finish_carried"), "{json}");
     }
 
     #[test]

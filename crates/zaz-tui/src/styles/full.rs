@@ -289,10 +289,7 @@ impl FullStyle {
 
             // Task/daemon lines: "   ├─ [✓] name (suffix)"
             for task in &group.tasks {
-                let suffix_len = task
-                    .duration_ms
-                    .map(|d| if d >= 1000 { 8 } else { 7 })
-                    .unwrap_or(0);
+                let suffix_len = task_suffix(task).chars().count();
                 let task_width = 10 + task.name.len() + suffix_len;
                 max_width = max_width.max(task_width);
             }
@@ -474,19 +471,7 @@ impl FullStyle {
                     zaz_daemon::ProcessStatus::Backoff => Color::Yellow,
                 };
 
-                let suffix = match task.status {
-                    zaz_daemon::ProcessStatus::Success | zaz_daemon::ProcessStatus::Failed => task
-                        .duration_ms
-                        .map(|d| {
-                            if d >= 1000 {
-                                format!(" ({:.1}s)", d as f64 / 1000.0)
-                            } else {
-                                format!(" ({}ms)", d)
-                            }
-                        })
-                        .unwrap_or_default(),
-                    _ => String::new(),
-                };
+                let suffix = task_suffix(task);
 
                 let name_style = if is_selected {
                     Style::default()
@@ -709,12 +694,8 @@ impl FullStyle {
             Span::styled("○", Style::default().fg(Color::Red))
         };
 
-        let last_change_text = if let Some(last_change_ms) = app.state.last_change {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let elapsed_secs = now_ms.saturating_sub(last_change_ms) / 1000;
+        let last_change_text = if let Some(last_change) = app.state.last_change {
+            let elapsed_secs = last_change.age_ms_at(zaz_daemon::EpochMillis::now()) / 1000;
             if elapsed_secs < 60 {
                 format!("{}s since last change", elapsed_secs)
             } else if elapsed_secs < 3600 {
@@ -847,9 +828,71 @@ impl FullStyle {
     }
 }
 
+/// The duration after a task's name. It shows only once the task finished, since a rebuilt group
+/// carries the last finished run's duration beside a pending or running task.
+fn task_suffix(task: &zaz_daemon::ProcessState) -> String {
+    match task.status {
+        zaz_daemon::ProcessStatus::Success | zaz_daemon::ProcessStatus::Failed => task
+            .duration_ms
+            .map(|d| {
+                if d >= 1000 {
+                    format!(" ({:.1}s)", d as f64 / 1000.0)
+                } else {
+                    format!(" ({}ms)", d)
+                }
+            })
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn task(
+        status: zaz_daemon::ProcessStatus,
+        duration_ms: Option<u64>,
+    ) -> zaz_daemon::ProcessState {
+        zaz_daemon::ProcessState {
+            name: "test".to_string(),
+            status,
+            duration_ms,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_task_suffix_shows_only_a_finished_duration() {
+        use zaz_daemon::ProcessStatus::*;
+
+        assert_eq!(task_suffix(&task(Success, Some(1234))), " (1.2s)");
+        assert_eq!(task_suffix(&task(Failed, Some(80))), " (80ms)");
+        assert_eq!(task_suffix(&task(Pending, Some(1234))), "");
+        assert_eq!(task_suffix(&task(Running, Some(1234))), "");
+        assert_eq!(task_suffix(&task(Success, None)), "");
+    }
+
+    #[test]
+    fn the_groups_width_reserves_the_suffix_it_renders_and_nothing_else() {
+        use zaz_daemon::ProcessStatus::*;
+
+        let measure = |status, duration_ms| {
+            let mut app = App::default();
+            let group = zaz_daemon::GroupState {
+                name: "g".to_string(),
+                tasks: vec![task(status, duration_ms)],
+                ..Default::default()
+            };
+            app.state.groups.insert("g".to_string(), group);
+
+            FullStyle.calculate_groups_width(&app)
+        };
+
+        assert_eq!(measure(Success, Some(1234)), 21);
+        assert_eq!(measure(Pending, Some(1234)), 15);
+        assert_eq!(measure(Running, Some(1234)), 15);
+    }
 
     #[test]
     fn test_full_style_name() {

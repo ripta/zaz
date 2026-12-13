@@ -1,0 +1,7 @@
+Daemon Status: Starting
+Daemon started: 15s ago
+Load error: [config_parse] first load failed, nothing is built
+  zaz.toml: expected a table [config_parse]
+  hint: check the section header
+  fix the config and run `zaz reload`, or run `zaz stop`
+Groups:

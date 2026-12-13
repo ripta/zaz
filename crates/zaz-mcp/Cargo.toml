@@ -6,6 +6,7 @@ license.workspace = true
 description = "MCP tool server for zaz"
 
 [dependencies]
+humantime.workspace = true
 rmcp.workspace = true
 schemars.workspace = true
 serde = { workspace = true, features = ["derive"] }

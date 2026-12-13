@@ -87,7 +87,11 @@ pub enum Commands {
     },
 
     /// Show status of running daemon
-    Status,
+    Status {
+        /// Show each time as local time with its UTC offset, beside its relative age
+        #[arg(long)]
+        timestamps: bool,
+    },
 
     /// Show the environment key names the running config loaded, not their values
     Env {

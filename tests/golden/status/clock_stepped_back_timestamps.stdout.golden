@@ -1,0 +1,6 @@
+Daemon Status: Running
+Daemon started: 2026-12-12 10:01:00 -08:00; 0s ago
+Groups:
+  app (Ready)
+    [task] test - Success (10ms), finished 2026-12-12 11:00:00 -08:00; 0s ago
+Last change: 2026-12-12 10:00:05 -08:00; 0s ago

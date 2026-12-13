@@ -11,6 +11,7 @@ use crate::sources::{self, SourceIndex};
 use crate::state::{
     DaemonState, DaemonStatus, GroupState, GroupStatus, ProcessState, ProcessStatus,
 };
+use crate::time::{system_clock, EpochMillis, SharedClock};
 use crate::{ApiResponse, DaemonError};
 use indexmap::IndexMap;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -45,8 +46,10 @@ struct TaskCompletion {
     task_id: String,
     /// Group name (for state updates).
     group_name: String,
-    /// Task index in the group (for state updates).
-    task_index: usize,
+    /// Task name. The result lands on the task of this name in the group as it is when the
+    /// completion is drained, since a reload may have rebuilt the group and reordered its tasks
+    /// while the run was in flight.
+    task_name: String,
     /// Whether the task execution succeeded.
     success: bool,
     /// Final status.
@@ -55,6 +58,12 @@ struct TaskCompletion {
     duration_ms: Option<u64>,
     /// Exit code.
     exit_code: Option<i32>,
+    /// When the process exited. Stamped on the worker, because a completion can wait in the
+    /// channel for as long as an apply holds the engine.
+    finished_at: EpochMillis,
+    /// The build generation of the group when the run spawned. A completion that carries an
+    /// older one than the group's current generation started before the group was rebuilt.
+    generation: u64,
 }
 
 /// Context for executing a single task in a spawned task.
@@ -66,8 +75,8 @@ struct TaskExecutionContext {
     group_name: String,
     /// Task name.
     task_name: String,
-    /// Task index in the group.
-    task_index: usize,
+    /// Build generation of the group at spawn.
+    generation: u64,
     /// Command to execute.
     command: String,
     /// Executor for running commands.
@@ -76,6 +85,8 @@ struct TaskExecutionContext {
     silence: zaz_config::Silence,
     /// Where the task's process group is recorded while it runs.
     groups: GroupRegistry,
+    /// The clock the finish is read from.
+    clock: SharedClock,
 }
 
 /// Check if output should be suppressed based on silence setting and output kind.
@@ -166,6 +177,7 @@ async fn execute_task(ctx: TaskExecutionContext, log_tx: mpsc::Sender<LogLine>) 
     };
 
     let duration = start.elapsed();
+    let finished_at = ctx.clock.now();
 
     match result {
         Ok(output) => {
@@ -200,11 +212,13 @@ async fn execute_task(ctx: TaskExecutionContext, log_tx: mpsc::Sender<LogLine>) 
             TaskCompletion {
                 task_id: ctx.task_id,
                 group_name: ctx.group_name,
-                task_index: ctx.task_index,
+                task_name: ctx.task_name,
                 success: is_success,
                 status,
                 duration_ms: Some(duration.as_millis() as u64),
                 exit_code: output.exit_code,
+                finished_at,
+                generation: ctx.generation,
             }
         }
         Err(e) => {
@@ -219,11 +233,13 @@ async fn execute_task(ctx: TaskExecutionContext, log_tx: mpsc::Sender<LogLine>) 
             TaskCompletion {
                 task_id: ctx.task_id,
                 group_name: ctx.group_name,
-                task_index: ctx.task_index,
+                task_name: ctx.task_name,
                 success: false,
                 status: ProcessStatus::Failed,
                 duration_ms: Some(duration.as_millis() as u64),
                 exit_code: None,
+                finished_at,
+                generation: ctx.generation,
             }
         }
     }
@@ -1009,6 +1025,14 @@ pub struct Engine {
     /// Groups a full reload rebuilt but left to their held batch. A group stays here until a
     /// batch runs it or the release runs it under the reload context.
     owed_reload: HashSet<String>,
+
+    /// Where every wall-clock stamp is read from. Tests swap in a clock they control.
+    clock: SharedClock,
+
+    /// The last build generation handed to a group. A group takes the next one each time
+    /// `commit_groups` swaps in a rebuilt instance, so two instances of one group never share a
+    /// generation.
+    last_generation: u64,
 }
 
 /// A file-change batch whose groups wait for a refreshed environment.
@@ -1092,6 +1116,12 @@ struct ManagedGroup {
 
     /// Pending restart times for services
     pending_restarts: Vec<Option<Instant>>,
+
+    /// Which build of the group this is. A run records the generation it spawned under, and a
+    /// finish from an older generation than the group's current one is a carried result.
+    ///
+    /// Comparing wall-clock times would decide the same thing until the clock stepped.
+    generation: u64,
 
     /// The `Ready` transition this group owes once its services report ready.
     ///
@@ -1319,6 +1349,8 @@ impl Engine {
                 .map(|g| (g.name.as_str(), g.depends_on.as_slice())),
         );
 
+        let clock = system_clock();
+
         let state = DaemonState {
             status: DaemonStatus::Starting,
             groups: groups
@@ -1327,6 +1359,7 @@ impl Engine {
                 .collect(),
             watched_files: 0,
             last_change: None,
+            daemon_started_at: Some(clock.now()),
             ..Default::default()
         };
 
@@ -1400,6 +1433,8 @@ impl Engine {
             stale_groups: HashSet::new(),
             held: Vec::new(),
             owed_reload: HashSet::new(),
+            clock,
+            last_generation: 0,
         })
     }
 
@@ -1428,6 +1463,17 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn held_count(&self) -> usize {
         self.held.len()
+    }
+
+    /// Read every wall-clock stamp from `clock` from here on.
+    pub(crate) fn set_clock(&mut self, clock: SharedClock) {
+        self.clock = clock;
+    }
+
+    /// Report `started_at` as the daemon's start, for a daemon whose host started before the
+    /// engine was built.
+    pub(crate) fn set_daemon_started_at(&mut self, started_at: EpochMillis) {
+        self.state.daemon_started_at = Some(started_at);
     }
 
     /// Let source changes ask a host for a partial evaluation.
@@ -1702,12 +1748,7 @@ impl Engine {
     async fn run_changes(&mut self, events: Vec<FileEvent>, affected_groups: Vec<String>) {
         let changed_paths: Vec<PathBuf> = events.iter().map(|e| e.path.clone()).collect();
 
-        self.state.last_change = Some(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as u64,
-        );
+        self.state.last_change = Some(self.clock.now());
 
         if affected_groups.is_empty() {
             tracing::debug!("no groups affected by changes");
@@ -1918,7 +1959,6 @@ impl Engine {
             self.spawn_task(
                 group_name,
                 task.name(),
-                idx,
                 command,
                 executors[idx].clone(),
                 task.silence,
@@ -1934,7 +1974,6 @@ impl Engine {
         &mut self,
         group_name: &str,
         task_name: &str,
-        task_index: usize,
         command: String,
         executor: Executor,
         silence: zaz_config::Silence,
@@ -1948,11 +1987,17 @@ impl Engine {
             return;
         }
 
-        // Mark task as running
+        // Mark task as running. A rerun replaces the start and leaves the previous finish, exit
+        // code, and duration in place until this run ends.
         self.running_tasks.insert(task_id.clone());
+
+        let mut generation = 0;
         if let Some(group) = self.groups.get_mut(group_name) {
-            if task_index < group.state.tasks.len() {
-                group.state.tasks[task_index].status = ProcessStatus::Running;
+            generation = group.generation;
+
+            if let Some(task) = group.state.tasks.iter_mut().find(|t| t.name == task_name) {
+                task.status = ProcessStatus::Running;
+                task.last_started_at = Some(self.clock.now());
             }
         }
 
@@ -1960,11 +2005,12 @@ impl Engine {
             task_id,
             group_name: group_name.to_string(),
             task_name: task_name.to_string(),
-            task_index,
+            generation,
             command,
             executor,
             silence,
             groups: self.task_groups.clone(),
+            clock: self.clock.clone(),
         };
 
         let log_tx = self.log_store.sender();
@@ -2019,15 +2065,22 @@ impl Engine {
             // Remove from running set first (needed for group status check)
             self.running_tasks.remove(&completion.task_id);
 
-            // Extract task name from task_id for notifications
-            let task_name = completion
-                .task_id
-                .split_once(':')
-                .map(|(_, name)| name.to_string())
-                .unwrap_or_else(|| completion.task_id.clone());
+            // A reload may have removed the task, renamed it, or replaced it with a service of
+            // the same name. The run's result describes nothing that exists now, so it writes
+            // no state and notifies nobody. The group still recomputes below, because this may
+            // be the last run it was waiting on.
+            let task_name = completion.task_name.clone();
+            let task_exists = self
+                .groups
+                .get(&completion.group_name)
+                .is_some_and(|group| group.state.tasks.iter().any(|t| t.name == task_name));
 
-            // Send notification for individual task completion
-            if completion.success {
+            if !task_exists {
+                tracing::debug!(
+                    task_id = %completion.task_id,
+                    "dropping a completion for a task the rebuilt group no longer has"
+                );
+            } else if completion.success {
                 crate::notify::send_notification(
                     &self.notification_config,
                     crate::notify::NotifyEvent::task_success(
@@ -2047,12 +2100,23 @@ impl Engine {
                 );
             }
 
-            // Update task state and recalculate group status
+            // Update task state and recalculate group status. The result lands on the task of
+            // this name, never on the one at the index it had when it spawned. A reload that
+            // rebuilt the group in between may have reordered, renamed, or dropped it.
             if let Some(group) = self.groups.get_mut(&completion.group_name) {
-                if completion.task_index < group.state.tasks.len() {
-                    group.state.tasks[completion.task_index].status = completion.status;
-                    group.state.tasks[completion.task_index].duration_ms = completion.duration_ms;
-                    group.state.tasks[completion.task_index].exit_code = completion.exit_code;
+                let current_generation = group.generation;
+
+                if let Some(task) = group
+                    .state
+                    .tasks
+                    .iter_mut()
+                    .find(|t| t.name == completion.task_name)
+                {
+                    task.status = completion.status;
+                    task.duration_ms = completion.duration_ms;
+                    task.exit_code = completion.exit_code;
+                    task.last_finished_at = Some(completion.finished_at);
+                    task.last_finish_carried = completion.generation != current_generation;
                 }
 
                 // Check if any tasks from this group are still running
@@ -2117,38 +2181,39 @@ impl Engine {
             // Check if this task is pending re-run
             if self.pending_tasks.remove(&completion.task_id) {
                 tracing::info!(task_id = %completion.task_id, "re-running pending task");
-                // Parse task_id back to group:task
-                if let Some((group_name, task_name)) = completion.task_id.split_once(':') {
-                    // Get executor and command for re-run
-                    if let Some(group) = self.groups.get(group_name) {
-                        if let Some((task_idx, task)) = group
-                            .config
-                            .tasks
-                            .iter()
-                            .enumerate()
-                            .find(|(_, t)| t.name() == task_name)
-                        {
-                            // For re-run, we use empty context (no specific changed files)
-                            let context = Context::new()
-                                .with_variables(self.config.variables.clone())
-                                .with_root(
-                                    self.config_path
-                                        .parent()
-                                        .unwrap_or(Path::new("."))
-                                        .to_path_buf(),
-                                );
-                            let expander = zaz_vars::Expander::new(&context);
-                            if let Ok(command) = expander.expand(&task.command) {
-                                let task_executor = group.task_executor(task_idx);
-                                self.spawn_task(
-                                    group_name,
-                                    task_name,
-                                    completion.task_index,
-                                    command,
-                                    task_executor,
-                                    task.silence,
-                                );
-                            }
+
+                let group_name = completion.group_name.as_str();
+                let task_name = completion.task_name.as_str();
+
+                // Get executor and command for re-run. The task is found by name in the group as
+                // it is now, and the spawn finds its state the same way.
+                if let Some(group) = self.groups.get(group_name) {
+                    if let Some((task_idx, task)) = group
+                        .config
+                        .tasks
+                        .iter()
+                        .enumerate()
+                        .find(|(_, t)| t.name() == task_name)
+                    {
+                        // For re-run, we use empty context (no specific changed files)
+                        let context = Context::new()
+                            .with_variables(self.config.variables.clone())
+                            .with_root(
+                                self.config_path
+                                    .parent()
+                                    .unwrap_or(Path::new("."))
+                                    .to_path_buf(),
+                            );
+                        let expander = zaz_vars::Expander::new(&context);
+                        if let Ok(command) = expander.expand(&task.command) {
+                            let task_executor = group.task_executor(task_idx);
+                            self.spawn_task(
+                                group_name,
+                                task_name,
+                                command,
+                                task_executor,
+                                task.silence,
+                            );
                         }
                     }
                 }
@@ -2257,6 +2322,7 @@ impl Engine {
         // Lifecycle hooks log through a pre-cloned sender: `push_log` takes `&mut self` and
         // is unusable while the borrow on `self.groups` below is live.
         let log_tx = self.log_store.sender();
+        let clock = self.clock.clone();
 
         if let Some(group) = self.groups.get_mut(group_name) {
             for (idx, service) in group.services.iter_mut().enumerate() {
@@ -2302,6 +2368,10 @@ impl Engine {
                     tracing::info!(service = %service.name(), "starting service");
                     service.start(&command).map_err(DaemonError::Process)?;
                     service.arm_readiness();
+
+                    // The start is the spawn. The restart branch below only signals, and the
+                    // respawn it leads to is stamped where it happens.
+                    group.state.services[idx].last_started_at = Some(clock.now());
 
                     // Get PTY reader for streaming output
                     if let Some(reader) = service.try_clone_reader() {
@@ -2435,6 +2505,7 @@ impl Engine {
         // Lifecycle hooks log through a pre-cloned sender: `push_log` takes `&mut self` and
         // is unusable while the borrow on `self.groups` below is live.
         let log_tx = self.log_store.sender();
+        let clock = self.clock.clone();
 
         let now = Instant::now();
         for (group_name, group) in self.groups.iter_mut() {
@@ -2472,6 +2543,7 @@ impl Engine {
                             ));
                         }
 
+                        group.state.services[idx].last_started_at = Some(clock.now());
                         group.state.services[idx].status = if service.awaiting_readiness() {
                             ProcessStatus::Starting
                         } else {
@@ -2488,8 +2560,16 @@ impl Engine {
                 // If service exited, update the state and schedule restart
                 let exit_info = service.check().await.map_err(DaemonError::Process)?;
                 if let Some(exit_info) = exit_info {
-                    group.state.services[idx].status = ProcessStatus::Backoff;
-                    group.state.services[idx].pid = None;
+                    // The record is written in the step that sees the exit, so a poll cancelled
+                    // later cannot lose it. The exit belongs to this instance of the group, so
+                    // it is never a carried result.
+                    let process = &mut group.state.services[idx];
+                    process.status = ProcessStatus::Backoff;
+                    process.pid = None;
+                    process.last_finished_at = Some(clock.now());
+                    process.exit_code = exit_info.exit_code;
+                    process.duration_ms = Some(exit_info.duration.as_millis() as u64);
+                    process.last_finish_carried = false;
 
                     let delay = service.restart_delay();
                     tracing::info!(
@@ -2850,7 +2930,7 @@ impl Engine {
 
         for group_name in &stopping {
             if let Some(group) = self.groups.get_mut(group_name) {
-                for service in &mut group.services {
+                for (idx, service) in group.services.iter_mut().enumerate() {
                     if let Err(e) = stop_service(
                         service,
                         group_name,
@@ -2866,6 +2946,20 @@ impl Engine {
                             error = %e,
                             "failed to stop service during reload"
                         );
+                    }
+
+                    // The stop step stamps the finish because nothing watches the old child once
+                    // `commit_groups` drops the group.
+                    //
+                    // A service that still holds a pid has an exit nobody has observed. Its exit
+                    // code and duration are unknown, and a stale pair from an earlier run must
+                    // not sit beside the new finish. A service whose exit `check_services`
+                    // already recorded has no pid and keeps that record whole.
+                    let process = &mut group.state.services[idx];
+                    if process.pid.is_some() {
+                        process.last_finished_at = Some(self.clock.now());
+                        process.exit_code = None;
+                        process.duration_ms = None;
                     }
                 }
             }
@@ -3011,7 +3105,19 @@ impl Engine {
                     existing.config = group.clone();
                     Some(existing)
                 }
-                None => built.remove(&group.name),
+                None => match built.remove(&group.name) {
+                    Some(mut rebuilt) => {
+                        self.last_generation += 1;
+                        rebuilt.generation = self.last_generation;
+
+                        if let Some(old) = old_groups.get(&group.name) {
+                            carry_finished_runs(&old.state, &mut rebuilt.state);
+                        }
+
+                        Some(rebuilt)
+                    }
+                    None => None,
+                },
             };
 
             if let Some(managed_group) = managed_group {
@@ -3071,14 +3177,7 @@ impl Engine {
             let silence = task_config.silence;
 
             // Spawn task in background (same as restart_group) for proper log streaming
-            self.spawn_task(
-                group_name,
-                process_name,
-                task_idx,
-                command,
-                executor,
-                silence,
-            );
+            self.spawn_task(group_name, process_name, command, executor, silence);
 
             return Ok(());
         }
@@ -3665,11 +3764,13 @@ impl Engine {
                 .send(TaskCompletion {
                     group_name,
                     task_id: task_id.to_string(),
-                    task_index: 0,
+                    task_name: String::new(),
                     success: true,
                     status: ProcessStatus::Success,
                     duration_ms: None,
                     exit_code: None,
+                    finished_at: EpochMillis::default(),
+                    generation: 0,
                 })
                 .await;
         });
@@ -3824,6 +3925,7 @@ fn build_managed_group(
         state: build_group_state(group),
         services_started: false,
         pending_restarts: vec![None; service_count],
+        generation: 0,
         pending_ready: None,
     }
 }
@@ -3849,6 +3951,37 @@ where
         })
         .cloned()
         .collect()
+}
+
+/// Carry each process's last finished run from a group's old state into its rebuilt state.
+///
+/// The finish, exit code, and duration move together by process name, so the record stays one
+/// run's. Tasks carry to tasks and services to services. A process that was added, removed,
+/// renamed, or changed kind has no counterpart and carries nothing. A process that never
+/// finished has nothing to carry, so it is not marked.
+///
+/// Status, pid, and last start stay as the rebuild made them. A carried status would show a
+/// pending rerun as finished, and would let a group read `Ready` before its readiness check
+/// passed again.
+fn carry_finished_runs(old: &GroupState, rebuilt: &mut GroupState) {
+    fn carry(old: &[ProcessState], rebuilt: &mut [ProcessState]) {
+        for process in rebuilt {
+            let Some(previous) = old.iter().find(|p| p.name == process.name) else {
+                continue;
+            };
+            let Some(finished_at) = previous.last_finished_at else {
+                continue;
+            };
+
+            process.last_finished_at = Some(finished_at);
+            process.exit_code = previous.exit_code;
+            process.duration_ms = previous.duration_ms;
+            process.last_finish_carried = true;
+        }
+    }
+
+    carry(&old.tasks, &mut rebuilt.tasks);
+    carry(&old.services, &mut rebuilt.services);
 }
 
 /// Calculate group status from task states.
@@ -3978,6 +4111,7 @@ fn topological_sort(groups: &[Group]) -> Result<Vec<String>, DaemonError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::time::testing::{ManualClock, SteppingClock};
     use crate::ApiRequest;
     use zaz_config::{Group, ServiceCommand, Silence, TaskCommand};
 
@@ -4113,16 +4247,11 @@ mod tests {
     }
 
     /// Create a TaskCompletion for testing.
-    fn task_completion(
-        group: &str,
-        task: &str,
-        task_index: usize,
-        success: bool,
-    ) -> TaskCompletion {
+    fn task_completion(group: &str, task: &str, success: bool) -> TaskCompletion {
         TaskCompletion {
             task_id: format!("{}:{}", group, task),
             group_name: group.to_string(),
-            task_index,
+            task_name: task.to_string(),
             success,
             status: if success {
                 ProcessStatus::Success
@@ -4131,6 +4260,8 @@ mod tests {
             },
             duration_ms: Some(100),
             exit_code: Some(if success { 0 } else { 1 }),
+            finished_at: EpochMillis::from_millis(1_000),
+            generation: 0,
         }
     }
 
@@ -4148,7 +4279,7 @@ mod tests {
         engine.groups.get_mut("mygroup").unwrap().state.tasks[0].status = ProcessStatus::Running;
 
         // Send completion
-        let completion = task_completion("mygroup", "task1", 0, true);
+        let completion = task_completion("mygroup", "task1", true);
         engine.task_completion_tx.send(completion).await.unwrap();
 
         // Process completions
@@ -4174,7 +4305,7 @@ mod tests {
         engine.groups.get_mut("mygroup").unwrap().state.tasks[0].status = ProcessStatus::Running;
 
         // Send failed completion
-        let completion = task_completion("mygroup", "task1", 0, false);
+        let completion = task_completion("mygroup", "task1", false);
         engine.task_completion_tx.send(completion).await.unwrap();
 
         // Process completions
@@ -4198,12 +4329,12 @@ mod tests {
 
         engine
             .task_completion_tx
-            .send(task_completion("mygroup", "task1", 0, true))
+            .send(task_completion("mygroup", "task1", true))
             .await
             .unwrap();
         engine
             .task_completion_tx
-            .send(task_completion("mygroup", "task2", 1, true))
+            .send(task_completion("mygroup", "task2", true))
             .await
             .unwrap();
 
@@ -4225,12 +4356,12 @@ mod tests {
 
         engine
             .task_completion_tx
-            .send(task_completion("mygroup", "task1", 0, false))
+            .send(task_completion("mygroup", "task1", false))
             .await
             .unwrap();
         engine
             .task_completion_tx
-            .send(task_completion("mygroup", "task2", 1, true))
+            .send(task_completion("mygroup", "task2", true))
             .await
             .unwrap();
 
@@ -4371,7 +4502,7 @@ mod tests {
         engine.groups.get_mut("mygroup").unwrap().state.tasks[1].status = ProcessStatus::Running;
 
         // Complete task1 - group should stay Running
-        let completion1 = task_completion("mygroup", "task1", 0, true);
+        let completion1 = task_completion("mygroup", "task1", true);
         engine.task_completion_tx.send(completion1).await.unwrap();
         engine.process_task_completions().await;
 
@@ -4380,7 +4511,7 @@ mod tests {
         assert_eq!(group.state.status, GroupStatus::Running);
 
         // Complete task2 - group should become Ready
-        let completion2 = task_completion("mygroup", "task2", 1, true);
+        let completion2 = task_completion("mygroup", "task2", true);
         engine.task_completion_tx.send(completion2).await.unwrap();
         engine.process_task_completions().await;
 
@@ -4401,12 +4532,12 @@ mod tests {
         engine.running_tasks.insert("mygroup:task2".to_string());
 
         // task1 succeeds
-        let completion1 = task_completion("mygroup", "task1", 0, true);
+        let completion1 = task_completion("mygroup", "task1", true);
         engine.task_completion_tx.send(completion1).await.unwrap();
         engine.process_task_completions().await;
 
         // task2 fails
-        let completion2 = task_completion("mygroup", "task2", 1, false);
+        let completion2 = task_completion("mygroup", "task2", false);
         engine.task_completion_tx.send(completion2).await.unwrap();
         engine.process_task_completions().await;
 
@@ -4429,7 +4560,7 @@ mod tests {
         engine.running_tasks.insert("mygroup:task2".to_string());
 
         // Complete task1
-        let completion = task_completion("mygroup", "task1", 0, true);
+        let completion = task_completion("mygroup", "task1", true);
         engine.task_completion_tx.send(completion).await.unwrap();
         engine.process_task_completions().await;
 
@@ -4448,7 +4579,7 @@ mod tests {
         engine.pending_tasks.insert("mygroup:task1".to_string());
 
         // Complete current run
-        let completion = task_completion("mygroup", "task1", 0, true);
+        let completion = task_completion("mygroup", "task1", true);
         engine.task_completion_tx.send(completion).await.unwrap();
         engine.process_task_completions().await;
 
@@ -4474,17 +4605,17 @@ mod tests {
         // Send all completions at once
         engine
             .task_completion_tx
-            .send(task_completion("mygroup", "task1", 0, true))
+            .send(task_completion("mygroup", "task1", true))
             .await
             .unwrap();
         engine
             .task_completion_tx
-            .send(task_completion("mygroup", "task2", 1, true))
+            .send(task_completion("mygroup", "task2", true))
             .await
             .unwrap();
         engine
             .task_completion_tx
-            .send(task_completion("mygroup", "task3", 2, true))
+            .send(task_completion("mygroup", "task3", true))
             .await
             .unwrap();
 
@@ -4510,11 +4641,13 @@ mod tests {
         let completion = TaskCompletion {
             task_id: SERVICE_START_TASK_ID.to_string(),
             group_name: "mygroup".to_string(),
-            task_index: 0,
+            task_name: String::new(),
             success: true,
             status: ProcessStatus::Success,
             duration_ms: None,
             exit_code: None,
+            finished_at: EpochMillis::default(),
+            generation: 0,
         };
         engine.task_completion_tx.send(completion).await.unwrap();
 
@@ -4534,6 +4667,37 @@ mod tests {
             "Expected Pending or Ready for service start signal, got {:?}",
             group.state.status
         );
+    }
+
+    #[tokio::test]
+    async fn test_service_action_completion_leaves_every_task_untouched() {
+        let groups = vec![test_group("mygroup", &["task1", "task2"])];
+        let mut engine = create_test_engine(groups);
+
+        for task_id in [SERVICE_START_TASK_ID, SERVICE_RESTART_TASK_ID] {
+            let completion = TaskCompletion {
+                task_id: task_id.to_string(),
+                group_name: "mygroup".to_string(),
+                task_name: String::new(),
+                success: true,
+                status: ProcessStatus::Success,
+                duration_ms: Some(7),
+                exit_code: Some(0),
+                finished_at: EpochMillis::from_millis(99),
+                generation: 0,
+            };
+            engine.task_completion_tx.send(completion).await.unwrap();
+        }
+
+        engine.process_task_completions().await;
+
+        let group = engine.groups.get("mygroup").unwrap();
+        for task in &group.state.tasks {
+            assert_ne!(task.status, ProcessStatus::Success, "{}", task.name);
+            assert_eq!(task.duration_ms, None, "{}", task.name);
+            assert_eq!(task.exit_code, None, "{}", task.name);
+            assert_eq!(task.last_finished_at, None, "{}", task.name);
+        }
     }
 
     #[tokio::test]
@@ -4557,7 +4721,7 @@ mod tests {
         let mut engine = create_test_engine(groups);
 
         // Send completion for non-existent group
-        let completion = task_completion("nonexistent", "task1", 0, true);
+        let completion = task_completion("nonexistent", "task1", true);
         engine.task_completion_tx.send(completion).await.unwrap();
 
         // Should not panic
@@ -4586,7 +4750,7 @@ mod tests {
         engine.groups.get_mut("a").unwrap().state.status = GroupStatus::Waiting;
 
         // b's task completes
-        let completion = task_completion("b", "task1", 0, true);
+        let completion = task_completion("b", "task1", true);
         engine.task_completion_tx.send(completion).await.unwrap();
         engine.process_task_completions().await;
 
@@ -5948,7 +6112,7 @@ mod tests {
         );
 
         // b's task completes
-        let completion = task_completion("b", "task1", 0, true);
+        let completion = task_completion("b", "task1", true);
         engine.task_completion_tx.send(completion).await.unwrap();
         engine.process_task_completions().await;
 
@@ -5978,7 +6142,7 @@ mod tests {
         engine.startup().await.unwrap();
 
         // b's task fails
-        let completion = task_completion("b", "task1", 0, false);
+        let completion = task_completion("b", "task1", false);
         engine.task_completion_tx.send(completion).await.unwrap();
         engine.process_task_completions().await;
 
@@ -7968,5 +8132,590 @@ command = "true"
         );
         assert!(message.contains("line 1"), "{message}");
         assert!(!message.contains("TOKEN"), "{message}");
+    }
+
+    // =========================================================================
+    // Times in state
+    // =========================================================================
+
+    fn at(millis: u64) -> Option<EpochMillis> {
+        Some(EpochMillis::from_millis(millis))
+    }
+
+    /// Swap `groups` in for the running ones the way a reload does, without running them.
+    fn rebuild_for_test(engine: &mut Engine, groups: Vec<Group>) {
+        let new_config = test_config(groups);
+        let diff = compute_config_diff(
+            &engine.config,
+            &engine.evaluated,
+            &new_config,
+            &engine.evaluated,
+        );
+        let staged = engine.stage_groups(&new_config, &engine.evaluated).unwrap();
+
+        engine.config = new_config;
+        engine.commit_groups(staged, &diff);
+    }
+
+    /// Record a finished run on `process`, as a completion would.
+    fn finish_run(process: &mut ProcessState, started: u64, finished: u64, exit_code: i32) {
+        process.status = if exit_code == 0 {
+            ProcessStatus::Success
+        } else {
+            ProcessStatus::Failed
+        };
+        process.exit_code = Some(exit_code);
+        process.duration_ms = Some(finished - started);
+        process.last_started_at = at(started);
+        process.last_finished_at = at(finished);
+    }
+
+    fn task<'a>(engine: &'a Engine, group: &str, name: &str) -> &'a ProcessState {
+        engine.groups[group]
+            .state
+            .tasks
+            .iter()
+            .find(|t| t.name == name)
+            .unwrap()
+    }
+
+    fn service<'a>(engine: &'a Engine, group: &str, name: &str) -> &'a ProcessState {
+        engine.groups[group]
+            .state
+            .services
+            .iter()
+            .find(|t| t.name == name)
+            .unwrap()
+    }
+
+    /// Pins a result to the process that ran it. A completion that landed by the index the task
+    /// had at spawn would write the straggler's result onto `b`, the task a reload moved into
+    /// that slot. It also pins the queued rerun to the right task.
+    #[tokio::test]
+    async fn a_completion_after_a_reorder_lands_on_the_task_with_its_name() {
+        let mut engine =
+            create_test_engine(vec![test_group_with_command("g", &["a", "b"], "true")]);
+
+        engine.running_tasks.insert("g:a".to_string());
+        engine.groups.get_mut("g").unwrap().state.tasks[0].status = ProcessStatus::Running;
+        rebuild_for_test(
+            &mut engine,
+            vec![test_group_with_command("g", &["b", "a"], "true")],
+        );
+
+        engine.pending_tasks.insert("g:a".to_string());
+        engine
+            .task_completion_tx
+            .send(task_completion("g", "a", false))
+            .await
+            .unwrap();
+        engine.process_task_completions().await;
+
+        let a = task(&engine, "g", "a");
+        assert_eq!(a.status, ProcessStatus::Running, "the queued rerun started");
+        assert!(a.last_started_at.is_some());
+        assert_eq!(a.exit_code, Some(1), "the straggler's result");
+        assert_eq!(a.last_finished_at, at(1_000));
+        assert!(a.last_finish_carried);
+
+        let b = task(&engine, "g", "b");
+        assert_eq!(b.status, ProcessStatus::Pending);
+        assert_eq!(b.exit_code, None);
+        assert_eq!(b.last_started_at, None);
+        assert_eq!(b.last_finished_at, None);
+        assert!(!b.last_finish_carried);
+
+        assert!(engine.wait_for_tasks().await);
+        let a = task(&engine, "g", "a");
+        assert_eq!(a.status, ProcessStatus::Success);
+        assert_eq!(a.exit_code, Some(0));
+        assert!(
+            !a.last_finish_carried,
+            "the rerun's finish clears the marker"
+        );
+        assert_eq!(task(&engine, "g", "b").status, ProcessStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn a_completion_for_a_task_the_rebuild_dropped_is_discarded() {
+        let mut engine = create_test_engine(vec![test_group_with_command(
+            "g",
+            &["gone", "kept"],
+            "true",
+        )]);
+        engine.running_tasks.insert("g:gone".to_string());
+        engine.pending_tasks.insert("g:gone".to_string());
+        rebuild_for_test(
+            &mut engine,
+            vec![test_group_with_command("g", &["kept"], "true")],
+        );
+
+        engine
+            .task_completion_tx
+            .send(task_completion("g", "gone", false))
+            .await
+            .unwrap();
+        engine.process_task_completions().await;
+
+        let kept = task(&engine, "g", "kept");
+        assert_eq!(kept.status, ProcessStatus::Pending);
+        assert_eq!(kept.exit_code, None);
+        assert_eq!(kept.last_finished_at, None);
+        assert!(engine.running_tasks.is_empty());
+        assert!(engine.pending_tasks.is_empty());
+    }
+
+    /// The other task finishes while the removed task's run is still counted as running, so
+    /// the group cannot settle then. The dropped straggler that finishes last must still
+    /// recompute the group, or it stays unsettled with nothing left to run.
+    #[tokio::test]
+    async fn a_dropped_straggler_that_finishes_last_still_settles_the_group() {
+        let mut engine =
+            create_test_engine(vec![test_group_with_command("g", &["a", "b"], "true")]);
+
+        engine.running_tasks.insert("g:a".to_string());
+        engine.running_tasks.insert("g:b".to_string());
+        rebuild_for_test(
+            &mut engine,
+            vec![test_group_with_command("g", &["b"], "true")],
+        );
+
+        engine
+            .task_completion_tx
+            .send(task_completion("g", "b", true))
+            .await
+            .unwrap();
+        engine
+            .task_completion_tx
+            .send(task_completion("g", "a", true))
+            .await
+            .unwrap();
+        engine.process_task_completions().await;
+
+        assert_eq!(engine.groups["g"].state.status, GroupStatus::Ready);
+        assert_eq!(task(&engine, "g", "b").status, ProcessStatus::Success);
+        assert!(engine.running_tasks.is_empty());
+    }
+
+    /// A service that now holds the name of the old task is a different process. The task's
+    /// result describes nothing the service did.
+    #[tokio::test]
+    async fn a_completion_for_a_name_that_became_a_service_is_discarded() {
+        let mut engine = create_test_engine(vec![test_group_with_command("g", &["x"], "true")]);
+        engine.running_tasks.insert("g:x".to_string());
+
+        let mut as_service = test_group_with_command("g", &[], "true");
+        as_service.services = vec![ServiceCommand::new("x", "sleep 30")];
+        rebuild_for_test(&mut engine, vec![as_service]);
+
+        engine
+            .task_completion_tx
+            .send(task_completion("g", "x", false))
+            .await
+            .unwrap();
+        engine.process_task_completions().await;
+
+        // The group settles with nothing left to wait on, so it starts its service. The task's
+        // result must not appear on it.
+        let x = service(&engine, "g", "x");
+        assert_ne!(x.status, ProcessStatus::Success);
+        assert_ne!(x.status, ProcessStatus::Failed);
+        assert_eq!(x.exit_code, None);
+        assert_eq!(x.last_finished_at, None);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn a_rebuild_carries_the_last_finished_run_by_name() {
+        let mut group = test_group_with_command("g", &["a", "b"], "true");
+        group.services = vec![ServiceCommand::new("svc", "sleep 30")];
+        let mut engine = create_test_engine(vec![group.clone()]);
+
+        {
+            let state = &mut engine.groups.get_mut("g").unwrap().state;
+            finish_run(&mut state.tasks[0], 10, 20, 0);
+            finish_run(&mut state.tasks[1], 30, 45, 1);
+            finish_run(&mut state.services[0], 50, 60, 2);
+            state.tasks[1].pid = Some(77);
+        }
+
+        let mut rebuilt = test_group_with_command("g", &["b", "a"], "true");
+        rebuilt.services = group.services.clone();
+        rebuilt.patterns = vec!["*.rs".to_string()];
+        rebuild_for_test(&mut engine, vec![rebuilt]);
+
+        let a = task(&engine, "g", "a");
+        assert_eq!(a.last_finished_at, at(20));
+        assert_eq!(a.exit_code, Some(0));
+        assert_eq!(a.duration_ms, Some(10));
+        assert!(a.last_finish_carried);
+
+        let b = task(&engine, "g", "b");
+        assert_eq!(b.last_finished_at, at(45));
+        assert_eq!(b.exit_code, Some(1));
+        assert_eq!(b.duration_ms, Some(15));
+        assert!(b.last_finish_carried);
+
+        let svc = service(&engine, "g", "svc");
+        assert_eq!(svc.last_finished_at, at(60));
+        assert_eq!(svc.exit_code, Some(2));
+        assert_eq!(svc.duration_ms, Some(10));
+        assert!(svc.last_finish_carried);
+
+        for process in [a, b, svc] {
+            assert_eq!(
+                process.status,
+                ProcessStatus::Pending,
+                "status is the rebuild's"
+            );
+            assert_eq!(process.pid, None);
+            assert_eq!(process.last_started_at, None, "the start is the rebuild's");
+        }
+        assert_eq!(engine.groups["g"].state.status, GroupStatus::Pending);
+    }
+
+    #[test]
+    fn a_rebuild_carries_nothing_for_an_added_removed_renamed_or_re_kinded_process() {
+        let mut old =
+            test_group_with_command("g", &["keep", "removed", "old_name", "to_service"], "true");
+        old.services = vec![ServiceCommand::new("to_task", "sleep 30")];
+        let mut engine = create_test_engine(vec![old]);
+
+        {
+            let state = &mut engine.groups.get_mut("g").unwrap().state;
+            for process in state.tasks.iter_mut().chain(state.services.iter_mut()) {
+                finish_run(process, 100, 200, 0);
+            }
+        }
+
+        let mut new =
+            test_group_with_command("g", &["keep", "added", "new_name", "to_task"], "true");
+        new.services = vec![ServiceCommand::new("to_service", "sleep 30")];
+        rebuild_for_test(&mut engine, vec![new]);
+
+        assert!(task(&engine, "g", "keep").last_finish_carried);
+
+        for name in ["added", "new_name", "to_task"] {
+            let process = task(&engine, "g", name);
+            assert_eq!(process.last_finished_at, None, "{name}");
+            assert_eq!(process.exit_code, None, "{name}");
+            assert_eq!(process.duration_ms, None, "{name}");
+            assert!(!process.last_finish_carried, "{name}");
+        }
+
+        let process = service(&engine, "g", "to_service");
+        assert_eq!(process.last_finished_at, None);
+        assert_eq!(process.exit_code, None);
+        assert!(!process.last_finish_carried);
+    }
+
+    #[test]
+    fn a_rebuild_marks_nothing_for_a_process_that_never_finished() {
+        let mut engine = create_test_engine(vec![test_group_with_command("g", &["t"], "true")]);
+
+        let mut rebuilt = test_group_with_command("g", &["t"], "true");
+        rebuilt.patterns = vec!["*.rs".to_string()];
+        rebuild_for_test(&mut engine, vec![rebuilt]);
+
+        let t = task(&engine, "g", "t");
+        assert_eq!(t.last_finished_at, None);
+        assert!(!t.last_finish_carried);
+    }
+
+    /// A busy daemon answers from a snapshot, so the marker has to travel in the state it
+    /// copies. The straggler and its rerun are decided by the generation, not by comparing times.
+    #[tokio::test]
+    async fn the_carried_marker_reads_right_in_the_busy_snapshot() {
+        let mut engine = create_test_engine(vec![test_group_with_command("g", &["t"], "true")]);
+
+        engine.running_tasks.insert("g:t".to_string());
+        engine.groups.get_mut("g").unwrap().state.tasks[0].status = ProcessStatus::Running;
+
+        let mut rebuilt = test_group_with_command("g", &["t"], "true");
+        rebuilt.patterns = vec!["*.rs".to_string()];
+        rebuild_for_test(&mut engine, vec![rebuilt]);
+        assert!(engine.groups["g"].generation > 0);
+
+        engine.pending_tasks.insert("g:t".to_string());
+        engine
+            .task_completion_tx
+            .send(task_completion("g", "t", true))
+            .await
+            .unwrap();
+        engine.process_task_completions().await;
+
+        let snapshot = engine.busy_snapshot();
+        let t = &snapshot.state.groups["g"].tasks[0];
+        assert_eq!(t.status, ProcessStatus::Running);
+        assert_eq!(t.last_finished_at, at(1_000));
+        assert!(
+            t.last_finish_carried,
+            "a straggler stays marked while its rerun runs"
+        );
+
+        assert!(engine.wait_for_tasks().await);
+
+        let snapshot = engine.busy_snapshot();
+        let t = &snapshot.state.groups["g"].tasks[0];
+        assert_ne!(t.last_finished_at, at(1_000));
+        assert!(
+            !t.last_finish_carried,
+            "the rerun's finish clears the marker"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rerun_replaces_the_start_and_the_previous_finish_stays_until_it_ends() {
+        let mut engine = create_test_engine(vec![test_group_with_command("g", &["t"], "true")]);
+        engine.set_clock(SteppingClock::new(1_000, 1_000));
+
+        engine.restart_process("g", "t").await.unwrap();
+        assert_eq!(task(&engine, "g", "t").last_started_at, at(1_000));
+        assert_eq!(task(&engine, "g", "t").last_finished_at, None);
+        assert!(engine.wait_for_tasks().await);
+
+        let first = task(&engine, "g", "t");
+        assert_eq!(first.last_started_at, at(1_000));
+        assert_eq!(first.last_finished_at, at(2_000));
+        assert!(!first.last_finish_carried);
+
+        engine.restart_process("g", "t").await.unwrap();
+        let during = task(&engine, "g", "t");
+        assert_eq!(during.status, ProcessStatus::Running);
+        assert_eq!(
+            during.last_started_at,
+            at(3_000),
+            "the rerun replaced the start"
+        );
+        assert_eq!(
+            during.last_finished_at,
+            at(2_000),
+            "the previous finish stays"
+        );
+        assert_eq!(during.exit_code, Some(0));
+
+        assert!(engine.wait_for_tasks().await);
+        let second = task(&engine, "g", "t");
+        assert_eq!(second.last_started_at, at(3_000));
+        assert_eq!(second.last_finished_at, at(4_000));
+    }
+
+    /// The clock reads 5000 when the process exits and 9000 when the completion is drained, as
+    /// after an apply that held the engine. The finish must be the exit time.
+    #[tokio::test]
+    async fn a_task_finish_is_the_exit_time_even_when_the_drain_is_late() {
+        let mut engine = create_test_engine(vec![test_group_with_command("g", &["t"], "true")]);
+        let clock = ManualClock::at(5_000);
+
+        let ctx = TaskExecutionContext {
+            task_id: "g:t".to_string(),
+            group_name: "g".to_string(),
+            task_name: "t".to_string(),
+            generation: engine.groups["g"].generation,
+            command: "true".to_string(),
+            executor: engine.groups["g"].task_executor(0),
+            silence: zaz_config::Silence::None,
+            groups: GroupRegistry::new(),
+            clock: clock.clone(),
+        };
+        let completion = execute_task(ctx, engine.log_sender()).await;
+        assert_eq!(completion.finished_at, EpochMillis::from_millis(5_000));
+
+        clock.set(9_000);
+        engine.set_clock(clock);
+        engine.running_tasks.insert("g:t".to_string());
+        engine.task_completion_tx.send(completion).await.unwrap();
+        engine.process_task_completions().await;
+
+        assert_eq!(task(&engine, "g", "t").last_finished_at, at(5_000));
+    }
+
+    #[tokio::test]
+    async fn a_service_records_its_spawn_and_then_its_exit() {
+        let mut engine = create_test_engine(vec![test_service_group("svc", "exit 0")]);
+        engine.set_clock(SteppingClock::new(1_000, 1_000));
+
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+        assert_eq!(
+            service(&engine, "svc", "service").last_started_at,
+            at(1_000)
+        );
+        assert_eq!(service(&engine, "svc", "service").last_finished_at, None);
+
+        wait_for_service_exit(&mut engine, "svc").await;
+
+        let exited = service(&engine, "svc", "service");
+        assert_eq!(exited.status, ProcessStatus::Backoff);
+        assert_eq!(exited.pid, None);
+        assert_eq!(exited.last_started_at, at(1_000));
+        assert_eq!(exited.last_finished_at, at(2_000));
+        assert_eq!(exited.exit_code, Some(0));
+        assert!(exited.duration_ms.is_some());
+        assert!(!exited.last_finish_carried);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    async fn wait_for_service_exit(engine: &mut Engine, group: &str) {
+        for _ in 0..200 {
+            engine.check_services().await.unwrap();
+            if service(engine, group, "service").status == ProcessStatus::Backoff {
+                return;
+            }
+
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        panic!("the service never exited");
+    }
+
+    /// A restart signal does not spawn anything. The start moves when the respawn happens, and
+    /// the finish of the run the signal ended stays.
+    #[tokio::test]
+    async fn a_restart_signal_does_not_move_the_start_until_the_respawn() {
+        let mut engine = create_test_engine(vec![test_service_group("svc", "sleep 30")]);
+        engine.set_clock(SteppingClock::new(1_000, 1_000));
+
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+        assert_eq!(
+            service(&engine, "svc", "service").last_started_at,
+            at(1_000)
+        );
+
+        engine.restart_process("svc", "service").await.unwrap();
+        assert_eq!(
+            service(&engine, "svc", "service").last_started_at,
+            at(1_000),
+            "a signal is not a spawn"
+        );
+
+        wait_for_service_exit(&mut engine, "svc").await;
+        assert_eq!(
+            service(&engine, "svc", "service").last_started_at,
+            at(1_000)
+        );
+        assert_eq!(
+            service(&engine, "svc", "service").last_finished_at,
+            at(2_000)
+        );
+
+        engine.groups.get_mut("svc").unwrap().pending_restarts[0] = Some(Instant::now());
+        engine.check_services().await.unwrap();
+
+        let respawned = service(&engine, "svc", "service");
+        assert_eq!(
+            respawned.last_started_at,
+            at(3_000),
+            "the respawn replaced the start"
+        );
+        assert_eq!(
+            respawned.last_finished_at,
+            at(2_000),
+            "the previous finish stays"
+        );
+        assert!(respawned.pid.is_some());
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// Nothing watches the old child once the reload drops its group, so the reload stamps the
+    /// finish. Its exit was never observed, so no exit code or duration is invented.
+    #[tokio::test]
+    async fn a_service_stopped_by_a_reload_carries_its_finish_without_an_exit_code() {
+        let mut engine = create_test_engine(vec![test_service_group("svc", "sleep 30")]);
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+
+        {
+            let process = &mut engine.groups.get_mut("svc").unwrap().state.services[0];
+            assert!(process.pid.is_some());
+            process.exit_code = Some(9);
+            process.duration_ms = Some(9);
+        }
+        engine.set_clock(ManualClock::at(7_000));
+
+        let mut changed = test_service_group("svc", "sleep 31");
+        changed.patterns = vec!["*.rs".to_string()];
+        let evaluated = engine.evaluated.clone();
+        let result = engine
+            .apply_prepared(Prepared {
+                config: test_config(vec![changed]),
+                evaluated,
+            })
+            .await;
+        assert!(matches!(result, ReloadResult::Success { .. }), "{result:?}");
+
+        let carried = service(&engine, "svc", "service");
+        assert_eq!(carried.last_finished_at, at(7_000));
+        assert_eq!(carried.exit_code, None);
+        assert_eq!(carried.duration_ms, None);
+        assert!(carried.last_finish_carried);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// An exit the service loop already recorded is the whole record. A reload that stops the
+    /// group afterwards must not stamp a second finish over it.
+    #[tokio::test]
+    async fn a_reload_keeps_the_record_of_an_exit_already_observed() {
+        let mut engine = create_test_engine(vec![test_service_group("svc", "sleep 30")]);
+
+        {
+            let process = &mut engine.groups.get_mut("svc").unwrap().state.services[0];
+            finish_run(process, 100, 200, 4);
+            process.status = ProcessStatus::Backoff;
+            process.pid = None;
+        }
+        engine.set_clock(ManualClock::at(7_000));
+
+        let mut changed = test_service_group("svc", "sleep 31");
+        changed.patterns = vec!["*.rs".to_string()];
+        let evaluated = engine.evaluated.clone();
+        engine
+            .apply_prepared(Prepared {
+                config: test_config(vec![changed]),
+                evaluated,
+            })
+            .await;
+
+        let carried = service(&engine, "svc", "service");
+        assert_eq!(carried.last_finished_at, at(200));
+        assert_eq!(carried.exit_code, Some(4));
+        assert_eq!(carried.duration_ms, Some(100));
+
+        engine.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn an_engine_stamps_the_daemon_start_at_construction() {
+        let engine = create_test_engine(vec![]);
+
+        assert!(engine.state().daemon_started_at.is_some());
+    }
+
+    /// A clock that reads before the Unix epoch must not take the daemon down. The stamp
+    /// saturates to zero.
+    #[tokio::test]
+    async fn a_clock_before_the_epoch_stamps_zero_and_never_panics() {
+        #[derive(Debug)]
+        struct BeforeTheEpoch;
+
+        impl crate::time::WallClock for BeforeTheEpoch {
+            fn now(&self) -> EpochMillis {
+                EpochMillis::from_system_time(
+                    std::time::UNIX_EPOCH - Duration::from_secs(86_400 * 365),
+                )
+            }
+        }
+
+        let mut engine = create_test_engine(vec![]);
+        engine.set_clock(std::sync::Arc::new(BeforeTheEpoch));
+
+        engine.run_changes(Vec::new(), Vec::new()).await;
+
+        assert_eq!(engine.state().last_change, at(0));
     }
 }

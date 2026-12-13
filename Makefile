@@ -1,4 +1,4 @@
-.PHONY: all bench build build-macos check ci clean dist-linux dist-macos docs-check docs-cli fmt fmt-check lint lint-md lint-rust test test-select
+.PHONY: all bench build build-macos check ci clean dist-linux dist-macos docs-check docs-cli fmt fmt-check lint lint-md lint-rust test test-select update-golden
 
 # Default target
 all: check
@@ -71,6 +71,11 @@ TESTS ?=
 
 test-select: ## Run a subset of tests by name, e.g. make test-select TESTS='host::tests'
 	cargo test --workspace --locked -- $(TESTS)
+
+# Rewrites the `zaz status` golden files from the renderer. Review the diff before committing it.
+# Deliberately kept out of the `ci` gate, which only compares.
+update-golden: ## Rewrite the status golden files, then review them
+	UPDATE_GOLDEN=1 cargo test --locked -p zaz --bin zaz status_view::
 
 # Runs the Criterion benchmark harness. Deliberately kept out of the `ci` gate:
 # benchmarks are non-gating and run on a manual or scheduled trigger only. See

@@ -1,0 +1,13 @@
+Daemon Status: Running
+Daemon started: 9h ago
+Groups:
+  app (Running)
+    [task] test - Success (1234ms), finished 3m ago
+    [task] lint - Failed (800ms, carried), finished 20s ago
+    [task] build - Running, started 5s ago
+    [task] docs - Pending
+    [service] server - Running (pid 4242), started 2h ago
+    [service] db - Starting (pid 99), spawned 5s ago
+    [service] worker - Backoff, finished 10s ago
+    [service] cache - Pending (carried), last finished 2d ago
+Last change: 45s ago

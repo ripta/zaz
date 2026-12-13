@@ -12,7 +12,7 @@ use support::{
     run_zaz, stderr_string, stdout_string, wait_for_socket_gone, zaz_bin, StartedDaemon,
 };
 use tempfile::TempDir;
-use zaz_daemon::{ApiRequest, ApiResponse};
+use zaz_daemon::{ApiRequest, ApiResponse, DaemonState, DaemonStatus, EpochMillis};
 
 fn write_task_config(temp: &TempDir, command: &str) -> std::path::PathBuf {
     let config_path = temp.path().join("zaz.toml");
@@ -318,6 +318,51 @@ fn status_returns_exit_code_3_when_daemon_is_not_running() {
     assert!(stdout.contains("no daemon running at"));
     assert!(stdout.contains(socket));
     assert!(stdout.contains("hint: start one with `zaz start`"));
+}
+
+#[test]
+fn status_timestamps_prints_local_time_with_a_numeric_offset() {
+    let temp = TempDir::new().unwrap();
+    let socket_path = temp.path().join("daemon.sock");
+
+    // A time an hour ahead clamps to a zero age however slow the run is, so the line is stable.
+    let future = EpochMillis::from_millis(EpochMillis::now().as_millis() + 3_600_000);
+    let state = DaemonState {
+        status: DaemonStatus::Running,
+        daemon_started_at: Some(future),
+        ..Default::default()
+    };
+    let server = start_fake_server(
+        &socket_path,
+        ApiRequest::Status,
+        ApiResponse::Status { state },
+    );
+
+    let socket = socket_path.to_str().unwrap();
+    let output = run_zaz(temp.path(), &["--socket", socket, "status", "--timestamps"]);
+    let stdout = stdout_string(&output);
+
+    server.join().expect("fake server thread should finish");
+
+    assert_eq!(output.status.code(), Some(0));
+
+    let line = stdout
+        .lines()
+        .find(|line| line.starts_with("Daemon started: "))
+        .unwrap_or_else(|| panic!("no daemon start line in:\n{stdout}"));
+    let (local, age) = line
+        .trim_start_matches("Daemon started: ")
+        .split_once("; ")
+        .expect("local time and age");
+    assert_eq!(age, "0s ago");
+
+    let (_, offset) = local.rsplit_once(' ').expect("an offset after the time");
+    let bytes = offset.as_bytes();
+    assert_eq!(bytes.len(), 6, "offset {offset:?}");
+    assert!(bytes[0] == b'+' || bytes[0] == b'-', "offset {offset:?}");
+    assert_eq!(bytes[3], b':', "offset {offset:?}");
+    assert!(offset[1..3].chars().all(|c| c.is_ascii_digit()));
+    assert!(offset[4..].chars().all(|c| c.is_ascii_digit()));
 }
 
 #[test]
