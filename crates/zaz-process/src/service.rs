@@ -666,15 +666,21 @@ impl Service {
     }
 
     /// Stop the service gracefully (SIGTERM).
+    ///
+    /// The stop timeout is armed even when the signal fails, so the escalation still reaches a
+    /// service the signal could not.
     pub fn stop(&mut self) -> Result<(), ProcessError> {
         self.state = ServiceState::Stopping;
 
         if let Some(child) = &self.child {
             if let Some(pid) = child.id() {
                 tracing::info!(name = %self.config.name(), pid = pid, "stopping service");
-                SignalHandler::send_to_group(pid as i32, Signal::SIGTERM)?;
+                let sent = SignalHandler::send_to_group(pid as i32, Signal::SIGTERM);
+
                 self.ready = None;
                 self.stop_deadline = Some(Instant::now() + self.stop_timeout());
+
+                sent?;
             }
         }
 

@@ -2738,17 +2738,27 @@ impl Engine {
         // is unusable while the borrow on `self.groups` below is live.
         let log_tx = self.log_store.sender();
 
+        // A stop that fails is logged, never returned. Returning would leave every later
+        // service running with no daemon to stop it.
         for (group_name, group) in self.groups.iter_mut() {
             for service in &mut group.services {
-                stop_service(
+                let stopped = stop_service(
                     service,
                     group_name,
                     StopFallback::Terminate,
                     &expander,
                     &log_tx,
                 )
-                .await
-                .map_err(DaemonError::Process)?;
+                .await;
+
+                if let Err(e) = stopped {
+                    tracing::warn!(
+                        service = %service.name(),
+                        group = %group_name,
+                        error = %e,
+                        "could not signal the service to stop; its stop timeout still applies"
+                    );
+                }
             }
         }
 
@@ -7082,6 +7092,75 @@ command = "{body}"
             !zaz_process::SignalHandler::group_is_alive(pgid),
             "task group {pgid} ignored SIGTERM and outlived the shutdown"
         );
+    }
+
+    /// A service whose stop signal fails does not keep the shutdown from stopping the rest.
+    ///
+    /// The first service has exited and has not been reaped, so its group holds only a zombie.
+    /// macOS refuses a signal to such a group with EPERM. Linux accepts it, so the failure this
+    /// catches cannot be staged there.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_shutdown_stops_the_services_after_one_whose_signal_fails() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        let first_pid = temp_dir.path().join("first.pid");
+        let second_pid = temp_dir.path().join("second.pid");
+
+        let config = format!(
+            r#"
+[[group]]
+name = "pair"
+patterns = ["*.never-matches"]
+
+[[group.service]]
+name = "first"
+command = "echo $$ > '{first}'; exec sleep 60"
+no_pty = true
+
+[[group.service]]
+name = "second"
+command = "echo $$ > '{second}'; exec sleep 60"
+no_pty = true
+"#,
+            first = first_pid.display(),
+            second = second_pid.display(),
+        );
+        std::fs::write(&config_path, config).unwrap();
+
+        let mut engine = Engine::new(&config_path).unwrap();
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+
+        let first = wait_for_task_group(&first_pid).await;
+        let second = wait_for_task_group(&second_pid).await;
+
+        let killed = std::process::Command::new("kill")
+            .args(["-KILL", &first.to_string()])
+            .status()
+            .unwrap();
+        assert!(killed.success());
+
+        for _ in 0..200 {
+            if !zaz_process::SignalHandler::group_is_alive(first) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !zaz_process::SignalHandler::group_is_alive(first),
+            "the first service never became a zombie"
+        );
+
+        let result = engine.shutdown().await;
+
+        assert!(
+            !zaz_process::SignalHandler::group_is_alive(second),
+            "service group {second} outlived the shutdown"
+        );
+        result.unwrap();
     }
 
     /// Files a hook-driven service test writes through.
