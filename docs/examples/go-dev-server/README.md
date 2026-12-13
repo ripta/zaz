@@ -19,7 +19,7 @@ starts; if any task fails the service is not (re)started.
 zaz check                     # validate the config without running anything
 zaz                           # default mode: TUI with the watcher attached
 zaz daemon                    # foreground daemon, no TUI
-zaz task server               # run the task chain once and exit
+zaz task                      # run the task chain once and exit
 ```
 
 ## See also

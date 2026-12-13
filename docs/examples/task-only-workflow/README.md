@@ -19,7 +19,7 @@ unix-socket API.
 
 ```sh
 zaz check                     # validate config
-zaz task checks               # run the full chain once
+zaz task                      # run the full chain once
 zaz                           # watch mode: re-run the chain on every change
 ```
 
