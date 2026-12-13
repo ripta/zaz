@@ -1,7 +1,7 @@
 //! Service process management.
 
 use crate::executor::{CommandOutput, OutputLine, StreamingRun};
-use crate::pty::ManagedChild;
+use crate::pty::{ManagedChild, OutputPipes};
 use crate::{Executor, ProcessError, SignalHandler};
 use nix::sys::signal::Signal;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1110,6 +1110,14 @@ impl Service {
     /// - The service is not using a PTY
     pub fn try_clone_reader(&self) -> Option<Box<dyn std::io::Read + Send>> {
         self.child.as_ref().and_then(|c| c.try_clone_reader())
+    }
+
+    /// Take the output pipes of a service running without a PTY.
+    ///
+    /// Returns None when the service is not running or uses a PTY. The caller has to read
+    /// both pipes to the end, or the service blocks once one fills.
+    pub fn take_output_pipes(&mut self) -> Option<OutputPipes> {
+        self.child.as_mut().and_then(|c| c.take_pipes())
     }
 
     /// Check if this service uses a PTY.
