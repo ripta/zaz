@@ -35,6 +35,9 @@ use zaz_process::{CancelHandle, TERMINATE_GRACE};
 
 type Waiter = oneshot::Sender<ApiResponse>;
 
+/// How long a shutdown waits for a command that an abandoned load was running.
+const ABANDONED_WAIT: Duration = Duration::from_secs(TERMINATE_GRACE.as_secs() + 1);
+
 enum Slot {
     /// No engine is built. `error` is why the first load failed, once one has.
     Unloaded {
@@ -96,6 +99,9 @@ pub struct DaemonHost {
 
     /// The clock the engine is built with.
     clock: SharedClock,
+
+    /// Where the engine mirrors the record of the process groups it spawns.
+    run_record: Option<PathBuf>,
 }
 
 impl DaemonHost {
@@ -138,6 +144,7 @@ impl DaemonHost {
             refresh_rx,
             started_at: clock.now(),
             clock,
+            run_record: None,
         };
 
         Ok((host, outcomes_rx))
@@ -148,6 +155,14 @@ impl DaemonHost {
     fn with_read_deadline(mut self, deadline: Duration) -> Self {
         self.read_deadline = deadline;
         self
+    }
+
+    /// Keep a record of this run's process groups at `path`, once the engine is built.
+    ///
+    /// The record is removed by a shutdown that leaves nothing running. One that is still there
+    /// at the next start says this run was killed, crashed, or left something behind.
+    pub fn record_run_at(&mut self, path: PathBuf) {
+        self.run_record = Some(path);
     }
 
     /// Start the first load. The first load is the first run, so a reload that arrives before it
@@ -339,8 +354,7 @@ impl DaemonHost {
     }
 
     async fn wait_for_abandoned(&self) {
-        let limit = TERMINATE_GRACE + Duration::from_secs(1);
-        let deadline = tokio::time::Instant::now() + limit;
+        let deadline = tokio::time::Instant::now() + ABANDONED_WAIT;
 
         while self.abandoned.iter().any(|cancel| !cancel.is_idle()) {
             if tokio::time::Instant::now() >= deadline {
@@ -448,7 +462,18 @@ impl DaemonHost {
             let _ = waiter.send(shutting_down_response());
         }
 
-        ApiResponse::ok_with_message("shutting down")
+        ApiResponse::shutting_down(self.stop_budget())
+    }
+
+    /// How long [`DaemonHost::shutdown`] may take: the engine's own stop, then the wait for a
+    /// command an abandoned load was running.
+    fn stop_budget(&self) -> Duration {
+        let engine = match &self.slot {
+            Slot::Loaded(engine) => engine.stop_budget(),
+            Slot::Unloaded { .. } => Duration::ZERO,
+        };
+
+        engine + ABANDONED_WAIT
     }
 
     /// Apply a finished run to whatever the host holds, and say how it went.
@@ -625,6 +650,10 @@ impl DaemonHost {
         engine.set_refresh_sender(self.refresh_tx.clone());
         engine.set_clock(self.clock.clone());
         engine.set_daemon_started_at(self.started_at);
+        if let Some(path) = &self.run_record {
+            engine.record_run_at(path.clone(), self.started_at);
+        }
+
         let mut snapshot = engine.busy_snapshot();
         snapshot.state.status = DaemonStatus::Running;
         snapshot.env.status = DaemonStatus::Running;
@@ -832,7 +861,7 @@ mod tests {
 
     fn message(response: &ApiResponse) -> &str {
         match response {
-            ApiResponse::Ok { message } => message.as_deref().unwrap_or(""),
+            ApiResponse::Ok { message, .. } => message.as_deref().unwrap_or(""),
             ApiResponse::Error { message } => message,
             other => panic!("expected a message, got {other:?}"),
         }

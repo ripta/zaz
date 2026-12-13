@@ -403,7 +403,7 @@ mod tests {
         let response = client.request(&ApiRequest::Status).await.unwrap();
 
         match response {
-            ApiResponse::Ok { message } => {
+            ApiResponse::Ok { message, .. } => {
                 assert_eq!(message.as_deref(), Some("test status"));
             }
             _ => panic!("expected Ok response, got {:?}", response),

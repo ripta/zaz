@@ -79,7 +79,7 @@ fn serve_connection(stream: UnixStream, recorded: &Recorded, shutdown_reply: &Mu
                 recorded.shutdown_requests.fetch_add(1, Ordering::SeqCst);
                 shutdown_reply.lock().unwrap().clone()
             }
-            _ => ApiResponse::Ok { message: None },
+            _ => ApiResponse::ok(),
         };
 
         let mut bytes = serde_json::to_vec(&response).expect("failed to serialize response");
@@ -184,7 +184,7 @@ fn quit_tui(
 fn q_detaches_without_stopping_the_daemon() {
     let temp = TempDir::new().unwrap();
     let socket = temp.path().join("daemon.sock");
-    let recorded = start_fake_daemon(&socket, ApiResponse::Ok { message: None });
+    let recorded = start_fake_daemon(&socket, ApiResponse::ok());
 
     let exit = quit_tui(&temp, &socket, &recorded, &[], "q");
 
@@ -197,7 +197,7 @@ fn q_detaches_without_stopping_the_daemon() {
 fn q_with_stop_on_exit_stops_the_daemon_before_exiting() {
     let temp = TempDir::new().unwrap();
     let socket = temp.path().join("daemon.sock");
-    let recorded = start_fake_daemon(&socket, ApiResponse::Ok { message: None });
+    let recorded = start_fake_daemon(&socket, ApiResponse::ok());
 
     let exit = quit_tui(&temp, &socket, &recorded, &["--stop-on-exit"], "q");
 
@@ -211,7 +211,7 @@ fn q_with_stop_on_exit_stops_the_daemon_before_exiting() {
 fn shift_q_stops_the_daemon_without_stop_on_exit() {
     let temp = TempDir::new().unwrap();
     let socket = temp.path().join("daemon.sock");
-    let recorded = start_fake_daemon(&socket, ApiResponse::Ok { message: None });
+    let recorded = start_fake_daemon(&socket, ApiResponse::ok());
 
     let exit = quit_tui(&temp, &socket, &recorded, &[], "Q");
 

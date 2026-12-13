@@ -278,6 +278,13 @@ pub enum ValidationErrorKind {
         /// Name of the service.
         service: String,
     },
+    /// Service sets a `kill_timeout` without a `kill_command` for it to bound.
+    KillTimeoutWithoutCommand {
+        /// Name of the group.
+        group: String,
+        /// Name of the service.
+        service: String,
+    },
     /// Service tunes its readiness polling without configuring a `ready_check` for the
     /// tuning to apply to.
     ReadyTuningWithoutCheck {
@@ -357,6 +364,7 @@ impl ValidationErrorKind {
             Self::DuplicateServiceName { .. } => "duplicate_service_name",
             Self::ServiceCommandFileBuiltin { .. } => "service_command_file_builtin",
             Self::ConflictingStopMechanism { .. } => "conflicting_stop_mechanism",
+            Self::KillTimeoutWithoutCommand { .. } => "kill_timeout_without_command",
             Self::ReadyTuningWithoutCheck { .. } => "ready_tuning_without_check",
             Self::ZeroReadyPollInterval { .. } => "zero_ready_poll_interval",
             Self::EnvCommandTimeoutWithoutCommand => "env_command_timeout_without_command",
@@ -462,6 +470,13 @@ impl fmt::Display for ValidationErrorKind {
                 write!(
                     f,
                     "group '{}': service '{}' sets both signal and stop_command",
+                    group, service
+                )
+            }
+            Self::KillTimeoutWithoutCommand { group, service } => {
+                write!(
+                    f,
+                    "group '{}': service '{}' sets kill_timeout without a kill_command",
                     group, service
                 )
             }

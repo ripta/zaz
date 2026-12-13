@@ -7,6 +7,7 @@ use crate::dependency::DependencyResolver;
 use crate::env::{self, GroupEnv, ProcessRef};
 use crate::evaluate::{self, EvaluatedEnv, Prepared};
 use crate::log_storage::{LogQuery, LogQueryResult};
+use crate::run_record::SpawnLedger;
 use crate::sources::{self, SourceIndex};
 use crate::state::{
     DaemonState, DaemonStatus, GroupState, GroupStatus, ProcessState, ProcessStatus,
@@ -22,14 +23,20 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
 use zaz_config::{Config, Group, LogStorageBackend};
 use zaz_process::{
-    CancelHandle, CommandOutput, Executor, GroupRegistry, HookRun, KillAction, OutputLine,
-    ProcessError, ReadyPoll, Service, StopEscalation, TaskRunner,
+    CancelHandle, CommandOutput, Executor, ExpiredDeadline, GroupRegistry, HookRun, KillAction,
+    OutputLine, ProcessError, ReadyPoll, Service, StopEscalation, TaskRunner, TERMINATE_GRACE,
 };
 use zaz_vars::Context;
 use zaz_watch::{FileEvent, PatternSet, Watcher, WatcherConfig};
 
 const SERVICE_START_TASK_ID: &str = "__service_start__";
 const SERVICE_RESTART_TASK_ID: &str = "__service_restart__";
+
+/// How long a process group gets to exit after SIGKILL before a shutdown stops waiting on it.
+const KILL_GRACE: Duration = Duration::from_secs(1);
+
+/// How often the ledger of spawned process groups drops the ones that have died.
+const LEDGER_PRUNE_CADENCE: Duration = Duration::from_secs(1);
 
 /// Period for the persistent-log retention tick.
 ///
@@ -460,7 +467,7 @@ async fn kill_service(
     }
 }
 
-/// Act on an expired stop timeout and report what it did to the service's own log.
+/// Act on an expired stop or kill timeout and report what it did to the service's own log.
 ///
 /// An operator reads a service's lifecycle in that log, where its exits and its cleanup runs
 /// already report themselves, so a force kill belongs there beside them.
@@ -474,7 +481,10 @@ async fn handle_escalation(
     let mut steps = Vec::new();
 
     if escalation.killed_hook {
-        steps.push("killed the lifecycle hook still running".to_string());
+        steps.push(match escalation.expired {
+            ExpiredDeadline::Stop => "killed the lifecycle hook still running".to_string(),
+            ExpiredDeadline::Kill => "killed the kill command still running".to_string(),
+        });
     }
 
     match escalation.action {
@@ -487,9 +497,15 @@ async fn handle_escalation(
         return;
     }
 
+    let (timeout, waited) = match escalation.expired {
+        ExpiredDeadline::Stop => ("stop", service.stop_timeout()),
+        ExpiredDeadline::Kill => ("kill", service.kill_timeout()),
+    };
+
     let log_msg = format!(
-        "stop timeout expired after {:.2}s; {}",
-        service.stop_timeout().as_secs_f64(),
+        "{} timeout expired after {:.2}s; {}",
+        timeout,
+        waited.as_secs_f64(),
         steps.join("; ")
     );
     let _ = log_tx
@@ -985,6 +1001,12 @@ pub struct Engine {
     running_tasks: std::collections::HashSet<String>,
     task_groups: GroupRegistry,
 
+    /// Every process group this run spawned and has not yet seen gone.
+    ledger: SpawnLedger,
+
+    /// When the ledger last dropped the groups that have died.
+    ledger_pruned_at: Instant,
+
     /// Tasks that need to re-run after their current execution completes.
     /// Maximum 1 pending per task (HashSet deduplicates).
     pending_tasks: std::collections::HashSet<String>,
@@ -1318,6 +1340,11 @@ impl Engine {
         watcher.watch(&config_dir).map_err(DaemonError::Watch)?;
         let sources = register_sources(&mut watcher, &config, &config_dir);
 
+        // The ledger stamps spawns from the realtime clock, whatever clock the engine is given
+        // later. Its stamps are compared with what `ps` reports, never with the engine's.
+        let clock = system_clock();
+        let ledger = SpawnLedger::new(clock.clone());
+
         // Build pattern sets and managed groups
         let mut group_patterns = HashMap::new();
         let mut groups = IndexMap::new();
@@ -1334,6 +1361,7 @@ impl Engine {
                     config.settings.shell.clone(),
                     &config_dir,
                     group_env(&evaluated, &group.name)?,
+                    &ledger,
                 ),
             );
         }
@@ -1348,8 +1376,6 @@ impl Engine {
                 .iter()
                 .map(|g| (g.name.as_str(), g.depends_on.as_slice())),
         );
-
-        let clock = system_clock();
 
         let state = DaemonState {
             status: DaemonStatus::Starting,
@@ -1421,6 +1447,8 @@ impl Engine {
             log_store,
             running_tasks: std::collections::HashSet::new(),
             task_groups: GroupRegistry::new(),
+            ledger,
+            ledger_pruned_at: Instant::now(),
             pending_tasks: std::collections::HashSet::new(),
             dependency_resolver,
             task_completion_rx,
@@ -1468,6 +1496,13 @@ impl Engine {
     /// Read every wall-clock stamp from `clock` from here on.
     pub(crate) fn set_clock(&mut self, clock: SharedClock) {
         self.clock = clock;
+    }
+
+    /// Mirror the record of this run's process groups to `path`, for a later daemon to read if
+    /// this one never shuts down cleanly.
+    pub(crate) fn record_run_at(&self, path: PathBuf, started_at: EpochMillis) {
+        self.ledger
+            .record_at(path, self.config_path.clone(), started_at);
     }
 
     /// Report `started_at` as the daemon's start, for a daemon whose host started before the
@@ -2001,6 +2036,9 @@ impl Engine {
             }
         }
 
+        let executor =
+            executor.with_spawn_hook(self.ledger.hook(format!("{group_name}/{task_name}")));
+
         let ctx = TaskExecutionContext {
             task_id,
             group_name: group_name.to_string(),
@@ -2483,6 +2521,13 @@ impl Engine {
     /// for later rather than sleeping. This allows the main loop to remain responsive
     /// to API commands while waiting for restart delays.
     pub async fn check_services(&mut self) -> Result<(), DaemonError> {
+        // A dead group's ID can be handed to an unrelated process, so the ledger lets go of it
+        // within a second of its death.
+        if self.ledger_pruned_at.elapsed() >= LEDGER_PRUNE_CADENCE {
+            self.ledger.prune();
+            self.ledger_pruned_at = Instant::now();
+        }
+
         let mut pty_readers: Vec<(String, Option<String>, Box<dyn std::io::Read + Send>)> =
             Vec::new();
 
@@ -2708,11 +2753,21 @@ impl Engine {
     /// Stops every service, through its `stop_command` where one is configured and by
     /// SIGTERM otherwise, waits up to each service's own `stop_timeout` for it to exit, then
     /// force kills whatever is still running.
+    ///
+    /// A task still running is sent SIGTERM alongside the services, and SIGKILL once
+    /// [`TERMINATE_GRACE`] has passed.
     pub async fn shutdown(&mut self) -> Result<(), DaemonError> {
         const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
         tracing::info!("shutting down");
         self.state.status = DaemonStatus::Stopping;
+
+        let running_tasks = self.task_groups.pgids();
+        if !running_tasks.is_empty() {
+            tracing::info!(groups = ?running_tasks, "stopping running tasks");
+            self.task_groups.terminate();
+        }
+        let task_deadline = tokio::time::Instant::now() + TERMINATE_GRACE;
 
         let config_dir = self
             .config_path
@@ -2728,40 +2783,82 @@ impl Engine {
         // is unusable while the borrow on `self.groups` below is live.
         let log_tx = self.log_store.sender();
 
+        let stop_began = Instant::now();
+        let mut stopping: HashSet<(String, String)> = HashSet::new();
+
+        // A stop that fails is logged, never returned. Returning would leave every later
+        // service running with no daemon to stop it.
         for (group_name, group) in self.groups.iter_mut() {
             for service in &mut group.services {
-                stop_service(
+                if service.is_running() {
+                    stopping.insert((group_name.clone(), service.name().to_string()));
+                }
+
+                let stopped = stop_service(
                     service,
                     group_name,
                     StopFallback::Terminate,
                     &expander,
                     &log_tx,
                 )
-                .await
-                .map_err(DaemonError::Process)?;
+                .await;
+
+                if let Err(e) = stopped {
+                    tracing::warn!(
+                        service = %service.name(),
+                        group = %group_name,
+                        error = %e,
+                        "could not signal the service to stop; its stop timeout still applies"
+                    );
+                }
             }
         }
 
         // Wait for services to exit, each on its own deadline. A stop hook that outlives its
-        // service is waited on too, so its output lands before the daemon goes away. The loop
-        // terminates because every service either exits, escalates once and clears its
-        // deadline, or is still inside its window.
+        // service is waited on too, so its output lands before the daemon goes away. A kill
+        // hook is waited on until its kill timeout, since it is what ends the service. The
+        // loop terminates because every service either exits, is still inside a window, or
+        // escalates past each of its two deadlines once and clears it.
         loop {
             let now = std::time::Instant::now();
             let mut waiting = false;
 
             for (group_name, group) in self.groups.iter_mut() {
                 for service in &mut group.services {
-                    if !service.is_running() && !service.has_running_hook() {
+                    let running = service.is_running();
+                    let key = (group_name.clone(), service.name().to_string());
+
+                    if !running && stopping.remove(&key) {
+                        tracing::info!(
+                            service = %service.name(),
+                            group = %group_name,
+                            elapsed_ms = stop_began.elapsed().as_millis() as u64,
+                            "service stopped"
+                        );
+                    }
+
+                    if !running && !service.has_running_hook() {
                         continue;
                     }
 
                     if let Some(escalation) = service.enforce_stop_deadline(now) {
+                        if running && escalation.expired == ExpiredDeadline::Stop {
+                            tracing::warn!(
+                                service = %service.name(),
+                                group = %group_name,
+                                pid = service.pid(),
+                                elapsed_ms = stop_began.elapsed().as_millis() as u64,
+                                "service outlived its stop timeout; killing it"
+                            );
+                            stopping.remove(&key);
+                        }
+
                         handle_escalation(service, group_name, escalation, &expander, &log_tx)
                             .await;
-                        continue;
                     }
 
+                    // Checked after an escalation too: handing the kill to a kill hook arms
+                    // the hook's own deadline, and the loop must stay for it.
                     if service.has_stop_deadline() {
                         waiting = true;
                     }
@@ -2775,12 +2872,101 @@ impl Engine {
             tokio::time::sleep(POLL_INTERVAL).await;
         }
 
+        self.wait_for_task_groups(task_deadline).await;
+        self.close_run_record().await;
+
         // Drain any residual log lines from the ingestion channel and run the
         // shutdown-time flush hook. The memory backend's `flush_now` is a
         // no-op; persistent backends commit and checkpoint here.
         self.log_store.drain_and_flush_now()?;
 
         Ok(())
+    }
+
+    /// How long [`Engine::shutdown`] may take.
+    ///
+    /// Services and tasks stop side by side. The services take up to the longest stop among
+    /// them: a `stop_timeout`, then a `kill_timeout` where a `kill_command` does the force
+    /// kill. The tasks take up to [`TERMINATE_GRACE`]. A killed task gets [`KILL_GRACE`] to
+    /// go, and the final sweep waits as long again for anything still on its way out.
+    pub fn stop_budget(&self) -> Duration {
+        let services = self
+            .groups
+            .values()
+            .flat_map(|group| group.services.iter())
+            .map(Service::stop_budget)
+            .max()
+            .unwrap_or(Duration::ZERO);
+
+        services.max(TERMINATE_GRACE) + KILL_GRACE + KILL_GRACE
+    }
+
+    /// Name every process group this run spawned that is still alive, then close the run record.
+    ///
+    /// A group killed a moment ago can still be on its way out, so the stragglers get
+    /// [`KILL_GRACE`] before they are reported. Each service is polled meanwhile, which reaps
+    /// one that has exited. On Linux a group whose leader is an unreaped zombie still counts as
+    /// alive.
+    async fn close_run_record(&mut self) {
+        const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+        let settle_by = tokio::time::Instant::now() + KILL_GRACE;
+
+        let left = loop {
+            for group in self.groups.values_mut() {
+                for service in &mut group.services {
+                    let _ = service.is_running();
+                }
+            }
+
+            let live = self.ledger.live_groups();
+            if live.is_empty() || tokio::time::Instant::now() >= settle_by {
+                break live;
+            }
+
+            tokio::time::sleep(POLL_INTERVAL).await;
+        };
+
+        if left.is_empty() {
+            tracing::info!("every process group this daemon spawned is gone");
+        }
+
+        for group in &left {
+            tracing::warn!(
+                pgid = group.pgid,
+                owner = %group.owner,
+                command = %group.command,
+                "a process group outlived the shutdown and is left running"
+            );
+        }
+
+        self.ledger.close();
+    }
+
+    /// Wait for the signalled task groups to exit, and kill whatever is left at `deadline`.
+    ///
+    /// The wait watches the group registry, not the completion channel. Processing a completion
+    /// here would start the services of a group whose tasks had just finished.
+    async fn wait_for_task_groups(&self, deadline: tokio::time::Instant) {
+        const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+        while !self.task_groups.is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+
+        let stubborn = self.task_groups.pgids();
+        if stubborn.is_empty() {
+            tracing::info!("no task is running");
+            return;
+        }
+
+        tracing::warn!(groups = ?stubborn, "tasks ignored SIGTERM; sending SIGKILL");
+        self.task_groups.kill();
+
+        let killed_by = tokio::time::Instant::now() + KILL_GRACE;
+        while !self.task_groups.is_empty() && tokio::time::Instant::now() < killed_by {
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
     }
 
     /// Restart a specific group.
@@ -3076,6 +3262,7 @@ impl Engine {
                     new_config.settings.shell.clone(),
                     config_dir,
                     group_env(new_evaluated, &group.name)?,
+                    &self.ledger,
                 ),
             );
         }
@@ -3896,6 +4083,7 @@ fn build_managed_group(
     shell: Option<String>,
     config_dir: &Path,
     group_env: GroupEnv,
+    ledger: &SpawnLedger,
 ) -> ManagedGroup {
     let executor = env::group_executor(shell, config_dir, group.working_dir.as_deref(), &group_env);
 
@@ -3910,7 +4098,9 @@ fn build_managed_group(
                 d.working_dir.as_deref(),
                 &group_env,
                 ProcessRef::Service(idx),
-            );
+            )
+            .with_spawn_hook(ledger.hook(format!("{}/{}", group.name, d.name())));
+
             Service::new(d.clone(), service_executor)
         })
         .collect();
@@ -6930,6 +7120,94 @@ stop_timeout = "{timeout}"
         );
     }
 
+    /// The stop budget covers the slowest service. Catches a budget that a caller would kill
+    /// the daemon inside of, before the stop timeout has escalated.
+    #[test]
+    fn test_stop_budget_covers_the_longest_stop_timeout() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[[group]]
+name = "app"
+patterns = ["*.never-matches"]
+
+[[group.service]]
+name = "quick"
+command = "sleep 60"
+stop_timeout = "200ms"
+
+[[group.service]]
+name = "slow"
+command = "sleep 60"
+stop_timeout = "45s"
+"#,
+        )
+        .unwrap();
+
+        let engine = Engine::new(&config_path).unwrap();
+
+        assert_eq!(engine.stop_budget(), Duration::from_secs(47));
+    }
+
+    /// The stop budget covers a kill hook's own window. Catches a budget that a supervisor
+    /// would reap the member inside of, while its kill hook is still working.
+    #[test]
+    fn test_stop_budget_covers_the_kill_timeout_of_a_kill_command() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[[group]]
+name = "app"
+patterns = ["*.never-matches"]
+
+[[group.service]]
+name = "signalled"
+command = "sleep 60"
+stop_timeout = "20s"
+
+[[group.service]]
+name = "hooked"
+command = "sleep 60"
+stop_timeout = "5s"
+kill_command = "true"
+kill_timeout = "30s"
+
+[[group.service]]
+name = "defaulted"
+command = "sleep 60"
+stop_timeout = "1s"
+kill_command = "true"
+"#,
+        )
+        .unwrap();
+
+        let engine = Engine::new(&config_path).unwrap();
+
+        assert_eq!(engine.stop_budget(), Duration::from_secs(37));
+    }
+
+    /// With no service to wait on, the budget still covers a task that ignores SIGTERM.
+    #[test]
+    fn test_stop_budget_covers_the_task_grace_period() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        write_long_task_config(&config_path, &temp_dir.path().join("pid"), "true");
+
+        let engine = Engine::new(&config_path).unwrap();
+
+        assert_eq!(engine.stop_budget(), Duration::from_secs(4));
+    }
+
     #[tokio::test]
     async fn test_shutdown_honors_a_service_stop_timeout() {
         use tempfile::TempDir;
@@ -6961,6 +7239,158 @@ stop_timeout = "{timeout}"
              stop_timeout, taking {:?}",
             elapsed
         );
+    }
+
+    /// Write a config whose only task records its process group and then outlives the test.
+    fn write_long_task_config(config_path: &Path, pid_path: &Path, body: &str) {
+        let config = format!(
+            r#"
+[[group]]
+name = "slow"
+patterns = ["*.never-matches"]
+
+[[group.task]]
+name = "slow"
+command = "{body}"
+"#,
+            body = body.replace("{pid}", &pid_path.display().to_string()),
+        );
+        std::fs::write(config_path, config).unwrap();
+    }
+
+    /// Poll until the task has written its process group, and return it.
+    async fn wait_for_task_group(pid_path: &Path) -> i32 {
+        for _ in 0..200 {
+            if let Ok(text) = std::fs::read_to_string(pid_path) {
+                if let Ok(pgid) = text.trim().parse() {
+                    return pgid;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        panic!("task never recorded its process group");
+    }
+
+    /// A task still running at shutdown is stopped with the daemon. Catches a shutdown that
+    /// walks only the services, which leaves the task's process group running with no owner.
+    #[tokio::test]
+    async fn test_shutdown_stops_a_running_task() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        let pid_path = temp_dir.path().join("pid");
+
+        write_long_task_config(&config_path, &pid_path, "echo $$ > '{pid}'; exec sleep 60");
+
+        let mut engine = Engine::new(&config_path).unwrap();
+        engine.startup().await.unwrap();
+        let pgid = wait_for_task_group(&pid_path).await;
+
+        engine.shutdown().await.unwrap();
+
+        assert!(
+            !zaz_process::SignalHandler::group_is_alive(pgid),
+            "task group {pgid} outlived the shutdown"
+        );
+    }
+
+    /// A task that ignores SIGTERM is killed once the grace period runs out. The wait is the
+    /// real grace period, since the escalation is the contract and nothing cheaper reaches it.
+    #[tokio::test]
+    async fn test_shutdown_kills_a_task_that_ignores_sigterm() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        let pid_path = temp_dir.path().join("pid");
+
+        write_long_task_config(
+            &config_path,
+            &pid_path,
+            "trap '' TERM; echo $$ > '{pid}'; while true; do sleep 1; done",
+        );
+
+        let mut engine = Engine::new(&config_path).unwrap();
+        engine.startup().await.unwrap();
+        let pgid = wait_for_task_group(&pid_path).await;
+
+        engine.shutdown().await.unwrap();
+
+        assert!(
+            !zaz_process::SignalHandler::group_is_alive(pgid),
+            "task group {pgid} ignored SIGTERM and outlived the shutdown"
+        );
+    }
+
+    /// A service whose stop signal fails does not keep the shutdown from stopping the rest.
+    ///
+    /// The first service has exited and has not been reaped, so its group holds only a zombie.
+    /// macOS refuses a signal to such a group with EPERM. Linux accepts it, so the failure this
+    /// catches cannot be staged there.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_shutdown_stops_the_services_after_one_whose_signal_fails() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        let first_pid = temp_dir.path().join("first.pid");
+        let second_pid = temp_dir.path().join("second.pid");
+
+        let config = format!(
+            r#"
+[[group]]
+name = "pair"
+patterns = ["*.never-matches"]
+
+[[group.service]]
+name = "first"
+command = "echo $$ > '{first}'; exec sleep 60"
+no_pty = true
+
+[[group.service]]
+name = "second"
+command = "echo $$ > '{second}'; exec sleep 60"
+no_pty = true
+"#,
+            first = first_pid.display(),
+            second = second_pid.display(),
+        );
+        std::fs::write(&config_path, config).unwrap();
+
+        let mut engine = Engine::new(&config_path).unwrap();
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+
+        let first = wait_for_task_group(&first_pid).await;
+        let second = wait_for_task_group(&second_pid).await;
+
+        let killed = std::process::Command::new("kill")
+            .args(["-KILL", &first.to_string()])
+            .status()
+            .unwrap();
+        assert!(killed.success());
+
+        for _ in 0..200 {
+            if !zaz_process::SignalHandler::group_is_alive(first) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !zaz_process::SignalHandler::group_is_alive(first),
+            "the first service never became a zombie"
+        );
+
+        let result = engine.shutdown().await;
+
+        assert!(
+            !zaz_process::SignalHandler::group_is_alive(second),
+            "service group {second} outlived the shutdown"
+        );
+        result.unwrap();
     }
 
     /// Files a hook-driven service test writes through.
@@ -7178,6 +7608,100 @@ stop_timeout = "{timeout}"
                 .any(|line| line.contains("stop timeout expired") && line.contains("kill command")),
             "the escalation did not report running the kill command: {:?}",
             logs
+        );
+    }
+
+    /// A shutdown waits for a kill hook that is still working. Catches a daemon that exits
+    /// with the hook orphaned and the service it was meant to kill still alive.
+    ///
+    /// The hook sleeps past the final sweep's grace period, which would otherwise let a quick
+    /// hook finish in time by luck.
+    #[tokio::test]
+    async fn test_shutdown_waits_for_a_running_kill_command() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let paths = hook_paths(temp_dir.path());
+
+        write_stop_hook_config(
+            &paths,
+            "200ms",
+            true,
+            &format!(
+                "kill_command = \"sleep 1.5; {kill}\"",
+                kill = tracing_killer(&paths, "kill").replace('"', "\\\""),
+            ),
+        );
+
+        let mut engine = Engine::new(&paths.config).unwrap();
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+        wait_until_trapping(&paths.ready).await;
+
+        engine.shutdown().await.unwrap();
+
+        assert_eq!(
+            read_trace(&paths.trace),
+            vec!["start".to_string(), "kill".to_string()],
+            "shutdown returned before the kill hook did its work"
+        );
+        assert!(
+            engine.ledger.live_groups().is_empty(),
+            "shutdown left process groups running: {:?}",
+            engine.ledger.live_groups()
+        );
+    }
+
+    /// A kill hook that hangs is bounded by the kill timeout. Catches a restart that never
+    /// completes because nothing ends a service its kill hook failed to kill.
+    #[tokio::test]
+    async fn test_a_hung_kill_command_gives_way_to_sigkill_after_the_kill_timeout() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let paths = hook_paths(temp_dir.path());
+
+        write_stop_hook_config(
+            &paths,
+            "200ms",
+            true,
+            &format!(
+                "kill_command = \"echo kill >> '{trace}'; sleep 30\"\nkill_timeout = \"300ms\"",
+                trace = paths.trace.display(),
+            ),
+        );
+
+        let mut engine = Engine::new(&paths.config).unwrap();
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+        wait_until_trapping(&paths.ready).await;
+
+        engine.restart_process("hooked", "hooked").await.unwrap();
+
+        let trace = pump_until_trace(&mut engine, &paths.trace, 3).await;
+        let logs = service_logs(&mut engine);
+        engine.shutdown().await.unwrap();
+
+        assert_eq!(
+            trace,
+            ["start", "kill", "start"],
+            "the service never restarted behind its hung kill hook"
+        );
+
+        let escalation = logs
+            .iter()
+            .find(|line| line.starts_with("kill timeout expired after 0.30s"))
+            .unwrap_or_else(|| panic!("nothing reported the kill timeout: {:?}", logs));
+        let hook_kill = escalation
+            .find("killed the kill command")
+            .unwrap_or_else(|| panic!("the hung kill hook was not killed: {}", escalation));
+        let service_kill = escalation
+            .find("sent SIGKILL")
+            .unwrap_or_else(|| panic!("the service was not force killed: {}", escalation));
+        assert!(
+            hook_kill < service_kill,
+            "the hung kill hook must be killed before the service: {}",
+            escalation
         );
     }
 

@@ -61,7 +61,7 @@ fn render_command(cmd: &Command, is_root: bool) -> String {
     let positionals: Vec<&Arg> = cmd.get_positionals().collect();
     let options: Vec<&Arg> = cmd
         .get_arguments()
-        .filter(|a| !a.is_positional() && !is_implicit_help_or_version(a))
+        .filter(|a| !a.is_positional() && !a.is_hide_set() && !is_implicit_help_or_version(a))
         .collect();
 
     if positionals.is_empty() && options.is_empty() {
@@ -229,6 +229,22 @@ mod tests {
         assert!(body.contains("**Flags**"));
         assert!(body.contains("`--path` `<FILE>`"));
         assert!(body.contains("path to thing"));
+    }
+
+    /// A hidden flag is internal, the same as a hidden subcommand, and stays out of the docs.
+    #[test]
+    fn render_command_leaves_out_hidden_flags() {
+        let cmd = Command::new("demo").arg(
+            Arg::new("internal")
+                .long("internal")
+                .action(ArgAction::SetTrue)
+                .hide(true)
+                .help("Not for users"),
+        );
+
+        let rendered = render_command(&cmd, false);
+
+        assert!(!rendered.contains("--internal"), "{rendered}");
     }
 
     #[test]

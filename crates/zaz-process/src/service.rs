@@ -22,6 +22,9 @@ const BACKOFF_MULTIPLIER: u32 = 2;
 /// Grace period before escalating to SIGKILL when a service sets no `stop_timeout`.
 const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a `kill_command` gets to end its service when the service sets no `kill_timeout`.
+const DEFAULT_KILL_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Gap between `ready_check` runs when a service sets no `ready_poll_interval`.
 const DEFAULT_READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -268,9 +271,22 @@ pub enum KillAction {
     RunKillCommand,
 }
 
-/// What a service's expired stop timeout called for.
+/// Which of a stop's two deadlines expired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpiredDeadline {
+    /// The stop timeout, which the service had to exit within.
+    Stop,
+
+    /// The kill timeout, which the `kill_command` had to end the service within.
+    Kill,
+}
+
+/// What an expired deadline of a service's stop called for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StopEscalation {
+    /// The deadline that expired.
+    pub expired: ExpiredDeadline,
+
     /// A hook was still running when the timeout expired, so its process group was killed
     /// before the service's own kill step.
     pub killed_hook: bool,
@@ -289,6 +305,7 @@ pub struct Service {
     restart_delay: Duration,
     last_start: Option<Instant>,
     stop_deadline: Option<Instant>,
+    kill_deadline: Option<Instant>,
     hook: Option<TrackedHook>,
     ready: Option<ReadyState>,
 }
@@ -304,6 +321,7 @@ impl Service {
             restart_delay: MIN_RESTART_DELAY,
             last_start: None,
             stop_deadline: None,
+            kill_deadline: None,
             hook: None,
             ready: None,
         }
@@ -628,6 +646,7 @@ impl Service {
         self.state = ServiceState::Running;
         self.last_start = Some(Instant::now());
         self.stop_deadline = None;
+        self.kill_deadline = None;
         self.ready = None;
 
         Ok(())
@@ -641,9 +660,28 @@ impl Service {
             .unwrap_or(DEFAULT_STOP_TIMEOUT)
     }
 
-    /// Returns true while the service owes an exit within its stop timeout.
+    /// How long a `kill_command` gets to end the service before SIGKILL takes over.
+    pub fn kill_timeout(&self) -> Duration {
+        self.config
+            .kill_timeout
+            .map(|t| t.as_duration())
+            .unwrap_or(DEFAULT_KILL_TIMEOUT)
+    }
+
+    /// The longest a stop of this service can take: the stop timeout, then the kill timeout
+    /// when a `kill_command` does the force kill.
+    pub fn stop_budget(&self) -> Duration {
+        if self.config.kill_command.is_some() {
+            self.stop_timeout() + self.kill_timeout()
+        } else {
+            self.stop_timeout()
+        }
+    }
+
+    /// Returns true while the service owes an exit within its stop timeout, or its
+    /// `kill_command` owes one within the kill timeout.
     pub fn has_stop_deadline(&self) -> bool {
-        self.stop_deadline.is_some()
+        self.stop_deadline.is_some() || self.kill_deadline.is_some()
     }
 
     /// Send restart signal to the service.
@@ -666,27 +704,38 @@ impl Service {
     }
 
     /// Stop the service gracefully (SIGTERM).
+    ///
+    /// The stop timeout is armed even when the signal fails, so the escalation still reaches a
+    /// service the signal could not.
     pub fn stop(&mut self) -> Result<(), ProcessError> {
         self.state = ServiceState::Stopping;
 
         if let Some(child) = &self.child {
             if let Some(pid) = child.id() {
                 tracing::info!(name = %self.config.name(), pid = pid, "stopping service");
-                SignalHandler::send_to_group(pid as i32, Signal::SIGTERM)?;
+                let sent = SignalHandler::send_to_group(pid as i32, Signal::SIGTERM);
+
                 self.ready = None;
                 self.stop_deadline = Some(Instant::now() + self.stop_timeout());
+
+                sent?;
             }
         }
 
         Ok(())
     }
 
-    /// Force kill the service if its stop timeout has elapsed. Returns what the expired
+    /// Force kill the service if a deadline of its stop has elapsed. Returns what the expired
     /// deadline called for, or None while the service is still inside its window.
     ///
-    /// The deadline is armed by whichever of `signal_restart`, `stop`, or `arm_stop_deadline`
-    /// began the stop, and is one-shot. It clears whether or not the kill lands, so a caller
-    /// polling this cannot spin forever on a process it is unable to kill.
+    /// The stop deadline is armed by whichever of `signal_restart`, `stop`, or
+    /// `arm_stop_deadline` began the stop, and is one-shot. It clears whether or not the kill
+    /// lands, so a caller polling this cannot spin forever on a process it is unable to kill.
+    ///
+    /// A service with a `kill_command` gets a second deadline, armed when the first one hands
+    /// the kill to that command. The command has the kill timeout to end the service. Past
+    /// it the command is killed and SIGKILL goes to the service's own process group, so a
+    /// kill command that hangs or fails cannot leave the stop open for good.
     ///
     /// A hook still running at this point outlived the window the whole stop is bounded by,
     /// so its process group is killed first. Leaving it would reproduce, one level removed,
@@ -700,23 +749,32 @@ impl Service {
     /// restart. Dropping it here would strand a restarting service with no exit for anyone
     /// to observe.
     pub fn enforce_stop_deadline(&mut self, now: Instant) -> Option<StopEscalation> {
-        let deadline = self.stop_deadline?;
-
-        if now < deadline {
-            return None;
+        if self.stop_deadline.is_some_and(|deadline| now >= deadline) {
+            return Some(self.escalate_past_stop_timeout(now));
         }
+
+        if self.kill_deadline.is_some_and(|deadline| now >= deadline) {
+            return Some(self.escalate_past_kill_timeout());
+        }
+
+        None
+    }
+
+    fn escalate_past_stop_timeout(&mut self, now: Instant) -> StopEscalation {
+        let expired = ExpiredDeadline::Stop;
 
         self.stop_deadline = None;
 
-        let killed_hook = self.kill_running_hook();
+        let killed_hook = self.kill_running_hook(expired);
 
         // A service that already exited needs no kill step. Running `kill_command` against
         // it would report a force kill of something that stopped on its own.
         if !self.is_running() {
-            return Some(StopEscalation {
+            return StopEscalation {
+                expired,
                 killed_hook,
                 action: None,
-            });
+            };
         }
 
         tracing::warn!(
@@ -726,18 +784,52 @@ impl Service {
         );
 
         if self.config.kill_command.is_some() {
-            return Some(StopEscalation {
+            self.kill_deadline = Some(now + self.kill_timeout());
+
+            return StopEscalation {
+                expired,
                 killed_hook,
                 action: Some(KillAction::RunKillCommand),
-            });
+            };
         }
 
         let action = self.force_kill().then_some(KillAction::SentSignal);
 
-        Some(StopEscalation {
+        StopEscalation {
+            expired,
             killed_hook,
             action,
-        })
+        }
+    }
+
+    fn escalate_past_kill_timeout(&mut self) -> StopEscalation {
+        let expired = ExpiredDeadline::Kill;
+
+        self.kill_deadline = None;
+
+        let killed_hook = self.kill_running_hook(expired);
+
+        if !self.is_running() {
+            return StopEscalation {
+                expired,
+                killed_hook,
+                action: None,
+            };
+        }
+
+        tracing::warn!(
+            name = %self.config.name(),
+            timeout_ms = self.kill_timeout().as_millis(),
+            "kill timeout expired with the service still running, force killing it"
+        );
+
+        let action = self.force_kill().then_some(KillAction::SentSignal);
+
+        StopEscalation {
+            expired,
+            killed_hook,
+            action,
+        }
     }
 
     /// Send SIGKILL to the service's process group. Returns true if it was delivered.
@@ -770,7 +862,7 @@ impl Service {
     }
 
     /// Kill the process group of a hook that is still running. Returns true if one was.
-    fn kill_running_hook(&mut self) -> bool {
+    fn kill_running_hook(&mut self, expired: ExpiredDeadline) -> bool {
         let Some(hook) = self.hook.as_ref() else {
             return false;
         };
@@ -779,11 +871,18 @@ impl Service {
             return false;
         }
 
-        tracing::warn!(
-            name = %self.config.name(),
-            pgid = hook.pgid,
-            "stop timeout expired with a lifecycle hook still running, killing it"
-        );
+        match expired {
+            ExpiredDeadline::Stop => tracing::warn!(
+                name = %self.config.name(),
+                pgid = hook.pgid,
+                "stop timeout expired with a lifecycle hook still running, killing it"
+            ),
+            ExpiredDeadline::Kill => tracing::warn!(
+                name = %self.config.name(),
+                pgid = hook.pgid,
+                "kill timeout expired with the kill command still running, killing it"
+            ),
+        }
 
         if let Err(e) = SignalHandler::send_to_group(hook.pgid as i32, Signal::SIGKILL) {
             tracing::warn!(
@@ -842,6 +941,7 @@ impl Service {
                 self.child = None;
                 self.state = ServiceState::Stopped;
                 self.stop_deadline = None;
+                self.kill_deadline = None;
                 self.ready = None;
                 Ok(Some(ServiceExitInfo {
                     duration,
@@ -1247,6 +1347,110 @@ mod tests {
             service.is_running(),
             "the escalation must leave the kill to the hook rather than signal the group"
         );
+    }
+
+    /// Build a stubborn service whose force kill runs through a kill command.
+    fn kill_command_service(kill_timeout: Option<Duration>) -> Service {
+        let mut config = ServiceCommand::new("svc", "unused");
+        config.no_pty = true;
+        config.stop_timeout = Some(zaz_config::HumanDuration::new(Duration::from_millis(100)));
+        config.kill_command = Some("true".to_string());
+        config.kill_timeout = kill_timeout.map(zaz_config::HumanDuration::new);
+
+        Service::new(config, Executor::new(Some("/bin/sh".to_string())))
+    }
+
+    #[test]
+    fn test_unset_kill_timeout_falls_back_to_the_default() {
+        let service = kill_command_service(None);
+
+        assert_eq!(service.kill_timeout(), DEFAULT_KILL_TIMEOUT);
+    }
+
+    #[test]
+    fn test_stop_budget_adds_the_kill_timeout_only_for_a_kill_command() {
+        let hooked = kill_command_service(Some(Duration::from_secs(7)));
+        let signalled = stubborn_service(Some(Duration::from_secs(3)));
+
+        assert_eq!(hooked.stop_budget(), Duration::from_millis(7_100));
+        assert_eq!(signalled.stop_budget(), Duration::from_secs(3));
+    }
+
+    /// A kill command that never ends the service is bounded. Catches a stop left open for
+    /// good behind a kill hook that hangs.
+    #[tokio::test]
+    async fn test_a_kill_command_outliving_the_kill_timeout_gives_way_to_sigkill() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let ready = temp_dir.path().join("trapping");
+
+        let mut service = kill_command_service(Some(Duration::from_millis(100)));
+        service.start(&stubborn_command(&ready)).unwrap();
+        wait_until_trapping(&ready).await;
+        service.arm_stop_deadline();
+
+        let escalation = wait_for_escalation(&mut service)
+            .await
+            .expect("a service with a kill command never escalated");
+        assert_eq!(escalation.expired, ExpiredDeadline::Stop);
+        assert_eq!(escalation.action, Some(KillAction::RunKillCommand));
+        assert!(
+            service.has_stop_deadline(),
+            "the kill command's own deadline must keep the stop open"
+        );
+
+        let hook = service.begin_hook("sleep 30").unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let driver = tokio::spawn(hook.stream(tx));
+
+        let escalation = wait_for_escalation(&mut service)
+            .await
+            .expect("the kill timeout never escalated");
+        assert_eq!(escalation.expired, ExpiredDeadline::Kill);
+        assert!(escalation.killed_hook);
+        assert_eq!(escalation.action, Some(KillAction::SentSignal));
+        assert!(
+            !service.has_stop_deadline(),
+            "both deadlines must clear so the escalation stays one-shot"
+        );
+
+        let output = driver
+            .await
+            .expect("the hook driver panicked")
+            .expect("the killed hook reported no exit");
+        assert_eq!(
+            output.exit_code, None,
+            "a signalled exit carries no exit code, so SIGKILL is what ended the hook"
+        );
+
+        let exit = wait_for_exit(&mut service)
+            .await
+            .expect("SIGKILLed service never reported its exit");
+        assert_eq!(exit.exit_code, None);
+    }
+
+    /// An observed exit ends the kill command's deadline. Catches a stale deadline that
+    /// would SIGKILL the next instance of the service.
+    #[tokio::test]
+    async fn test_an_exit_inside_the_kill_timeout_disarms_it() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let ready = temp_dir.path().join("trapping");
+
+        let mut service = kill_command_service(Some(Duration::from_secs(30)));
+        service.start(&stubborn_command(&ready)).unwrap();
+        wait_until_trapping(&ready).await;
+        service.arm_stop_deadline();
+
+        let escalation = wait_for_escalation(&mut service)
+            .await
+            .expect("a service with a kill command never escalated");
+        assert_eq!(escalation.action, Some(KillAction::RunKillCommand));
+
+        assert!(service.force_kill());
+        wait_for_exit(&mut service)
+            .await
+            .expect("killed service never reported its exit");
+
+        assert!(!service.has_stop_deadline());
     }
 
     #[tokio::test]

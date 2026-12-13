@@ -661,6 +661,39 @@ stop_timeout = 2500
     }
 
     #[test]
+    fn test_kill_timeout_parsing() {
+        let toml = r#"
+[[group]]
+name = "test"
+patterns = ["*.txt"]
+
+[[group.service]]
+name = "server"
+command = "docker run --rm --name api img"
+kill_command = "docker kill api"
+kill_timeout = "45s"
+"#;
+        let config = parse_toml(toml).unwrap();
+        assert_eq!(config.groups[0].services[0].kill_timeout_ms(), Some(45_000));
+    }
+
+    #[test]
+    fn test_kill_timeout_unset_leaves_service_unchanged() {
+        let toml = r#"
+[[group]]
+name = "test"
+patterns = ["*.txt"]
+
+[[group.service]]
+name = "server"
+command = "docker run --rm --name api img"
+kill_command = "docker kill api"
+"#;
+        let config = parse_toml(toml).unwrap();
+        assert!(config.groups[0].services[0].kill_timeout.is_none());
+    }
+
+    #[test]
     fn test_stop_timeout_unset_leaves_service_unchanged() {
         let toml = r#"
 [[group]]
@@ -803,6 +836,7 @@ stop_command = "./server-ctl drain"
 kill_command = "./server-ctl abort"
 delay = "500ms"
 stop_timeout = "30s"
+kill_timeout = "20s"
 ready_poll_interval = "250ms"
 ready_timeout = "1m"
 "#;

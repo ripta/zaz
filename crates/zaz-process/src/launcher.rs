@@ -7,6 +7,7 @@
 use crate::ProcessError;
 use std::ffi::OsString;
 use std::fs::File;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -20,6 +21,7 @@ pub struct DaemonLauncher {
     exe: PathBuf,
     args: Vec<OsString>,
     output_log: PathBuf,
+    lifeline: bool,
 }
 
 impl DaemonLauncher {
@@ -29,7 +31,20 @@ impl DaemonLauncher {
             exe: exe.into(),
             args: Vec::new(),
             output_log: output_log.into(),
+            lifeline: false,
         }
+    }
+
+    /// Give the daemon a lifeline: a pipe as its stdin, whose write end the [`LaunchHandle`]
+    /// keeps.
+    ///
+    /// The daemon reads end-of-file once the handle is dropped or the launching process exits,
+    /// however it exits. A daemon that watches its stdin can then shut itself down, where it
+    /// would otherwise run on with no owner. Without a lifeline the daemon's stdin is
+    /// `/dev/null`.
+    pub fn lifeline(&mut self) -> &mut Self {
+        self.lifeline = true;
+        self
     }
 
     /// Append a single argument.
@@ -68,9 +83,17 @@ impl DaemonLauncher {
         let mut command = Command::new(&self.exe);
         command
             .args(&self.args)
-            .stdin(Stdio::null())
             .stdout(stdout_file)
             .stderr(log_file);
+
+        let lifeline = if self.lifeline {
+            let (read_end, write_end) = lifeline_pipe()?;
+            command.stdin(Stdio::from(read_end));
+            Some(write_end)
+        } else {
+            command.stdin(Stdio::null());
+            None
+        };
 
         // Safety: setsid() is async-signal-safe and has no preconditions
         // beyond being called in the child process after fork.
@@ -85,8 +108,33 @@ impl DaemonLauncher {
             ProcessError::LaunchDaemon(format!("spawning {}: {}", self.exe.display(), e))
         })?;
 
-        Ok(LaunchHandle { child })
+        Ok(LaunchHandle {
+            child,
+            _lifeline: lifeline,
+        })
     }
+}
+
+/// A pipe whose ends are both close-on-exec.
+///
+/// Only the daemon may hold the read end, as its stdin, and only the launcher the write end. A
+/// write end that leaked into another child would keep the pipe open after the launcher died,
+/// and the daemon would never read end-of-file.
+///
+/// The flags are set after the pipe exists, since macOS has no `pipe2`. A child forked from
+/// another thread in that gap would inherit both ends, so a launcher must not spawn anything
+/// else while it launches a daemon.
+fn lifeline_pipe() -> Result<(OwnedFd, OwnedFd), ProcessError> {
+    use nix::fcntl::{fcntl, FcntlArg, FdFlag};
+
+    let failed = |e: nix::Error| ProcessError::LaunchDaemon(format!("creating lifeline: {}", e));
+
+    let (read_end, write_end) = nix::unistd::pipe().map_err(failed)?;
+    for end in [&read_end, &write_end] {
+        fcntl(end.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).map_err(failed)?;
+    }
+
+    Ok((read_end, write_end))
 }
 
 /// Handle to a launched daemon process.
@@ -96,6 +144,9 @@ impl DaemonLauncher {
 #[derive(Debug)]
 pub struct LaunchHandle {
     child: Child,
+
+    /// The write end of the daemon's lifeline. Held only to be closed when the handle drops.
+    _lifeline: Option<OwnedFd>,
 }
 
 impl LaunchHandle {
@@ -158,6 +209,49 @@ mod tests {
             .read_to_string(&mut contents)
             .unwrap();
         assert_eq!(contents.trim(), "hello from daemon");
+    }
+
+    /// A daemon launched with a lifeline reads end-of-file once its handle is dropped, and not
+    /// before. Catches a write end that leaks into the daemon, which would hold the pipe open.
+    #[test]
+    fn lifeline_reaches_end_of_file_when_the_handle_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("test-output.log");
+        let started = dir.path().join("started");
+        let finished = dir.path().join("finished");
+
+        let mut launcher = DaemonLauncher::new("/bin/sh", &log_path);
+        launcher.lifeline().args([
+            "-c".to_string(),
+            format!(
+                ": > '{}'; cat > /dev/null; : > '{}'",
+                started.display(),
+                finished.display()
+            ),
+        ]);
+
+        let mut handle = launcher.launch().unwrap();
+        wait_for(&started);
+
+        assert!(
+            handle.try_wait().unwrap().is_none(),
+            "the daemon read end-of-file while its launcher still held the handle"
+        );
+        assert!(!finished.exists());
+
+        drop(handle);
+        wait_for(&finished);
+    }
+
+    fn wait_for(path: &std::path::Path) {
+        for _ in 0..400 {
+            if path.exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        panic!("{} never appeared", path.display());
     }
 
     #[test]

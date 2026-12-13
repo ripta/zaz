@@ -259,9 +259,7 @@ fn stop_returns_zero_on_shutdown_acknowledgement() {
     let server = start_fake_server(
         &socket_path,
         ApiRequest::Shutdown,
-        ApiResponse::Ok {
-            message: Some("shutting down".to_string()),
-        },
+        ApiResponse::ok_with_message("shutting down"),
     );
 
     let socket = socket_path.to_str().unwrap();

@@ -30,4 +30,17 @@ impl SignalHandler {
     pub fn send_to_group(pgid: i32, sig: Signal) -> Result<(), nix::Error> {
         signal::kill(Pid::from_raw(-pgid), sig)
     }
+
+    /// Whether a process exists that this process could signal.
+    pub fn is_alive(pid: i32) -> bool {
+        signal::kill(Pid::from_raw(pid), None).is_ok()
+    }
+
+    /// Whether a process group still has a member this process could signal.
+    ///
+    /// A group whose only members are unreaped zombies counts as gone. macOS answers the probe
+    /// for such a group with EPERM, and Linux answers it with success until the leader is reaped.
+    pub fn group_is_alive(pgid: i32) -> bool {
+        signal::kill(Pid::from_raw(-pgid), None).is_ok()
+    }
 }

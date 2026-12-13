@@ -13,16 +13,22 @@ use zaz_config::{load_user_config, ConfigError, TuiStylePreference, UserConfig};
 use zaz_daemon::{
     discover_config_upward, resolve_target, resolve_workspace_socket, ApiRequest, ApiResponse,
     Client, ConfigOrigin, DaemonError, DaemonHost, DaemonState, DaemonTarget, Engine,
-    EngineCommand, EpochMillis, Server,
+    EngineCommand, EpochMillis, RunRecord, Server,
 };
 use zaz_mcp::McpError;
 use zaz_process::{CancelHandle, DaemonLauncher, LaunchHandle, TERMINATE_GRACE};
 
 mod env_view;
+mod lifeline;
+mod logfmt;
+mod signals;
 mod startup;
 mod status_view;
 mod supervisor;
 
+use lifeline::Lifeline;
+use logfmt::WithPid;
+use signals::{ShutdownSignal, ShutdownSignals};
 use startup::{
     check_daemon_availability, print_load_error, shut_down_spawned, wait_for_first_reply,
     wait_for_startup, wait_on_existing, DaemonAvailability, Existing, FirstReply, StartupOutcome,
@@ -68,10 +74,24 @@ fn init_tracing(
     is_tui_mode: bool,
     log_file: Option<&Path>,
 ) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    use std::io::IsTerminal;
     use tracing_subscriber::prelude::*;
 
     let filter = if debug { "debug,globset=info" } else { "info" };
     let env_filter = tracing_subscriber::EnvFilter::new(filter);
+
+    // A console that is not a terminal is a log file, usually the one every daemon shares. Lines
+    // there carry the pid and no color codes.
+    let console_is_terminal = std::io::stdout().is_terminal();
+    let console_color =
+        console_is_terminal && std::env::var_os("NO_COLOR").map_or(true, |v| v.is_empty());
+    let console_format = || {
+        WithPid::when(
+            !console_is_terminal,
+            tracing_subscriber::fmt::format().with_target(false),
+        )
+    };
+    let file_format = || WithPid::when(true, tracing_subscriber::fmt::format());
 
     match (is_tui_mode, log_file) {
         // TUI mode with file logging: log to file only
@@ -83,9 +103,10 @@ fn init_tracing(
                 .expect("Failed to open log file");
             let (non_blocking, guard) = tracing_appender::non_blocking(file);
             tracing_subscriber::fmt()
+                .with_ansi(false)
+                .event_format(file_format())
                 .with_env_filter(env_filter)
                 .with_writer(non_blocking)
-                .with_ansi(false)
                 .init();
             Some(guard)
         }
@@ -99,10 +120,13 @@ fn init_tracing(
             let (non_blocking, guard) = tracing_appender::non_blocking(file);
 
             let file_layer = tracing_subscriber::fmt::layer()
+                .event_format(file_format())
                 .with_writer(non_blocking)
                 .with_ansi(false);
 
-            let console_layer = tracing_subscriber::fmt::layer().with_target(false);
+            let console_layer = tracing_subscriber::fmt::layer()
+                .event_format(console_format())
+                .with_ansi(console_color);
 
             tracing_subscriber::registry()
                 .with(env_filter)
@@ -114,8 +138,9 @@ fn init_tracing(
         // Non-TUI mode without file logging: console only
         (false, None) => {
             tracing_subscriber::fmt()
+                .with_ansi(console_color)
+                .event_format(console_format())
                 .with_env_filter(env_filter)
-                .with_target(false)
                 .init();
             None
         }
@@ -397,14 +422,16 @@ async fn main() {
     let exit_code = match try_main().await {
         Ok(()) => 0,
         Err(err) if err.downcast_ref::<StatusNotRunning>().is_some() => 3,
-        Err(err) if err.downcast_ref::<Interrupted>().is_some() => {
-            eprintln!("interrupted");
-            130
-        }
-        Err(err) => {
-            report_error(&err);
-            1
-        }
+        Err(err) => match err.downcast_ref::<Interrupted>() {
+            Some(Interrupted(signal)) => {
+                eprintln!("{err}");
+                signal.exit_code()
+            }
+            None => {
+                report_error(&err);
+                1
+            }
+        },
     };
 
     if exit_code != 0 {
@@ -514,13 +541,22 @@ async fn try_main() -> Result<()> {
             let config_path = find_config(&config, &current_dir)?;
             run_tasks(&config_path).await
         }
-        Some(Commands::Daemon { quiet }) => {
+        Some(Commands::Daemon {
+            quiet,
+            exit_when_stdin_closes,
+        }) => {
             prepare_log_files(&explicit_log_paths)?;
             _log_guard = init_tracing(cli.debug, false, cli.log_file.as_deref());
             let config = at_most_one_config(&cli.config)?;
             let config_path = find_config(&config, &current_dir)?;
             let target = resolve_command_target(&config, cli.socket.clone(), &current_dir)?;
-            run_daemon(&config_path, target.socket(), quiet).await
+            let lifeline = if exit_when_stdin_closes {
+                Lifeline::watch_stdin()?
+            } else {
+                Lifeline::none()
+            };
+
+            run_daemon(&config_path, target.socket(), quiet, lifeline).await
         }
         Some(Commands::Start) => {
             let daemon_log_file =
@@ -854,7 +890,7 @@ async fn connect_or_no_daemon(target: &DaemonTarget) -> Result<Client> {
 /// other shape. `default_ok` is used when `ApiResponse::Ok` carries no message.
 fn handle_daemon_response(response: ApiResponse, verb: &str, default_ok: &str) -> Result<()> {
     match response {
-        ApiResponse::Ok { message } => {
+        ApiResponse::Ok { message, .. } => {
             println!("{}", message.unwrap_or_else(|| default_ok.to_string()));
             Ok(())
         }
@@ -945,41 +981,52 @@ fn log_first_reply(socket_path: &Path, state: &DaemonState) {
     }
 }
 
-/// `zaz task` was stopped by Ctrl+C. The process exits 130, as a shell reports a SIGINT death.
+/// `zaz task` was stopped by a shutdown signal. The process exits with the code a shell reports
+/// for a death by that signal, which is 130 for Ctrl+C.
 #[derive(Debug)]
-struct Interrupted;
+struct Interrupted(ShutdownSignal);
 
 impl fmt::Display for Interrupted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("interrupted")
+        match self.0 {
+            ShutdownSignal::Interrupt => f.write_str("interrupted"),
+            signal => write!(f, "interrupted by {signal}"),
+        }
     }
 }
 
 impl std::error::Error for Interrupted {}
 
-/// Shut the engine down, giving up when another Ctrl+C arrives. Returns whether it gave up.
+/// Shut the engine down, giving up when another shutdown signal arrives. Returns the signal it
+/// gave up on.
 async fn shutdown_or_interrupt(
     engine: &mut Engine,
-    sigint: &mut tokio::signal::unix::Signal,
-) -> Result<bool, DaemonError> {
+    signals: &mut ShutdownSignals,
+) -> Result<Option<ShutdownSignal>, DaemonError> {
     tokio::select! {
-        result = engine.shutdown() => result.map(|()| false),
-        _ = sigint.recv() => Ok(true),
+        result = engine.shutdown() => result.map(|()| None),
+        signal = signals.recv() => Ok(Some(signal)),
     }
 }
 
 /// Run the task commands once and exit.
 ///
-/// Ctrl+C is handled for the whole run. A tokio SIGINT handler never restores the default
-/// disposition, and a terminal's SIGINT reaches neither a command's nor a task's process group,
-/// since each runs in its own. During evaluation the evaluation's group is signalled. During tasks
-/// the tasks' groups are. Either way the run then ends with [`Interrupted`].
+/// Ctrl+C, SIGTERM, and SIGHUP are handled for the whole run. A tokio signal handler never
+/// restores the default disposition, and a terminal's SIGINT reaches neither a command's nor a
+/// task's process group, since each runs in its own. During evaluation the evaluation's group is
+/// signalled. During tasks the tasks' groups are. Either way the run then ends with
+/// [`Interrupted`].
 async fn run_tasks(config_path: &Path) -> Result<()> {
-    use tokio::signal::unix::{signal, SignalKind};
+    logfmt::install_panic_hook();
+    tracing::info!(
+        pid = std::process::id(),
+        parent_pid = std::os::unix::process::parent_id(),
+        version = env!("CARGO_PKG_VERSION"),
+        config = %config_path.display(),
+        "running task commands"
+    );
 
-    tracing::info!(config = %config_path.display(), "running task commands");
-
-    let mut sigint = signal(SignalKind::interrupt())?;
+    let mut signals = ShutdownSignals::install()?;
     let cancel = CancelHandle::new();
 
     let load = Engine::load_task_only(config_path, cancel.clone());
@@ -987,12 +1034,12 @@ async fn run_tasks(config_path: &Path) -> Result<()> {
 
     let mut engine = tokio::select! {
         loaded = &mut load => loaded?,
-        _ = sigint.recv() => {
+        signal = signals.recv() => {
             cancel.cancel();
             let unwind = TERMINATE_GRACE + Duration::from_secs(1);
             let _ = tokio::time::timeout(unwind, &mut load).await;
 
-            return Err(Interrupted.into());
+            return Err(Interrupted(signal).into());
         }
     };
 
@@ -1002,32 +1049,36 @@ async fn run_tasks(config_path: &Path) -> Result<()> {
         outcome = async {
             engine.startup().await?;
             Ok::<bool, DaemonError>(engine.wait_for_tasks().await)
-        } => Some(outcome?),
-        _ = sigint.recv() => None,
+        } => Ok(outcome?),
+        signal = signals.recv() => Err(signal),
     };
 
-    let Some(success) = outcome else {
-        task_groups.terminate();
+    let success = match outcome {
+        Ok(success) => success,
+        Err(signal) => {
+            tracing::info!(%signal, "received shutdown signal");
+            task_groups.terminate();
 
-        if tokio::time::timeout(TERMINATE_GRACE, engine.wait_for_tasks())
-            .await
-            .is_err()
-        {
-            task_groups.kill();
-            let _ = tokio::time::timeout(Duration::from_secs(1), engine.wait_for_tasks()).await;
+            if tokio::time::timeout(TERMINATE_GRACE, engine.wait_for_tasks())
+                .await
+                .is_err()
+            {
+                task_groups.kill();
+                let _ = tokio::time::timeout(Duration::from_secs(1), engine.wait_for_tasks()).await;
+            }
+
+            let _ = shutdown_or_interrupt(&mut engine, &mut signals).await;
+
+            return Err(Interrupted(signal).into());
         }
-
-        let _ = shutdown_or_interrupt(&mut engine, &mut sigint).await;
-
-        return Err(Interrupted.into());
     };
 
     // Shutdown still performs normal cleanup, even though task-only mode never starts daemons.
-    // The SIGINT handler is still installed, so a second Ctrl+C has to end the wait itself.
-    if shutdown_or_interrupt(&mut engine, &mut sigint).await? {
+    // The signal handlers are still installed, so a second signal has to end the wait itself.
+    if let Some(signal) = shutdown_or_interrupt(&mut engine, &mut signals).await? {
         task_groups.kill();
 
-        return Err(Interrupted.into());
+        return Err(Interrupted(signal).into());
     }
 
     if !success {
@@ -1038,7 +1089,12 @@ async fn run_tasks(config_path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn run_daemon(config_path: &Path, socket_path: &Path, quiet: bool) -> Result<()> {
+async fn run_daemon(
+    config_path: &Path,
+    socket_path: &Path,
+    quiet: bool,
+    mut lifeline: Lifeline,
+) -> Result<()> {
     // Check if a daemon is already running by trying to connect and send a request
     let check_timeout = Duration::from_secs(1);
     match tokio::time::timeout(check_timeout, Client::connect(socket_path)).await {
@@ -1067,7 +1123,20 @@ async fn run_daemon(config_path: &Path, socket_path: &Path, quiet: bool) -> Resu
         }
     }
 
-    tracing::info!(config = %config_path.display(), "starting daemon");
+    logfmt::install_panic_hook();
+    tracing::info!(
+        pid = std::process::id(),
+        parent_pid = std::os::unix::process::parent_id(),
+        version = env!("CARGO_PKG_VERSION"),
+        config = %config_path.display(),
+        socket = %socket_path.display(),
+        supervised = lifeline.is_watched(),
+        "starting daemon"
+    );
+
+    // Installed before anything is spawned, so a signal during the first load is held until the
+    // loop below reads it.
+    let mut signals = ShutdownSignals::install()?;
 
     // The daemon binds knowing only its config path. The config loads and evaluates off the loop,
     // so launchers get a `Starting` reply however long that takes, and a config that fails to load
@@ -1084,15 +1153,26 @@ async fn run_daemon(config_path: &Path, socket_path: &Path, quiet: bool) -> Resu
         }
     });
 
+    // The socket is this daemon's from here, so the record kept for it belongs to a run that is
+    // over. A record is only ever left by a run that did not end cleanly.
+    let run_record = RunRecord::path_for_socket(socket_path);
+    if let Some(previous) = RunRecord::take(&run_record) {
+        previous.report();
+    }
+    host.record_run_at(run_record);
+
     host.begin_first_load();
 
     tracing::info!("watching for file changes...");
-    let mut shutdown_requested = false;
     loop {
         tokio::select! {
-            // Handle Ctrl+C
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!("received shutdown signal");
+            signal = signals.recv() => {
+                tracing::info!(%signal, "shutting down: received a signal");
+                break;
+            }
+
+            _ = lifeline.closed() => {
+                tracing::warn!("shutting down: the supervisor that launched this daemon is gone");
                 break;
             }
 
@@ -1108,7 +1188,7 @@ async fn run_daemon(config_path: &Path, socket_path: &Path, quiet: bool) -> Resu
 
             // Tear down once a Shutdown response has been written to its client
             _ = shutdown_rx.recv() => {
-                shutdown_requested = true;
+                tracing::info!("shutting down: a client asked over the socket");
                 break;
             }
 
@@ -1124,9 +1204,7 @@ async fn run_daemon(config_path: &Path, socket_path: &Path, quiet: bool) -> Resu
     server_handle.abort();
     host.shutdown().await?;
 
-    if shutdown_requested {
-        tracing::info!("shutdown complete");
-    }
+    tracing::info!("shutdown complete");
 
     Ok(())
 }
@@ -1369,10 +1447,9 @@ async fn start_supervisor_command(
             daemon_output_log.display()
         ),
         StartupOutcome::Hung => {
-            // NOTE: this stops the wedged supervisor process, but any member
-            // daemons it already spawned are not reaped here. Graceful cleanup
-            // would need the supervisor's own detach_all, which is unreachable
-            // while it does not answer.
+            // NOTE: nothing reaps the member daemons the wedged supervisor already spawned.
+            // Each one shuts itself down once the supervisor is gone, since the kill closes the
+            // pipe it watches.
             let _ = handle.kill();
             bail!(
                 "supervisor did not become ready: it stopped answering for {}s; see {} for details",
@@ -1915,6 +1992,26 @@ pub(crate) fn start_daemon_via_launcher(
     Ok(launcher.launch()?)
 }
 
+/// Launch a daemon that lives only as long as the returned handle's owner does.
+///
+/// The daemon shuts itself down once the handle is dropped or this process exits, however it
+/// exits. A workspace supervisor launches its members this way, so a supervisor that is killed
+/// outright does not leave them running.
+pub(crate) fn start_owned_daemon_via_launcher(
+    config_path: &Path,
+    socket_path: &Path,
+    debug: bool,
+    output_log: &Path,
+) -> Result<LaunchHandle> {
+    let exe = resolve_autostart_executable()?;
+    let mut args = build_daemon_args(config_path, socket_path, debug, None)?;
+    args.push(OsString::from("--exit-when-stdin-closes"));
+
+    let mut launcher = DaemonLauncher::new(exe, output_log);
+    launcher.lifeline().args(args);
+    Ok(launcher.launch()?)
+}
+
 async fn run_tui(
     config_path: &Path,
     target: &DaemonTarget,
@@ -2302,13 +2399,7 @@ mod tests {
 
     #[test]
     fn handle_daemon_response_ok_prints_message_and_succeeds() {
-        let result = handle_daemon_response(
-            ApiResponse::Ok {
-                message: Some("done".into()),
-            },
-            "restart",
-            "OK",
-        );
+        let result = handle_daemon_response(ApiResponse::ok_with_message("done"), "restart", "OK");
         assert!(result.is_ok());
     }
 

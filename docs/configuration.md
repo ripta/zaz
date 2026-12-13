@@ -216,6 +216,7 @@ deprecated aliases for backwards compatibility. New configs should use
 | `kill_command` | string | unset | Force kills the service instead of sending SIGKILL once `stop_timeout` elapses. |
 | `signal` | enum | `SIGTERM` | Signal sent on restart. See [`Signal`](#signal). |
 | `stop_timeout` | duration | `10s` | How long to wait for an exit after the stop before force killing. Also bounds `stop_command` itself. |
+| `kill_timeout` | duration | `10s` | How long `kill_command` gets to end the service before SIGKILL takes over. Requires `kill_command`. |
 | `ready_poll_interval` | duration | `100ms` | How long to wait between `ready_check` runs. Requires `ready_check`; must be non-zero. |
 | `ready_timeout` | duration | `30s` | How long `ready_check` may keep failing before the service is treated as failed to start. Requires `ready_check`. |
 | `no_pty` | bool | `false` | Disable PTY allocation. PTY is on by default so tools like `tailwind --watch` work. |
@@ -269,6 +270,13 @@ A stop then proceeds in a fixed order:
    first, so it cannot outlive the stop it was supposed to perform.
 4. Then the force kill: `kill_command` if set, otherwise SIGKILL to the
    service's process group.
+5. A `kill_command` starts `kill_timeout`. Nothing further happens if the
+   service exits inside it. When that window closes, a `kill_command`
+   process still running is killed, and SIGKILL goes to the service's
+   process group.
+
+A daemon shutdown waits through those steps for every service, so it exits
+only once each `kill_command` has finished or run out of time.
 
 Every hook is best-effort and never blocks the lifecycle step it belongs
 to. A nonzero exit is reported and the start or stop proceeds anyway.
@@ -704,7 +712,7 @@ is `SIGTERM`.
 
 ## Duration parsing
 
-Duration-typed fields (`debounce`, `delay`, `stop_timeout`,
+Duration-typed fields (`debounce`, `delay`, `stop_timeout`, `kill_timeout`,
 `ready_poll_interval`, `ready_timeout`, `env_command_timeout`) accept three input forms:
 
 - A human-readable string parsed by [`humantime`](https://docs.rs/humantime):
@@ -743,6 +751,7 @@ human message.
 | Duplicate service name | `group '{g}': duplicate service name '{n}'` |
 | File-context built-in in a service command field | `group '{g}': service '{n}' {field} references ${b}, ...` |
 | Conflicting stop mechanism | `group '{g}': service '{n}' sets both signal and stop_command` |
+| Kill timeout without a kill command | `group '{g}': service '{n}' sets kill_timeout without a kill_command` |
 | Readiness tuning without a check | `group '{g}': service '{n}' sets {field} without a ready_check` |
 | Zero readiness poll interval | `group '{g}': service '{n}' has a zero ready_poll_interval` |
 | `env_command_timeout` with no `env_command` | `settings: env_command_timeout is set but no env_command exists to time` |
@@ -758,6 +767,9 @@ service carrying more than one command string points at the right one.
 
 `stop_command` replaces the restart signal outright, so a service setting both
 it and `signal` is rejected rather than having its signal silently ignored.
+
+`kill_timeout` only ever applies to a `kill_command`, so one set alone is
+rejected rather than accepted and ignored.
 
 `ready_poll_interval` and `ready_timeout` only ever apply to a `ready_check`,
 so either one set alone is rejected rather than accepted and ignored. A zero

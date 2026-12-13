@@ -16,13 +16,13 @@ mod task;
 pub use ansi::strip_ansi;
 pub use capture::{capture, CancelHandle, CaptureError, CaptureSpec, Captured, TERMINATE_GRACE};
 pub use error::ProcessError;
-pub use executor::{CommandOutput, Executor, OutputLine, StreamingRun};
+pub use executor::{CommandOutput, Executor, OutputLine, SpawnHook, StreamingRun};
 pub use groups::{GroupGuard, GroupRegistry};
 pub use launcher::{DaemonLauncher, LaunchHandle};
 pub use pty::ManagedChild;
 pub use service::{
-    HookRun, KillAction, ReadyPoll, ReadyProbeRun, Service, ServiceExitInfo, ServiceState,
-    StopEscalation,
+    ExpiredDeadline, HookRun, KillAction, ReadyPoll, ReadyProbeRun, Service, ServiceExitInfo,
+    ServiceState, StopEscalation,
 };
 pub use signal::SignalHandler;
 pub use task::TaskRunner;

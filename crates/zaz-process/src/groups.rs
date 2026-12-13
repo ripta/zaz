@@ -43,6 +43,11 @@ impl GroupRegistry {
         lock(&self.groups).is_empty()
     }
 
+    /// The recorded groups, in no particular order.
+    pub fn pgids(&self) -> Vec<u32> {
+        lock(&self.groups).iter().copied().collect()
+    }
+
     /// Send SIGTERM to every recorded group.
     pub fn terminate(&self) {
         self.signal(Signal::SIGTERM);
