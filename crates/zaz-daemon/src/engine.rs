@@ -517,6 +517,91 @@ async fn handle_escalation(
     }
 }
 
+/// How often a stop in progress is polled.
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Wait for stopped services to exit, each on its own deadline, force killing the ones that
+/// outlive it. `only` limits the wait to the named groups. `stopping` holds the services
+/// that were running when their stop began, as group and service name, so each one's exit
+/// is logged once.
+///
+/// A stop hook that outlives its service is waited on too, so its output lands before the
+/// caller lets go of the service. A kill hook is waited on until its kill timeout, since it
+/// is what ends the service. The loop terminates because every service either exits, is
+/// still inside a window, or escalates past each of its two deadlines once and clears it. A
+/// hook left over from an earlier stop is dropped at its own deadline the same way.
+///
+/// The deadlines are state on each service. A caller cancelled mid-wait leaves them armed
+/// for whoever polls the services next.
+async fn wait_for_stops(
+    groups: &mut IndexMap<String, ManagedGroup>,
+    only: Option<&[String]>,
+    mut stopping: HashSet<(String, String)>,
+    stop_began: Instant,
+    expander: &zaz_vars::Expander<'_>,
+    log_tx: &mpsc::Sender<LogLine>,
+) {
+    loop {
+        let now = Instant::now();
+        let mut waiting = false;
+
+        for (group_name, group) in groups.iter_mut() {
+            if only.is_some_and(|names| !names.contains(group_name)) {
+                continue;
+            }
+
+            for service in &mut group.services {
+                let running = service.is_running();
+                let key = (group_name.clone(), service.name().to_string());
+
+                if !running && stopping.remove(&key) {
+                    tracing::info!(
+                        service = %service.name(),
+                        group = %group_name,
+                        elapsed_ms = stop_began.elapsed().as_millis() as u64,
+                        "service stopped"
+                    );
+                }
+
+                if !running && !service.has_running_hook() {
+                    continue;
+                }
+
+                if let Some(escalation) = service.enforce_hook_deadline(now) {
+                    handle_escalation(service, group_name, escalation, expander, log_tx).await;
+                }
+
+                if let Some(escalation) = service.enforce_stop_deadline(now) {
+                    if running && escalation.expired == ExpiredDeadline::Stop {
+                        tracing::warn!(
+                            service = %service.name(),
+                            group = %group_name,
+                            pid = service.pid(),
+                            elapsed_ms = stop_began.elapsed().as_millis() as u64,
+                            "service outlived its stop timeout; killing it"
+                        );
+                        stopping.remove(&key);
+                    }
+
+                    handle_escalation(service, group_name, escalation, expander, log_tx).await;
+                }
+
+                // Checked after an escalation too: handing the kill to a kill hook arms
+                // the hook's own deadline, and the loop must stay for it.
+                if service.has_stop_deadline() {
+                    waiting = true;
+                }
+            }
+        }
+
+        if !waiting {
+            break;
+        }
+
+        tokio::time::sleep(STOP_POLL_INTERVAL).await;
+    }
+}
+
 /// Send the signal that stands in for an absent or unusable `stop_command`.
 fn signal_service(service: &mut Service, fallback: StopFallback) -> Result<(), ProcessError> {
     match fallback {
@@ -2764,8 +2849,6 @@ impl Engine {
     /// A task still running is sent SIGTERM alongside the services, and SIGKILL once
     /// [`TERMINATE_GRACE`] has passed.
     pub async fn shutdown(&mut self) -> Result<(), DaemonError> {
-        const POLL_INTERVAL: Duration = Duration::from_millis(100);
-
         tracing::info!("shutting down");
         self.state.status = DaemonStatus::Stopping;
 
@@ -2821,69 +2904,15 @@ impl Engine {
             }
         }
 
-        // Wait for services to exit, each on its own deadline. A stop hook that outlives its
-        // service is waited on too, so its output lands before the daemon goes away. A kill
-        // hook is waited on until its kill timeout, since it is what ends the service. The
-        // loop terminates because every service either exits, is still inside a window, or
-        // escalates past each of its two deadlines once and clears it. A hook left over from
-        // an earlier stop is dropped at its own deadline the same way.
-        loop {
-            let now = std::time::Instant::now();
-            let mut waiting = false;
-
-            for (group_name, group) in self.groups.iter_mut() {
-                for service in &mut group.services {
-                    let running = service.is_running();
-                    let key = (group_name.clone(), service.name().to_string());
-
-                    if !running && stopping.remove(&key) {
-                        tracing::info!(
-                            service = %service.name(),
-                            group = %group_name,
-                            elapsed_ms = stop_began.elapsed().as_millis() as u64,
-                            "service stopped"
-                        );
-                    }
-
-                    if !running && !service.has_running_hook() {
-                        continue;
-                    }
-
-                    if let Some(escalation) = service.enforce_hook_deadline(now) {
-                        handle_escalation(service, group_name, escalation, &expander, &log_tx)
-                            .await;
-                    }
-
-                    if let Some(escalation) = service.enforce_stop_deadline(now) {
-                        if running && escalation.expired == ExpiredDeadline::Stop {
-                            tracing::warn!(
-                                service = %service.name(),
-                                group = %group_name,
-                                pid = service.pid(),
-                                elapsed_ms = stop_began.elapsed().as_millis() as u64,
-                                "service outlived its stop timeout; killing it"
-                            );
-                            stopping.remove(&key);
-                        }
-
-                        handle_escalation(service, group_name, escalation, &expander, &log_tx)
-                            .await;
-                    }
-
-                    // Checked after an escalation too: handing the kill to a kill hook arms
-                    // the hook's own deadline, and the loop must stay for it.
-                    if service.has_stop_deadline() {
-                        waiting = true;
-                    }
-                }
-            }
-
-            if !waiting {
-                break;
-            }
-
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
+        wait_for_stops(
+            &mut self.groups,
+            None,
+            stopping,
+            stop_began,
+            &expander,
+            &log_tx,
+        )
+        .await;
 
         self.wait_for_task_groups(task_deadline).await;
         self.close_run_record().await;
@@ -3117,9 +3146,8 @@ impl Engine {
         let expander = zaz_vars::Expander::new(&var_context);
         let log_tx = self.log_store.sender();
 
-        // 2. Stop services in removed groups, then in modified groups (they'll be restarted).
-        // A stop hook outlives the group it belongs to: it runs detached, so rebuilding the
-        // group below drops the service without cutting the hook short.
+        // 2. Stop services in removed groups, then in modified groups (they'll be restarted),
+        // and see every one of those stops through before the groups are dropped.
         let stopping: Vec<String> = diff
             .removed
             .iter()
@@ -3127,9 +3155,16 @@ impl Engine {
             .cloned()
             .collect();
 
+        let stop_began = Instant::now();
+        let mut stopping_services: HashSet<(String, String)> = HashSet::new();
+
         for group_name in &stopping {
             if let Some(group) = self.groups.get_mut(group_name) {
                 for (idx, service) in group.services.iter_mut().enumerate() {
+                    if service.is_running() {
+                        stopping_services.insert((group_name.clone(), service.name().to_string()));
+                    }
+
                     if let Err(e) = stop_service(
                         service,
                         group_name,
@@ -3147,8 +3182,8 @@ impl Engine {
                         );
                     }
 
-                    // The stop step stamps the finish because nothing watches the old child once
-                    // `commit_groups` drops the group.
+                    // The stop step stamps the finish because `commit_groups` drops the group
+                    // before `check_services` could record the exit.
                     //
                     // A service that still holds a pid has an exit nobody has observed. Its exit
                     // code and duration are unknown, and a stale pair from an earlier run must
@@ -3163,6 +3198,25 @@ impl Engine {
                 }
             }
         }
+
+        // A dropped service leaves its child running, and nothing polls it again. So a
+        // service that ignores its stop has to be force killed here, while its deadlines and
+        // its `kill_command` still have an owner. Waiting also keeps a rebuilt group's new
+        // services from starting beside the old ones, where a `kill_command` that names its
+        // target could hit the replacement.
+        //
+        // The running config is still in place, so a shutdown that cuts this short finds the
+        // same services and stops them itself.
+        wait_for_stops(
+            &mut self.groups,
+            Some(&stopping),
+            stopping_services,
+            stop_began,
+            &expander,
+            &log_tx,
+        )
+        .await;
+        self.reap_stopped(&stopping).await;
 
         // 3. Apply the new configuration. Nothing past this point can fail.
         self.config = new_config;
@@ -3242,6 +3296,49 @@ impl Engine {
             added: diff.added,
             removed: diff.removed,
             modified: diff.modified,
+        }
+    }
+
+    /// Give the services of `groups` that were just force killed a moment to die.
+    ///
+    /// SIGKILL is not instant, and the stop's deadlines are already spent by the time it is
+    /// sent. A service still running after [`KILL_GRACE`] could not be killed. It is reported
+    /// and left, since waiting longer would hold the reload for good.
+    async fn reap_stopped(&mut self, groups: &[String]) {
+        const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+        let settle_by = Instant::now() + KILL_GRACE;
+
+        loop {
+            let mut running = Vec::new();
+
+            for group_name in groups {
+                if let Some(group) = self.groups.get_mut(group_name) {
+                    for service in &mut group.services {
+                        if service.is_running() {
+                            running.push((group_name.clone(), service.name().to_string()));
+                        }
+                    }
+                }
+            }
+
+            if running.is_empty() {
+                return;
+            }
+
+            if Instant::now() >= settle_by {
+                for (group, service) in running {
+                    tracing::warn!(
+                        service = %service,
+                        group = %group,
+                        "service outlived its force kill and is left running"
+                    );
+                }
+
+                return;
+            }
+
+            tokio::time::sleep(POLL_INTERVAL).await;
         }
     }
 
@@ -8072,6 +8169,103 @@ stop_timeout = "{timeout}"
         assert!(
             restarted_alive,
             "killing the old hook must leave the restarted service alone"
+        );
+    }
+
+    fn recorded_pgid(pid_path: &Path) -> i32 {
+        std::fs::read_to_string(pid_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    /// A reload that removes a group sees its services through their stop, force kill
+    /// included. Catches a reload that drops a service still ignoring its stop signal, which
+    /// leaves it running with nothing left to enforce its stop timeout.
+    #[tokio::test]
+    async fn test_reload_force_kills_a_removed_service_that_ignores_its_stop() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let paths = hook_paths(temp_dir.path());
+
+        write_stop_hook_config(&paths, "200ms", true, "");
+
+        let mut engine = stubborn_engine(&paths.config);
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+        wait_until_trapping(&paths.ready).await;
+        let removed = recorded_pgid(&paths.pid);
+
+        std::fs::write(
+            &paths.config,
+            r#"
+[[group]]
+name = "other"
+patterns = ["*.never-matches"]
+
+[[group.task]]
+name = "noop"
+command = "true"
+"#,
+        )
+        .unwrap();
+
+        let result = engine.reload_config().await;
+        let alive_after_reload = zaz_process::SignalHandler::group_is_alive(removed);
+        engine.shutdown().await.unwrap();
+
+        assert!(
+            matches!(result, ReloadResult::Success { .. }),
+            "the reload failed: {result:?}"
+        );
+        assert!(
+            !alive_after_reload,
+            "the reload dropped service group {removed} while it was still running"
+        );
+    }
+
+    /// A reload that rebuilds a group ends the old service before it starts the new one.
+    /// Catches the replacement starting beside an old instance that ignored its stop signal.
+    #[tokio::test]
+    async fn test_reload_ends_a_modified_service_before_starting_its_replacement() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let paths = hook_paths(temp_dir.path());
+
+        write_stop_hook_config(&paths, "200ms", true, "");
+
+        let mut engine = stubborn_engine(&paths.config);
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+        wait_until_trapping(&paths.ready).await;
+        let old = recorded_pgid(&paths.pid);
+
+        write_stop_hook_config(&paths, "250ms", true, "");
+
+        let result = engine.reload_config().await;
+        let old_alive_after_reload = zaz_process::SignalHandler::group_is_alive(old);
+
+        let trace = pump_until_trace(&mut engine, &paths.trace, 2).await;
+        let logs = service_logs(&mut engine);
+        engine.shutdown().await.unwrap();
+
+        assert!(
+            matches!(result, ReloadResult::Success { .. }),
+            "the reload failed: {result:?}"
+        );
+        assert!(
+            !old_alive_after_reload,
+            "the reload started a replacement while service group {old} was still running"
+        );
+        assert_eq!(trace, ["start", "start"], "the replacement never started");
+        assert!(
+            logs.iter()
+                .any(|line| line == "stop timeout expired after 0.20s; sent SIGKILL"),
+            "nothing reported the force kill: {:?}",
+            logs
         );
     }
 
