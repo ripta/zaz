@@ -275,6 +275,11 @@ A stop then proceeds in a fixed order:
    process still running is killed, and SIGKILL goes to the service's
    process group.
 
+A hook may end its service and keep running. It is still killed when the
+window it started under closes: `stop_timeout` for a `stop_command`, and
+`kill_timeout` for a `kill_command`. A restart does not wait for it, so the
+service may already be running again by then. Only the hook is killed.
+
 A daemon shutdown waits through those steps for every service, so it exits
 only once each `kill_command` has finished or run out of time.
 

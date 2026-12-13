@@ -2555,6 +2555,13 @@ impl Engine {
         let now = Instant::now();
         for (group_name, group) in self.groups.iter_mut() {
             for (idx, service) in group.services.iter_mut().enumerate() {
+                // Ahead of everything else, so a pending restart does not put the hook's
+                // deadline out of reach. The hook's service is gone by now, and may be
+                // waiting to start again.
+                if let Some(escalation) = service.enforce_hook_deadline(now) {
+                    handle_escalation(service, group_name, escalation, &expander, &log_tx).await;
+                }
+
                 // First, check if there's a pending restart that's ready
                 if let Some(restart_at) = group.pending_restarts[idx] {
                     if now >= restart_at {
@@ -2818,7 +2825,8 @@ impl Engine {
         // service is waited on too, so its output lands before the daemon goes away. A kill
         // hook is waited on until its kill timeout, since it is what ends the service. The
         // loop terminates because every service either exits, is still inside a window, or
-        // escalates past each of its two deadlines once and clears it.
+        // escalates past each of its two deadlines once and clears it. A hook left over from
+        // an earlier stop is dropped at its own deadline the same way.
         loop {
             let now = std::time::Instant::now();
             let mut waiting = false;
@@ -2839,6 +2847,11 @@ impl Engine {
 
                     if !running && !service.has_running_hook() {
                         continue;
+                    }
+
+                    if let Some(escalation) = service.enforce_hook_deadline(now) {
+                        handle_escalation(service, group_name, escalation, &expander, &log_tx)
+                            .await;
                     }
 
                     if let Some(escalation) = service.enforce_stop_deadline(now) {
@@ -7906,6 +7919,82 @@ stop_timeout = "{timeout}"
             elapsed < Duration::from_secs(10),
             "shutdown waited out the stop timeout instead of the hook's own exit, taking {:?}",
             elapsed
+        );
+    }
+
+    /// A stop hook that ends its service and then hangs is killed once the stop timeout
+    /// passes, while the restart it belongs to goes ahead. Catches a hook left running for
+    /// good because the service's exit disarmed the only deadline that reached it.
+    ///
+    /// It cannot show the bound surviving a later stop of the same service. The service's
+    /// own tests cover that.
+    #[tokio::test]
+    async fn test_a_stop_hook_outliving_its_service_on_a_restart_is_killed() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let paths = hook_paths(temp_dir.path());
+
+        write_stop_hook_config(
+            &paths,
+            "300ms",
+            true,
+            &format!(
+                "stop_command = \"kill -KILL $(cat '{pid}'); sleep 30\"",
+                pid = paths.pid.display(),
+            ),
+        );
+
+        let mut engine = Engine::new(&paths.config).unwrap();
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+        wait_until_trapping(&paths.ready).await;
+
+        engine.restart_process("hooked", "hooked").await.unwrap();
+
+        let mut logs = Vec::new();
+        for _ in 0..120 {
+            engine.check_services().await.unwrap();
+            logs = service_logs(&mut engine);
+
+            let restarted = read_trace(&paths.trace).len() >= 2;
+            let hook_ended = logs.iter().any(|line| line.starts_with("stop failed"));
+            if restarted && hook_ended {
+                break;
+            }
+
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let restarted_pid: i32 = std::fs::read_to_string(&paths.pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let restarted_alive = zaz_process::SignalHandler::group_is_alive(restarted_pid);
+        let trace = read_trace(&paths.trace);
+        engine.shutdown().await.unwrap();
+
+        assert_eq!(
+            trace,
+            ["start", "start"],
+            "the restart must not wait for the hook, nor run twice"
+        );
+        assert!(
+            logs.iter().any(|line| line
+                == "stop timeout expired after 0.30s; killed the lifecycle hook still running"),
+            "nothing killed the hook that outlived its service: {:?}",
+            logs
+        );
+        assert!(
+            logs.iter()
+                .any(|line| line == "stop failed: process was killed by a signal"),
+            "the hung hook never ended: {:?}",
+            logs
+        );
+        assert!(
+            restarted_alive,
+            "killing the old hook must leave the restarted service alone"
         );
     }
 
