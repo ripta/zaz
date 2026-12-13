@@ -260,7 +260,10 @@ fn a_command_past_its_timeout_has_its_own_code() {
 
 #[test]
 fn a_descendant_holding_the_pipe_is_a_held_pipe_not_a_timeout() {
-    let project = Project::new(&config_with_command("env_command_timeout = \"500ms\""));
+    // The deadline covers spawn, and a held pipe is reported only when the stub exited before it.
+    // Under the parallel load of this file, a stub can take over 500 ms to reach its exit, which
+    // turns the held pipe into a timeout. The deadline must still pass, so the test waits it out.
+    let project = Project::new(&config_with_command("env_command_timeout = \"3s\""));
     let pid_file = project.path().join("helper.pid");
     project.stub(
         "stub",
@@ -269,11 +272,12 @@ fn a_descendant_holding_the_pipe_is_a_held_pipe_not_a_timeout() {
 
     let output = project.zaz_task(&[]);
     let stderr = stderr_string(&output);
-    let pid = wait_for_file(&pid_file, Duration::from_secs(5));
 
     assert_ne!(output.status.code(), Some(0));
     assert!(stderr.contains("env_command_held_pipe"), "{stderr}");
     assert!(stderr.contains("/dev/null"), "{stderr}");
+
+    let pid = wait_for_file(&pid_file, Duration::from_secs(5));
     assert_dies(&pid);
 }
 
