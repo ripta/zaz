@@ -566,7 +566,9 @@ mod tests {
         let pid_file = dir.path().join("helper.pid");
         let command = format!("{helper} & echo $! > {}; echo '{{}}'", pid_file.display());
 
-        let error = run(&command, Duration::from_millis(400)).unwrap_err();
+        // The leader must exit before the deadline for the error to be a held pipe, and the
+        // deadline covers spawn. A loaded machine can delay that exit past a short deadline.
+        let error = run(&command, Duration::from_secs(2)).unwrap_err();
         let pid = std::fs::read_to_string(&pid_file)
             .unwrap()
             .trim()
