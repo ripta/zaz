@@ -7935,9 +7935,11 @@ stop_timeout = "{timeout}"
         let temp_dir = TempDir::new().unwrap();
         let paths = hook_paths(temp_dir.path());
 
+        // The stop timeout outlasts the one-second restart delay, so the hook's window
+        // closes on a service that is already running again.
         write_stop_hook_config(
             &paths,
-            "300ms",
+            "1500ms",
             true,
             &format!(
                 "stop_command = \"kill -KILL $(cat '{pid}'); sleep 30\"",
@@ -7982,7 +7984,7 @@ stop_timeout = "{timeout}"
         );
         assert!(
             logs.iter().any(|line| line
-                == "stop timeout expired after 0.30s; killed the lifecycle hook still running"),
+                == "stop timeout expired after 1.50s; killed the lifecycle hook still running"),
             "nothing killed the hook that outlived its service: {:?}",
             logs
         );
