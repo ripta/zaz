@@ -19,10 +19,12 @@ use zaz_mcp::McpError;
 use zaz_process::{CancelHandle, DaemonLauncher, LaunchHandle, TERMINATE_GRACE};
 
 mod env_view;
+mod signals;
 mod startup;
 mod status_view;
 mod supervisor;
 
+use signals::{ShutdownSignal, ShutdownSignals};
 use startup::{
     check_daemon_availability, print_load_error, shut_down_spawned, wait_for_first_reply,
     wait_for_startup, wait_on_existing, DaemonAvailability, Existing, FirstReply, StartupOutcome,
@@ -397,14 +399,16 @@ async fn main() {
     let exit_code = match try_main().await {
         Ok(()) => 0,
         Err(err) if err.downcast_ref::<StatusNotRunning>().is_some() => 3,
-        Err(err) if err.downcast_ref::<Interrupted>().is_some() => {
-            eprintln!("interrupted");
-            130
-        }
-        Err(err) => {
-            report_error(&err);
-            1
-        }
+        Err(err) => match err.downcast_ref::<Interrupted>() {
+            Some(Interrupted(signal)) => {
+                eprintln!("{err}");
+                signal.exit_code()
+            }
+            None => {
+                report_error(&err);
+                1
+            }
+        },
     };
 
     if exit_code != 0 {
@@ -945,41 +949,45 @@ fn log_first_reply(socket_path: &Path, state: &DaemonState) {
     }
 }
 
-/// `zaz task` was stopped by Ctrl+C. The process exits 130, as a shell reports a SIGINT death.
+/// `zaz task` was stopped by a shutdown signal. The process exits with the code a shell reports
+/// for a death by that signal, which is 130 for Ctrl+C.
 #[derive(Debug)]
-struct Interrupted;
+struct Interrupted(ShutdownSignal);
 
 impl fmt::Display for Interrupted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("interrupted")
+        match self.0 {
+            ShutdownSignal::Interrupt => f.write_str("interrupted"),
+            signal => write!(f, "interrupted by {signal}"),
+        }
     }
 }
 
 impl std::error::Error for Interrupted {}
 
-/// Shut the engine down, giving up when another Ctrl+C arrives. Returns whether it gave up.
+/// Shut the engine down, giving up when another shutdown signal arrives. Returns the signal it
+/// gave up on.
 async fn shutdown_or_interrupt(
     engine: &mut Engine,
-    sigint: &mut tokio::signal::unix::Signal,
-) -> Result<bool, DaemonError> {
+    signals: &mut ShutdownSignals,
+) -> Result<Option<ShutdownSignal>, DaemonError> {
     tokio::select! {
-        result = engine.shutdown() => result.map(|()| false),
-        _ = sigint.recv() => Ok(true),
+        result = engine.shutdown() => result.map(|()| None),
+        signal = signals.recv() => Ok(Some(signal)),
     }
 }
 
 /// Run the task commands once and exit.
 ///
-/// Ctrl+C is handled for the whole run. A tokio SIGINT handler never restores the default
-/// disposition, and a terminal's SIGINT reaches neither a command's nor a task's process group,
-/// since each runs in its own. During evaluation the evaluation's group is signalled. During tasks
-/// the tasks' groups are. Either way the run then ends with [`Interrupted`].
+/// Ctrl+C, SIGTERM, and SIGHUP are handled for the whole run. A tokio signal handler never
+/// restores the default disposition, and a terminal's SIGINT reaches neither a command's nor a
+/// task's process group, since each runs in its own. During evaluation the evaluation's group is
+/// signalled. During tasks the tasks' groups are. Either way the run then ends with
+/// [`Interrupted`].
 async fn run_tasks(config_path: &Path) -> Result<()> {
-    use tokio::signal::unix::{signal, SignalKind};
-
     tracing::info!(config = %config_path.display(), "running task commands");
 
-    let mut sigint = signal(SignalKind::interrupt())?;
+    let mut signals = ShutdownSignals::install()?;
     let cancel = CancelHandle::new();
 
     let load = Engine::load_task_only(config_path, cancel.clone());
@@ -987,12 +995,12 @@ async fn run_tasks(config_path: &Path) -> Result<()> {
 
     let mut engine = tokio::select! {
         loaded = &mut load => loaded?,
-        _ = sigint.recv() => {
+        signal = signals.recv() => {
             cancel.cancel();
             let unwind = TERMINATE_GRACE + Duration::from_secs(1);
             let _ = tokio::time::timeout(unwind, &mut load).await;
 
-            return Err(Interrupted.into());
+            return Err(Interrupted(signal).into());
         }
     };
 
@@ -1002,32 +1010,36 @@ async fn run_tasks(config_path: &Path) -> Result<()> {
         outcome = async {
             engine.startup().await?;
             Ok::<bool, DaemonError>(engine.wait_for_tasks().await)
-        } => Some(outcome?),
-        _ = sigint.recv() => None,
+        } => Ok(outcome?),
+        signal = signals.recv() => Err(signal),
     };
 
-    let Some(success) = outcome else {
-        task_groups.terminate();
+    let success = match outcome {
+        Ok(success) => success,
+        Err(signal) => {
+            tracing::info!(%signal, "received shutdown signal");
+            task_groups.terminate();
 
-        if tokio::time::timeout(TERMINATE_GRACE, engine.wait_for_tasks())
-            .await
-            .is_err()
-        {
-            task_groups.kill();
-            let _ = tokio::time::timeout(Duration::from_secs(1), engine.wait_for_tasks()).await;
+            if tokio::time::timeout(TERMINATE_GRACE, engine.wait_for_tasks())
+                .await
+                .is_err()
+            {
+                task_groups.kill();
+                let _ = tokio::time::timeout(Duration::from_secs(1), engine.wait_for_tasks()).await;
+            }
+
+            let _ = shutdown_or_interrupt(&mut engine, &mut signals).await;
+
+            return Err(Interrupted(signal).into());
         }
-
-        let _ = shutdown_or_interrupt(&mut engine, &mut sigint).await;
-
-        return Err(Interrupted.into());
     };
 
     // Shutdown still performs normal cleanup, even though task-only mode never starts daemons.
-    // The SIGINT handler is still installed, so a second Ctrl+C has to end the wait itself.
-    if shutdown_or_interrupt(&mut engine, &mut sigint).await? {
+    // The signal handlers are still installed, so a second signal has to end the wait itself.
+    if let Some(signal) = shutdown_or_interrupt(&mut engine, &mut signals).await? {
         task_groups.kill();
 
-        return Err(Interrupted.into());
+        return Err(Interrupted(signal).into());
     }
 
     if !success {
@@ -1069,6 +1081,10 @@ async fn run_daemon(config_path: &Path, socket_path: &Path, quiet: bool) -> Resu
 
     tracing::info!(config = %config_path.display(), "starting daemon");
 
+    // Installed before anything is spawned, so a signal during the first load is held until the
+    // loop below reads it.
+    let mut signals = ShutdownSignals::install()?;
+
     // The daemon binds knowing only its config path. The config loads and evaluates off the loop,
     // so launchers get a `Starting` reply however long that takes, and a config that fails to load
     // leaves the daemon up for a fix and a reload.
@@ -1090,9 +1106,8 @@ async fn run_daemon(config_path: &Path, socket_path: &Path, quiet: bool) -> Resu
     let mut shutdown_requested = false;
     loop {
         tokio::select! {
-            // Handle Ctrl+C
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!("received shutdown signal");
+            signal = signals.recv() => {
+                tracing::info!(%signal, "received shutdown signal");
                 break;
             }
 

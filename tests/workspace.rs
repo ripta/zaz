@@ -264,6 +264,63 @@ fn cleanup(ws: &Workspace, sockets: &[&Path]) {
     }
 }
 
+/// The supervisor's pid, as `zaz start` prints it.
+fn supervisor_pid(start: &Output) -> String {
+    let stdout = String::from_utf8_lossy(&start.stdout);
+    let (_, rest) = stdout
+        .split_once("(pid ")
+        .unwrap_or_else(|| panic!("no supervisor pid in: {stdout}"));
+
+    rest.chars().take_while(char::is_ascii_digit).collect()
+}
+
+fn signal(pid: &str, name: &str) {
+    let status = Command::new("kill")
+        .arg(format!("-{name}"))
+        .arg(pid)
+        .status()
+        .expect("run kill");
+    assert!(status.success(), "kill -{name} {pid} failed");
+}
+
+/// Start a two-member workspace and return the supervisor's pid with both member sockets.
+fn start_two_members(ws: &Workspace) -> (String, PathBuf, PathBuf) {
+    let a = ws.member("a", long_running_config());
+    let b = ws.member("b", long_running_config());
+    let a_sock = ws.member_socket(&a);
+    let b_sock = ws.member_socket(&b);
+
+    let start = ws.start_workspace(&[&a, &b]);
+    assert!(
+        start.status.success(),
+        "start failed: {}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    assert!(ws.wait_running(&a_sock, Duration::from_secs(10)));
+    assert!(ws.wait_running(&b_sock, Duration::from_secs(10)));
+
+    (supervisor_pid(&start), a_sock, b_sock)
+}
+
+/// A supervisor asked to terminate stops the members it spawned. Catches a supervisor that dies
+/// of the signal, which leaves every member daemon running with no owner.
+#[test]
+fn workspace_supervisor_stops_its_members_on_sigterm() {
+    let ws = Workspace::new();
+    let (supervisor, a_sock, b_sock) = start_two_members(&ws);
+
+    signal(&supervisor, "TERM");
+
+    assert!(
+        ws.wait_socket_gone(&a_sock, Duration::from_secs(10)),
+        "member a outlived the supervisor"
+    );
+    assert!(
+        ws.wait_socket_gone(&b_sock, Duration::from_secs(10)),
+        "member b outlived the supervisor"
+    );
+}
+
 #[test]
 fn workspace_boot_attach_loop_spawns_member_daemons() {
     let ws = Workspace::new();

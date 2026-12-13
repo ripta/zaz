@@ -29,6 +29,7 @@ use zaz_daemon::{
 };
 use zaz_process::LaunchHandle;
 
+use crate::signals::ShutdownSignals;
 use crate::startup::{
     check_daemon_availability, is_daemon_responsive, wait_for_first_reply, DaemonAvailability,
     FirstReply, DAEMON_READY_ATTEMPTS, DAEMON_READY_INTERVAL,
@@ -1262,6 +1263,10 @@ pub(crate) async fn run_supervisor(
         let _ = std::fs::create_dir_all(parent);
     }
 
+    // Installed before any member is spawned, so a signal during the boot attach is held until
+    // the loop below reads it. Dying of it there would leave the members already spawned.
+    let mut signals = ShutdownSignals::install()?;
+
     let mut supervisor = Supervisor::new(socket_path.to_path_buf(), debug);
     supervisor.booting = true;
 
@@ -1309,8 +1314,8 @@ pub(crate) async fn run_supervisor(
 
     while !shutdown_requested {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!("received shutdown signal");
+            signal = signals.recv() => {
+                tracing::info!(%signal, "received shutdown signal");
                 break;
             }
 
