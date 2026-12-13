@@ -338,6 +338,13 @@ overlap. A check slower than its own interval simply runs back to back.
 least once, so a timeout too short to contain a poll tick, zero included,
 means run the check and give up rather than give up without running it.
 
+The daemon can go a while without running checks, such as during a config
+reload that waits on a slow stop. A check that fell due inside the window
+and did not run then still runs once before the window closes. So a service
+that became ready during the pause is not marked `Failed`. A service that
+became ready only after its `ready_timeout`, but before that late check, is
+treated as ready too.
+
 A service reads `Starting` while its window is open. A zero exit promotes it
 to `Running`. A window that closes without one marks it `Failed` and leaves
 the process alone. Stopping it would feed it straight back into the restart
