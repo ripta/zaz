@@ -158,6 +158,13 @@ fn wait_for_daemon(current_dir: &Path, socket_path: &Path) {
     panic!("daemon did not become ready in time");
 }
 
+/// A response that is neither `Ok`, `Error`, nor `Status`, so each verb treats it as unexpected.
+fn unexpected_response() -> ApiResponse {
+    ApiResponse::Identity {
+        config_path: "/tmp/zaz.toml".to_string(),
+    }
+}
+
 fn start_fake_server(
     socket_path: &Path,
     expected_request: ApiRequest,
@@ -291,7 +298,7 @@ fn stop_returns_zero_when_daemon_is_not_running() {
 fn stop_returns_nonzero_on_unexpected_response() {
     let temp = TempDir::new().unwrap();
     let socket_path = temp.path().join("daemon.sock");
-    let server = start_fake_server(&socket_path, ApiRequest::Shutdown, ApiResponse::EndOfStream);
+    let server = start_fake_server(&socket_path, ApiRequest::Shutdown, unexpected_response());
 
     let socket = socket_path.to_str().unwrap();
     let output = run_zaz(temp.path(), &["--socket", socket, "stop"]);
@@ -389,7 +396,7 @@ fn status_returns_nonzero_on_api_error_response() {
 fn status_returns_nonzero_on_unexpected_response() {
     let temp = TempDir::new().unwrap();
     let socket_path = temp.path().join("daemon.sock");
-    let server = start_fake_server(&socket_path, ApiRequest::Status, ApiResponse::EndOfStream);
+    let server = start_fake_server(&socket_path, ApiRequest::Status, unexpected_response());
 
     let socket = socket_path.to_str().unwrap();
     let output = run_zaz(temp.path(), &["--socket", socket, "status"]);
@@ -483,11 +490,7 @@ command = "cargo build"
 fn restart_returns_nonzero_on_unexpected_response() {
     let temp = TempDir::new().unwrap();
     let socket_path = temp.path().join("daemon.sock");
-    let server = start_fake_server(
-        &socket_path,
-        ApiRequest::RestartAll,
-        ApiResponse::EndOfStream,
-    );
+    let server = start_fake_server(&socket_path, ApiRequest::RestartAll, unexpected_response());
 
     let socket = socket_path.to_str().unwrap();
     let output = run_zaz(temp.path(), &["--socket", socket, "restart"]);
@@ -543,7 +546,7 @@ fn reload_returns_nonzero_on_unexpected_response() {
     let server = start_fake_server(
         &socket_path,
         ApiRequest::ReloadConfig,
-        ApiResponse::EndOfStream,
+        unexpected_response(),
     );
 
     let socket = socket_path.to_str().unwrap();

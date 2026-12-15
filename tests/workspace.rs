@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
-use support::{await_log_lines, get_logs_response, zaz_bin};
+use support::{
+    assert_subscribe_requests_are_rejected, await_log_lines, get_logs_response, zaz_bin,
+};
 use tempfile::TempDir;
 use zaz_daemon::{socket_path_for_config, ApiResponse};
 
@@ -1064,6 +1066,22 @@ fn workspace_logs_without_project_are_rejected() {
         ),
         other => panic!("bare-* log query should error, got {other:?}"),
     }
+
+    cleanup(&ws, &[&ws.ws_socket, &a_sock, &b_sock]);
+}
+
+#[test]
+fn workspace_rejects_removed_subscribe_requests_and_keeps_the_connection() {
+    let ws = Workspace::new();
+    let a = ws.member("a", long_running_config());
+    let b = ws.member("b", long_running_config());
+    let a_sock = ws.member_socket(&a);
+    let b_sock = ws.member_socket(&b);
+
+    assert!(ws.start_workspace(&[&a, &b]).status.success());
+    assert!(ws.wait_running(&ws.ws_socket, Duration::from_secs(10)));
+
+    assert_subscribe_requests_are_rejected(&ws.ws_socket);
 
     cleanup(&ws, &[&ws.ws_socket, &a_sock, &b_sock]);
 }

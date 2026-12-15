@@ -118,12 +118,8 @@ fn now_ms() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ApiRequest {
-    /// Get overall status (one-shot).
+    /// Get overall status.
     Status,
-
-    /// Subscribe to status updates (streaming).
-    /// Server will send StatusUpdate messages until client disconnects.
-    Subscribe,
 
     /// List all groups.
     ListGroups,
@@ -150,12 +146,6 @@ pub enum ApiRequest {
         /// Text search pattern (case-insensitive substring match).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         search: Option<String>,
-    },
-
-    /// Subscribe to logs for a process (streaming).
-    SubscribeLogs {
-        /// Process name.
-        name: String,
     },
 
     /// Restart a specific group.
@@ -234,13 +224,10 @@ pub enum ApiResponse {
         stop_budget_ms: Option<u64>,
     },
 
-    /// Status response (one-shot).
+    /// Status response.
     Status { state: DaemonState },
 
-    /// Status update (streaming).
-    StatusUpdate { state: DaemonState },
-
-    /// Log lines (one-shot).
+    /// Log lines.
     Logs {
         name: String,
         lines: Vec<LogLine>,
@@ -256,9 +243,6 @@ pub enum ApiResponse {
         offset: Option<usize>,
     },
 
-    /// Log line (streaming).
-    Log(LogLine),
-
     /// The key names the running config loaded, with their sources.
     Env { report: EnvReport },
 
@@ -267,9 +251,6 @@ pub enum ApiResponse {
 
     /// Error response.
     Error { message: String },
-
-    /// End of stream marker.
-    EndOfStream,
 }
 
 impl ApiResponse {
@@ -546,7 +527,6 @@ mod tests {
         // Ensure all variants can be serialized and deserialized
         let requests = vec![
             ApiRequest::Status,
-            ApiRequest::Subscribe,
             ApiRequest::ListGroups,
             ApiRequest::GetLogs {
                 name: "test".to_string(),
@@ -555,9 +535,6 @@ mod tests {
                 offset: None,
                 limit: None,
                 search: None,
-            },
-            ApiRequest::SubscribeLogs {
-                name: "test".to_string(),
             },
             ApiRequest::RestartGroup {
                 name: "test".to_string(),
