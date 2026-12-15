@@ -8,7 +8,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::LazyLock;
 use std::time::Instant;
 
-use crate::daemon::{LogLine, LogSource};
+use crate::daemon::{LogLine, LogSource, NumberedLogLine, PageKey};
+use crate::numbered::{Incoming, NumberedLogs, NumberedView};
 
 /// Regex to match ANSI escape sequences that are NOT color/style codes.
 /// Keeps: `\x1b[...m` (SGR color/style codes)
@@ -57,6 +58,22 @@ fn sanitize_log_content(content: &str) -> String {
     // Convert tabs to spaces to avoid terminal tab expansion misalignment
     // Use 4 spaces per tab as a reasonable default for code output
     sanitized.replace('\t', "    ")
+}
+
+/// Sanitize lines read by number into the model's form.
+fn incoming(lines: Vec<NumberedLogLine>) -> Vec<Incoming> {
+    lines
+        .into_iter()
+        .map(|l| Incoming {
+            number: l.number,
+            process: l.line.process,
+            log: StoredLog {
+                timestamp: l.line.timestamp,
+                content: sanitize_log_content(&l.line.content),
+                source: l.line.source,
+            },
+        })
+        .collect()
 }
 
 /// A stored log entry with source info.
@@ -159,7 +176,7 @@ fn local_day(local: &NaiveDateTime) -> u64 {
 }
 
 /// Default maximum lines per process.
-const DEFAULT_MAX_LINES: usize = 10_000;
+pub(crate) const DEFAULT_MAX_LINES: usize = 10_000;
 
 /// Lines per page for lazy loading.
 pub const PAGE_SIZE: usize = 200;
@@ -332,6 +349,9 @@ impl SearchState {
 }
 
 /// Per-process log storage with filtering and search.
+///
+/// The TUI holds what it reads of the daemon's logs by line number. The offset-addressed model
+/// stays beside it, for a daemon that cannot read by number.
 pub struct LogBuffer {
     /// Logs keyed by process name.
     logs: HashMap<String, VecDeque<StoredLog>>,
@@ -355,6 +375,8 @@ pub struct LogBuffer {
     local_received_total: usize,
     /// Local clear cutoffs keyed by view name (`"*"` for combined view).
     clear_cutoffs: HashMap<String, ClearCutoff>,
+    /// What the TUI has read of the daemon's logs, addressed by line number.
+    numbered: NumberedLogs,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -386,6 +408,7 @@ impl LogBuffer {
             local_received_counts: HashMap::new(),
             local_received_total: 0,
             clear_cutoffs: HashMap::new(),
+            numbered: NumberedLogs::new(DEFAULT_MAX_LINES),
         }
     }
 
@@ -403,6 +426,7 @@ impl LogBuffer {
             local_received_counts: HashMap::new(),
             local_received_total: 0,
             clear_cutoffs: HashMap::new(),
+            numbered: NumberedLogs::new(max_lines),
         }
     }
 
@@ -456,6 +480,7 @@ impl LogBuffer {
         self.local_received_counts.clear();
         self.local_received_total = 0;
         self.clear_cutoffs.clear();
+        self.numbered.reset();
     }
 
     /// Clear logs for a specific process.
@@ -467,6 +492,7 @@ impl LogBuffer {
         self.daemon_total_counts.remove(process);
         self.local_received_counts.remove(process);
         self.clear_cutoffs.remove(process);
+        self.numbered.clear_process(process);
     }
 
     /// Clear a view locally for this TUI client without mutating daemon state.
@@ -684,6 +710,104 @@ impl LogBuffer {
     /// Set the selected process.
     pub fn select_process(&mut self, process: Option<String>) {
         self.selected_process = process;
+    }
+
+    // === Numbered model ===
+
+    /// Apply a follow reply: the newest lines after the last number held, and how many new
+    /// lines the reply left out.
+    pub fn apply_follow(&mut self, lines: Vec<NumberedLogLine>, skipped: usize) {
+        self.numbered.apply_follow(incoming(lines), skipped);
+    }
+
+    /// Apply a page reply.
+    pub fn apply_page(&mut self, key: &PageKey, lines: Vec<NumberedLogLine>, rows_before: usize) {
+        self.numbered.apply_page(key, incoming(lines), rows_before);
+    }
+
+    /// Record a failed page read.
+    pub fn fail_page(&mut self, key: &PageKey, message: String, now: Instant) {
+        self.numbered.fail_page(key, message, now);
+    }
+
+    /// Forget a page read that was planned but never sent.
+    pub fn unsent_page(&mut self, key: &PageKey) {
+        self.numbered.unsent(key);
+    }
+
+    /// Drop every line, page, and clear cutoff read by number. The daemon's numbering started
+    /// over, so none of them matches a line.
+    pub fn reset_numbered(&mut self) {
+        self.numbered.reset();
+    }
+
+    /// The highest line number held.
+    pub fn last_number(&self) -> u64 {
+        self.numbered.last_number()
+    }
+
+    /// The rows of a view. With no anchor the view follows and shows the newest lines. With an
+    /// anchor it starts at the first line numbered at or above it.
+    ///
+    /// Which lines show depends only on line numbers. The count only places the position.
+    pub fn numbered_view(&self, name: &str, anchor: Option<u64>, visible: usize) -> NumberedView {
+        self.numbered
+            .view(name, anchor, visible, self.filter.as_ref())
+    }
+
+    /// The number of rows in a view, as best the TUI knows.
+    pub fn numbered_total(&self, name: &str) -> usize {
+        self.numbered.total(name, self.filter.as_ref())
+    }
+
+    /// The anchor that moves a view's top line by `delta` lines. With no `from`, it starts at
+    /// the newest window.
+    pub fn numbered_step(
+        &self,
+        name: &str,
+        from: Option<u64>,
+        delta: isize,
+        visible: usize,
+    ) -> u64 {
+        self.numbered
+            .step(name, from, delta, visible, self.filter.as_ref())
+    }
+
+    /// The anchor of the newest window of `visible` rows.
+    pub fn numbered_bottom(&self, name: &str, visible: usize) -> u64 {
+        self.numbered
+            .bottom_anchor(name, visible, self.filter.as_ref())
+    }
+
+    /// The page reads a view needs, marked as pending. Send each one, and call
+    /// `unsent_page` for any that cannot be sent.
+    pub fn plan_page_fetches(
+        &mut self,
+        name: &str,
+        anchor: Option<u64>,
+        visible: usize,
+        now: Instant,
+    ) -> Vec<PageKey> {
+        let filtered = self.filter.is_some();
+        self.numbered
+            .plan_fetches(name, anchor, visible, filtered, now)
+    }
+
+    /// Whether a page read for a view is in flight.
+    pub fn has_pending_pages(&self, name: &str) -> bool {
+        self.numbered.has_pending(name)
+    }
+
+    /// The error of a page read that failed for a view and is still wanted.
+    pub fn page_error(&self, name: &str) -> Option<&str> {
+        self.numbered.page_error(name)
+    }
+
+    /// Clear a view for this TUI client, without changing daemon state. The view shows only
+    /// lines numbered above the highest read so far, even after the tail restarts or retention
+    /// holds the count flat.
+    pub fn numbered_clear_view(&mut self, name: &str) {
+        self.numbered.clear_view(name);
     }
 
     // === Page cache methods ===

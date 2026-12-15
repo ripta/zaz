@@ -72,32 +72,12 @@ impl StyleRenderer for FullStyle {
             match key.code {
                 KeyCode::Char('d') => {
                     // Half page down
-                    let half_page = app.log_visible_height / 2;
-                    let total = app.logs.total_count("*");
-                    let max_scroll = total.saturating_sub(app.log_visible_height);
-
-                    // Sync scroll position from follow mode before disabling
-                    if app.logs.is_following() {
-                        app.log_scroll = max_scroll;
-                    }
-                    app.logs.disable_follow();
-
-                    app.log_scroll = (app.log_scroll + half_page).min(max_scroll);
+                    app.scroll_logs((app.log_visible_height / 2) as isize);
                     return KeyResult::Handled;
                 }
                 KeyCode::Char('u') => {
                     // Half page up
-                    let half_page = app.log_visible_height / 2;
-                    let total = app.logs.total_count("*");
-                    let max_scroll = total.saturating_sub(app.log_visible_height);
-
-                    // Sync scroll position from follow mode before disabling
-                    if app.logs.is_following() {
-                        app.log_scroll = max_scroll;
-                    }
-                    app.logs.disable_follow();
-
-                    app.log_scroll = app.log_scroll.saturating_sub(half_page);
+                    app.scroll_logs(-((app.log_visible_height / 2) as isize));
                     return KeyResult::Handled;
                 }
                 _ => {}
@@ -125,40 +105,19 @@ impl StyleRenderer for FullStyle {
 
             // Log scrolling
             KeyCode::Char('g') => {
-                app.log_scroll = 0;
-                app.logs.disable_follow();
+                app.scroll_logs_to_top();
                 KeyResult::Handled
             }
             KeyCode::Char('G') => {
-                let total = app.logs.total_count("*");
-                app.log_scroll = total.saturating_sub(app.log_visible_height);
-                app.logs.enable_follow();
+                app.scroll_logs_to_bottom();
                 KeyResult::Handled
             }
             KeyCode::PageUp => {
-                let total = app.logs.total_count("*");
-                let max_scroll = total.saturating_sub(app.log_visible_height);
-
-                // Sync scroll position from follow mode before disabling
-                if app.logs.is_following() {
-                    app.log_scroll = max_scroll;
-                }
-                app.logs.disable_follow();
-
-                app.log_scroll = app.log_scroll.saturating_sub(app.log_visible_height);
+                app.scroll_logs(-(app.log_visible_height as isize));
                 KeyResult::Handled
             }
             KeyCode::PageDown => {
-                let total = app.logs.total_count("*");
-                let max_scroll = total.saturating_sub(app.log_visible_height);
-
-                // Sync scroll position from follow mode before disabling
-                if app.logs.is_following() {
-                    app.log_scroll = max_scroll;
-                }
-                app.logs.disable_follow();
-
-                app.log_scroll = (app.log_scroll + app.log_visible_height).min(max_scroll);
+                app.scroll_logs(app.log_visible_height as isize);
                 KeyResult::Handled
             }
 
@@ -172,15 +131,15 @@ impl StyleRenderer for FullStyle {
             }
             KeyCode::Char('R') => KeyResult::RestartAll,
             KeyCode::Char('c') => {
-                app.logs.clear_view("*");
-                app.log_scroll = 0;
+                app.logs.numbered_clear_view("*");
+                app.log_anchor = 0;
                 app.log_loading = false;
                 KeyResult::SetStatus("Logs cleared".to_string())
             }
 
             // Follow mode
             KeyCode::Char('F') => {
-                app.logs.toggle_follow();
+                app.toggle_logs_follow();
                 let status = if app.logs.is_following() {
                     "Follow mode ON"
                 } else {
@@ -273,7 +232,7 @@ impl StyleRenderer for FullStyle {
     }
 
     fn log_dimensions(&self, app: &App) -> (usize, usize) {
-        (app.log_visible_height, app.logs.total_count("*"))
+        (app.log_visible_height, app.logs.numbered_total("*"))
     }
 }
 
@@ -315,20 +274,7 @@ impl FullStyle {
                     app.selected_item = (app.selected_item + 1) % total;
                 }
             }
-            Focus::Logs => {
-                let total = app.logs.total_count("*");
-                let max_scroll = total.saturating_sub(app.log_visible_height);
-
-                // Sync scroll position from follow mode before disabling
-                if app.logs.is_following() {
-                    app.log_scroll = max_scroll;
-                }
-                app.logs.disable_follow();
-
-                if app.log_scroll < max_scroll {
-                    app.log_scroll += 1;
-                }
-            }
+            Focus::Logs => app.scroll_logs(1),
             _ => {}
         }
     }
@@ -344,19 +290,7 @@ impl FullStyle {
                         .unwrap_or(total.saturating_sub(1));
                 }
             }
-            Focus::Logs => {
-                // Sync scroll position from follow mode before disabling
-                if app.logs.is_following() {
-                    let total = app.logs.total_count("*");
-                    let max_scroll = total.saturating_sub(app.log_visible_height);
-                    app.log_scroll = max_scroll;
-                }
-                app.logs.disable_follow();
-
-                if app.log_scroll > 0 {
-                    app.log_scroll -= 1;
-                }
-            }
+            Focus::Logs => app.scroll_logs(-1),
             _ => {}
         }
     }
@@ -583,19 +517,14 @@ impl FullStyle {
             Style::default()
         };
 
-        let total_lines = app.logs.total_count("*");
         let visible_height = area.height.saturating_sub(2) as usize;
 
-        let scroll_offset = if app.logs.is_following() {
-            total_lines.saturating_sub(visible_height)
-        } else {
-            app.log_scroll
-                .min(total_lines.saturating_sub(visible_height))
-        };
-
-        let display_lines = app
+        let view = app
             .logs
-            .get_display_lines("*", scroll_offset, visible_height);
+            .numbered_view("*", app.full_anchor(), visible_height);
+        let total_lines = view.total;
+        let scroll_offset = view.first_position;
+        let display_lines = view.entries;
 
         let reference_day = display_lines
             .iter()
@@ -679,12 +608,17 @@ impl FullStyle {
             format!(" Logs{} (empty) ", focus_indicator)
         };
 
-        let list = List::new(items).block(
-            Block::default()
-                .title(title)
-                .borders(Borders::ALL)
-                .border_style(border_style),
-        );
+        let mut block = Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_style(border_style);
+        if let Some(error) = app.log_view_error("*") {
+            block = block.title_bottom(Line::from(Span::styled(
+                format!(" {error} "),
+                Style::default().fg(Color::Red),
+            )));
+        }
+        let list = List::new(items).block(block);
 
         frame.render_widget(list, area);
     }
@@ -769,6 +703,7 @@ impl FullStyle {
                 Span::raw(&last_change_text),
                 Span::raw(&filter_status),
             ]);
+            first_line_spans.extend(dropped_spans(app));
             vec![
                 Line::from(first_line_spans),
                 Line::from(vec![
@@ -799,15 +734,19 @@ impl FullStyle {
                 ConnectionStatus::Reconnected => Style::default().fg(Color::Yellow),
                 ConnectionStatus::Initial => Style::default().fg(Color::DarkGray),
             };
-            vec![Line::from(vec![
+            let mut spans = vec![
                 Span::raw(" "),
                 connection_status,
                 Span::raw(" "),
                 Span::styled(compact_text, text_style),
+            ];
+            spans.extend(dropped_spans(app));
+            spans.extend([
                 Span::raw(" "),
                 Span::styled("[?]", Style::default().fg(Color::Cyan)),
                 Span::raw(" help"),
-            ])]
+            ]);
+            vec![Line::from(spans)]
         };
 
         if let Some(msg) = app.active_transient_message() {
@@ -827,6 +766,17 @@ impl FullStyle {
             Paragraph::new(lines).block(Block::default().title(" Status ").borders(Borders::ALL));
 
         frame.render_widget(paragraph, area);
+    }
+}
+
+/// The status bar's note on lines the daemon dropped, when there are any.
+fn dropped_spans(app: &App) -> Vec<Span<'static>> {
+    match app.dropped_notice() {
+        Some(notice) => vec![
+            Span::raw(" │ "),
+            Span::styled(notice, Style::default().fg(Color::Yellow)),
+        ],
+        None => Vec::new(),
     }
 }
 

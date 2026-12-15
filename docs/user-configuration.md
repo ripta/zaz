@@ -116,14 +116,14 @@ on_group_complete = true
 Controls how the daemon stores the API-visible log stream. Two backends
 are available. `memory` keeps every retained line in a bounded in-process
 buffer and loses history when the daemon exits. `sqlite` keeps the same
-hot buffer for the live TUI, but routes historical pagination, search,
+hot buffer for recent-tail reads, but routes historical pagination, search,
 and total counts through a persistent SQLite database so `zaz_logs` and
 the daemon API return pre-restart lines. The query shape (`name`,
 `offset`, `limit`, `search`) is identical across both modes.
 
 The hot buffer is always present. Under `sqlite`, the hot buffer covers
-the recent tail served by `get(name, limit)`, which the TUI polls;
-SQLite serves everything else.
+the recent tail served by `get(name, limit)`; SQLite serves everything
+else, including the reads by number that the TUI follows and pages with.
 
 | Field | Type | Default | Notes |
 |-------|------|---------|-------|
@@ -213,9 +213,8 @@ When SQLite fails after startup — a corrupt page, a held lock, a write
 that hits a constraint — the failure surfaces as a
 `LogStorageError` through the trait. Query errors reach the API as
 `log query failed: …`. The daemon does not exit. The hot
-buffer remains authoritative for the live path, so the TUI and
-recent-tail `get(name, limit)` keep working while persistence is
-degraded.
+buffer remains authoritative for the live path, so recent-tail
+`get(name, limit)` keeps working while persistence is degraded.
 
 A batch whose write fails is not lost. It waits in an ordered backlog,
 and newer batches queue behind it. The daemon retries the backlog on its
@@ -233,6 +232,13 @@ SQLite. While queries fail, or while the backlog is not empty, they fail
 with an error that names the storage failure or the backlog. Once the
 underlying issue clears, the next write or read succeeds with no operator
 restart needed.
+
+The TUI reads by number, so it shows that failure. It keeps the lines it
+already holds, shows the error at the bottom of the log view, and keeps
+polling. When SQLite and the backlog recover, the error goes and the view
+follows the new lines again, including the lines that waited in the backlog.
+A page read that fails shows its error in the scrolled view, and is tried
+again when the view moves or after a short wait.
 
 #### Distinction from debug log files
 

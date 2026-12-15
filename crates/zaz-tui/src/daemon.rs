@@ -6,10 +6,19 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
-use zaz_daemon::{ApiRequest, ApiResponse, Client, DaemonState};
+use tokio::time::MissedTickBehavior;
+use zaz_daemon::{ApiRequest, ApiResponse, Client, DaemonError, DaemonState, NumberedForm};
 
 use crate::TuiError;
+
+/// How often the background task polls the daemon.
+pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How many lines a follow read asks for. It matches what the TUI keeps for each process, so
+/// a read never fetches lines the local buffer would drop.
+const FOLLOW_LIMIT: usize = crate::logs::DEFAULT_MAX_LINES;
 
 /// Commands that can be sent to the daemon.
 #[derive(Debug, Clone)]
@@ -22,25 +31,71 @@ pub enum ClientCommand {
     RestartAll,
     /// Request current status.
     RefreshStatus,
-    /// Fetch a page of historical logs.
-    FetchPage {
-        name: String,
-        offset: usize,
-        limit: usize,
-    },
+    /// Fetch a page of log lines by number.
+    ///
+    /// `epoch` is the count of resets the sender has seen. A page for an older epoch asks about
+    /// numbers the daemon no longer holds, so the background task drops it.
+    FetchPage { key: PageKey, epoch: u64 },
 }
 
-/// Result of a page fetch from the daemon.
-#[derive(Debug)]
-pub struct PageFetchResult {
+/// The read a page of log lines asks for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PageKey {
     /// Process name (or "*" for combined).
     pub name: String,
-    /// Offset of the first line in this result.
-    pub offset: usize,
-    /// The fetched log lines.
-    pub lines: Vec<LogLine>,
-    /// Total number of logs available in the daemon.
-    pub total_count: usize,
+    /// Return only lines numbered above this.
+    pub after: Option<u64>,
+    /// Return only lines numbered below this.
+    pub before: Option<u64>,
+    /// Most lines to return.
+    pub limit: usize,
+}
+
+/// A log line with the number the daemon gave it.
+#[derive(Debug, Clone)]
+pub struct NumberedLogLine {
+    /// The daemon's number for the line.
+    pub number: u64,
+    /// The line, as the daemon stored it.
+    pub line: LogLine,
+}
+
+/// What the background task reports about the daemon's logs.
+///
+/// One channel carries every event, so a reset always arrives before the replies that follow it.
+#[derive(Debug)]
+pub enum LogEvent {
+    /// The newest lines after the cursor.
+    Follow {
+        /// The lines, oldest number first.
+        lines: Vec<NumberedLogLine>,
+        /// How many new lines the daemon left out because more than the limit were new.
+        skipped: usize,
+        /// How many lines the daemon dropped while SQLite refused them. Nothing shows it yet.
+        dropped: u64,
+    },
+    /// The daemon has no log store yet. Nothing is held or reset.
+    NoStore,
+    /// The daemon's numbering started over. Everything held from before matches nothing.
+    Reset,
+    /// A follow read failed. The cursor stays, and the next tick reads again.
+    FollowError(String),
+    /// A page of lines.
+    Page {
+        /// The read this answers.
+        key: PageKey,
+        /// The lines, oldest number first.
+        lines: Vec<NumberedLogLine>,
+        /// How many rows the daemon holds below the first line, for the same process filter.
+        rows_before: usize,
+    },
+    /// A page read failed.
+    PageError {
+        /// The read that failed.
+        key: PageKey,
+        /// The daemon's error, or what went wrong in reaching it. It shows in the view.
+        message: String,
+    },
 }
 
 /// Source of a log line.
@@ -91,10 +146,8 @@ pub struct DaemonConnection {
     command_tx: mpsc::Sender<ClientCommand>,
     /// Receive state updates from the background task.
     state_rx: mpsc::Receiver<DaemonState>,
-    /// Receive log lines from the background task.
-    logs_rx: mpsc::Receiver<LogLine>,
-    /// Receive page fetch results from the background task.
-    page_rx: mpsc::Receiver<PageFetchResult>,
+    /// Receive log events from the background task.
+    logs_rx: mpsc::Receiver<LogEvent>,
     /// Whether we're currently connected.
     connected: Arc<AtomicBool>,
     /// Socket path for reconnection.
@@ -109,7 +162,7 @@ fn command_name(cmd: &ClientCommand) -> &'static str {
         ClientCommand::RestartProcess { .. } => "RestartProcess",
         ClientCommand::RestartAll => "RestartAll",
         ClientCommand::RefreshStatus => "Status",
-        ClientCommand::FetchPage { .. } => "GetLogs",
+        ClientCommand::FetchPage { .. } => "GetLogsByNumber",
     }
 }
 
@@ -121,14 +174,18 @@ impl DaemonConnection {
     /// connection attempt behind its retry loop, and reports the outcome through
     /// the shared `connected` flag.
     pub async fn connect(socket_path: &Path) -> Self {
+        Self::connect_with_interval(socket_path, POLL_INTERVAL).await
+    }
+
+    /// Connect, polling the daemon every `poll_interval` instead of every [`POLL_INTERVAL`].
+    pub async fn connect_with_interval(socket_path: &Path, poll_interval: Duration) -> Self {
         tracing::debug!(
             socket = %socket_path.display(),
             "creating TUI daemon connection"
         );
         let (command_tx, command_rx) = mpsc::channel::<ClientCommand>(32);
         let (state_tx, state_rx) = mpsc::channel::<DaemonState>(32);
-        let (logs_tx, logs_rx) = mpsc::channel::<LogLine>(256);
-        let (page_tx, page_rx) = mpsc::channel::<PageFetchResult>(32);
+        let (logs_tx, logs_rx) = mpsc::channel::<LogEvent>(256);
         let connected = Arc::new(AtomicBool::new(false));
 
         let socket_path_owned = socket_path.to_path_buf();
@@ -138,10 +195,10 @@ impl DaemonConnection {
         let task_handle = tokio::spawn(async move {
             background_task(
                 socket_path_owned,
+                poll_interval,
                 command_rx,
                 state_tx,
                 logs_tx,
-                page_tx,
                 connected_clone,
             )
             .await;
@@ -151,7 +208,6 @@ impl DaemonConnection {
             command_tx,
             state_rx,
             logs_rx,
-            page_rx,
             connected,
             socket_path: socket_path.to_path_buf(),
             _task_handle: task_handle,
@@ -175,10 +231,10 @@ impl DaemonConnection {
         self.state_rx.try_recv().ok()
     }
 
-    /// Try to receive a log line without blocking.
+    /// Try to receive a log event without blocking.
     ///
-    /// Returns `Some(log)` if a log is available, `None` otherwise.
-    pub fn try_recv_log(&mut self) -> Option<LogLine> {
+    /// Events arrive in the order the background task produced them.
+    pub fn try_recv_log_event(&mut self) -> Option<LogEvent> {
         self.logs_rx.try_recv().ok()
     }
 
@@ -211,36 +267,177 @@ impl DaemonConnection {
         self.send_command(ClientCommand::RestartAll)
     }
 
-    /// Try to receive a page fetch result without blocking.
-    pub fn try_recv_page(&mut self) -> Option<PageFetchResult> {
-        self.page_rx.try_recv().ok()
+    /// Request a page of log lines from the daemon.
+    ///
+    /// `epoch` is the count of [`LogEvent::Reset`] events the caller has seen.
+    pub fn fetch_page(&self, key: PageKey, epoch: u64) -> Result<(), TuiError> {
+        self.send_command(ClientCommand::FetchPage { key, epoch })
     }
+}
 
-    /// Request a page of historical logs from the daemon.
-    pub fn fetch_page(&self, name: &str, offset: usize, limit: usize) -> Result<(), TuiError> {
-        self.send_command(ClientCommand::FetchPage {
-            name: name.to_string(),
-            offset,
-            limit,
-        })
+/// What the background task holds between reads of the daemon's logs.
+///
+/// It survives a reconnect, so a daemon that restarted behind the socket shows as a new token.
+#[derive(Debug, Default)]
+struct LogCursor {
+    /// The store token the last accepted reply carried.
+    token: Option<String>,
+    /// The highest number sent on, which the next follow read asks after.
+    cursor: Option<u64>,
+    /// How many resets this task has sent.
+    epoch: u64,
+}
+
+/// What a reply's store token says about the numbers held.
+#[derive(Debug, PartialEq, Eq)]
+enum Token {
+    /// Same store, or the first token seen. The reply's lines apply.
+    Same,
+    /// No token, so the daemon has no store yet. It says nothing about the numbers held.
+    NoStore,
+    /// A new token. Numbering started over.
+    Changed,
+}
+
+impl LogCursor {
+    fn observe(&mut self, token: Option<String>) -> Token {
+        let Some(token) = token else {
+            return Token::NoStore;
+        };
+        match &self.token {
+            Some(held) if *held != token => {
+                self.token = Some(token);
+                self.cursor = None;
+                self.epoch += 1;
+                Token::Changed
+            }
+            _ => {
+                self.token = Some(token);
+                Token::Same
+            }
+        }
     }
+}
+
+fn connection_error(e: DaemonError) -> TuiError {
+    TuiError::Connection(e.to_string())
+}
+
+fn numbered(lines: Vec<zaz_daemon::NumberedLine>) -> Vec<NumberedLogLine> {
+    lines
+        .into_iter()
+        .map(|l| NumberedLogLine {
+            number: l.number,
+            line: l.line.into(),
+        })
+        .collect()
+}
+
+/// The event a follow reply makes, moving the cursor on when its lines apply.
+fn follow_event(state: &mut LogCursor, response: ApiResponse) -> Option<LogEvent> {
+    match response {
+        ApiResponse::NumberedLogs {
+            lines,
+            store_token,
+            skipped,
+            dropped,
+            ..
+        } => match state.observe(store_token) {
+            Token::NoStore => Some(LogEvent::NoStore),
+            Token::Changed => Some(LogEvent::Reset),
+            Token::Same => {
+                if let Some(last) = lines.last() {
+                    state.cursor = Some(last.number);
+                }
+                Some(LogEvent::Follow {
+                    lines: numbered(lines),
+                    skipped: skipped.unwrap_or(0),
+                    dropped,
+                })
+            }
+        },
+        ApiResponse::Error { message } => Some(LogEvent::FollowError(message)),
+        _ => None,
+    }
+}
+
+/// The event a page reply makes. A page asked for before a reset is dropped without an event.
+fn page_event(
+    state: &mut LogCursor,
+    key: PageKey,
+    epoch: u64,
+    response: ApiResponse,
+) -> Option<LogEvent> {
+    if epoch != state.epoch {
+        return None;
+    }
+    match response {
+        ApiResponse::NumberedLogs {
+            lines,
+            store_token,
+            rows_before,
+            ..
+        } => match state.observe(store_token) {
+            Token::NoStore => Some(LogEvent::PageError {
+                key,
+                message: "the daemon has no log store yet".to_string(),
+            }),
+            Token::Changed => Some(LogEvent::Reset),
+            Token::Same => match rows_before {
+                Some(rows_before) => Some(LogEvent::Page {
+                    key,
+                    lines: numbered(lines),
+                    rows_before,
+                }),
+                None => Some(LogEvent::PageError {
+                    key,
+                    message: "the daemon's reply carried no row count".to_string(),
+                }),
+            },
+        },
+        ApiResponse::Error { message } => Some(LogEvent::PageError { key, message }),
+        // A page read always ends in a page or an error. Answering with neither would leave the
+        // read pending with no retry.
+        other => Some(LogEvent::PageError {
+            key,
+            message: format!("unexpected reply to a log page read: {other:?}"),
+        }),
+    }
+}
+
+/// The event for a page read that never got a reply, because the connection failed. It is
+/// dropped like a reply is when a reset came after the request.
+fn page_lost_event(
+    state: &LogCursor,
+    key: PageKey,
+    epoch: u64,
+    error: &TuiError,
+) -> Option<LogEvent> {
+    (epoch == state.epoch).then(|| LogEvent::PageError {
+        key,
+        message: format!("the log page read was lost: {error}"),
+    })
 }
 
 /// Background task that handles async daemon communication.
 async fn background_task(
     socket_path: PathBuf,
+    poll_interval: Duration,
     mut command_rx: mpsc::Receiver<ClientCommand>,
     state_tx: mpsc::Sender<DaemonState>,
-    logs_tx: mpsc::Sender<LogLine>,
-    page_tx: mpsc::Sender<PageFetchResult>,
+    logs_tx: mpsc::Sender<LogEvent>,
     connected: Arc<AtomicBool>,
 ) {
     let mut client: Option<Client> = None;
-    let mut reconnect_delay = std::time::Duration::from_millis(100);
-    const MAX_RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+    let mut reconnect_delay = Duration::from_millis(100);
+    const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
-    // Track last log timestamp to avoid duplicates
-    let mut last_log_timestamp: u64 = 0;
+    let mut cursor = LogCursor::default();
+
+    // A command never waits for a poll that has not started. A tick missed while a poll or a
+    // command ran is not made up, so a slow daemon sees no burst of reads.
+    let mut ticker = tokio::time::interval(poll_interval);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     loop {
         // Try to connect if not connected
@@ -255,7 +452,7 @@ async fn background_task(
                     tracing::debug!(socket = %socket_path.display(), "connected to daemon");
                     client = Some(c);
                     connected.store(true, Ordering::Relaxed);
-                    reconnect_delay = std::time::Duration::from_millis(100);
+                    reconnect_delay = Duration::from_millis(100);
 
                     // Request initial status
                     if let Some(ref mut c) = client {
@@ -288,10 +485,16 @@ async fn background_task(
         // Handle commands or poll for status
         tokio::select! {
             // Handle incoming commands
-            Some(cmd) = command_rx.recv() => {
+            command = command_rx.recv() => {
+                // The connection was dropped, so nothing is left to serve.
+                let Some(cmd) = command else {
+                    return;
+                };
                 if let Some(ref mut c) = client {
                     let request = command_name(&cmd);
-                    let result = handle_command(c, cmd, &state_tx, &page_tx, &socket_path).await;
+                    let result =
+                        handle_command(c, cmd, &mut cursor, &state_tx, &logs_tx, &socket_path)
+                            .await;
                     if result.is_err() {
                         // Connection lost, will reconnect
                         tracing::debug!(
@@ -305,8 +508,8 @@ async fn background_task(
                 }
             }
 
-            // Periodic status and logs poll (every 500ms)
-            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
+            // Periodic status and logs poll
+            _ = ticker.tick() => {
                 if let Some(ref mut c) = client {
                     // Poll status
                     tracing::trace!(socket = %socket_path.display(), request = "Status", "polling daemon status");
@@ -328,56 +531,35 @@ async fn background_task(
                         }
                     }
 
-                    // Poll logs (get all logs, filter by timestamp)
+                    // One follow read: the newest lines after the cursor. A tick sends no other
+                    // log read, so a service that prints faster than this reads costs one
+                    // request a tick.
                     tracing::trace!(
                         socket = %socket_path.display(),
-                        request = "GetLogs",
+                        request = "GetLogsByNumber",
                         name = "*",
-                        limit = 500,
+                        after = cursor.cursor,
+                        limit = FOLLOW_LIMIT,
                         "polling daemon logs"
                     );
-                    match c.request(&ApiRequest::GetLogs {
+                    let request = ApiRequest::GetLogsByNumber {
+                        form: NumberedForm::Follow,
                         name: "*".to_string(),
-                        project: None,
-                        lines: None, // Deprecated, use limit instead
-                        offset: None,
-                        limit: Some(500),
-                        search: None,
-                    }).await {
-                        Ok(ApiResponse::Logs { lines, total_count, .. }) => {
-                            // Find max timestamp first, then send all new logs
-                            // This avoids dropping logs with the same timestamp
-                            let mut max_ts = last_log_timestamp;
-                            for line in &lines {
-                                if line.timestamp > max_ts {
-                                    max_ts = line.timestamp;
-                                }
-                            }
-                            // Send all logs newer than what we've previously seen
-                            for line in lines {
-                                if line.timestamp > last_log_timestamp {
-                                    let _ = logs_tx.send(line.into()).await;
-                                }
-                            }
-                            // Update after processing all
-                            last_log_timestamp = max_ts;
-
-                            // Send total count update via page channel
-                            if let Some(tc) = total_count {
-                                let _ = page_tx.send(PageFetchResult {
-                                    name: "*".to_string(),
-                                    offset: 0,
-                                    lines: vec![],
-                                    total_count: tc,
-                                }).await;
+                        after: cursor.cursor,
+                        before: None,
+                        limit: FOLLOW_LIMIT,
+                    };
+                    match c.request(&request).await {
+                        Ok(response) => {
+                            if let Some(event) = follow_event(&mut cursor, response) {
+                                let _ = logs_tx.send(event).await;
                             }
                         }
-                        Ok(_) => {}
                         Err(_) => {
                             // Connection lost
                             tracing::debug!(
                                 socket = %socket_path.display(),
-                                request = "GetLogs",
+                                request = "GetLogsByNumber",
                                 name = "*",
                                 "connection lost during log poll, will reconnect"
                             );
@@ -395,59 +577,45 @@ async fn background_task(
 async fn handle_command(
     client: &mut Client,
     cmd: ClientCommand,
+    cursor: &mut LogCursor,
     state_tx: &mpsc::Sender<DaemonState>,
-    page_tx: &mpsc::Sender<PageFetchResult>,
+    logs_tx: &mpsc::Sender<LogEvent>,
     socket_path: &Path,
 ) -> Result<(), TuiError> {
-    // Handle FetchPage separately since it routes through page_tx
-    if let ClientCommand::FetchPage {
-        name,
-        offset,
-        limit,
-    } = cmd
-    {
+    // A page read answers on the log channel
+    if let ClientCommand::FetchPage { key, epoch } = cmd {
         tracing::debug!(
             socket = %socket_path.display(),
-            request = "GetLogs",
-            name = %name,
-            offset,
-            limit,
-            "requesting historical logs from daemon"
+            request = "GetLogsByNumber",
+            name = %key.name,
+            after = key.after,
+            before = key.before,
+            limit = key.limit,
+            "requesting log page from daemon"
         );
         let response = client
-            .request(&ApiRequest::GetLogs {
-                name: name.clone(),
-                project: None,
-                lines: None,
-                offset: Some(offset),
-                limit: Some(limit),
-                search: None,
+            .request(&ApiRequest::GetLogsByNumber {
+                form: NumberedForm::Page,
+                name: key.name.clone(),
+                after: key.after,
+                before: key.before,
+                limit: key.limit,
             })
             .await
-            .map_err(|e| TuiError::Connection(e.to_string()))?;
+            .map_err(connection_error);
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                // The view waits on this read. Tell it, so it asks again once connected.
+                if let Some(event) = page_lost_event(cursor, key, epoch, &error) {
+                    let _ = logs_tx.send(event).await;
+                }
+                return Err(error);
+            }
+        };
 
-        if let ApiResponse::Logs {
-            lines, total_count, ..
-        } = response
-        {
-            tracing::debug!(
-                socket = %socket_path.display(),
-                request = "GetLogs",
-                name = %name,
-                offset,
-                limit,
-                returned_lines = lines.len(),
-                total_count = total_count.unwrap_or(0),
-                "received historical log page from daemon"
-            );
-            let _ = page_tx
-                .send(PageFetchResult {
-                    name,
-                    offset,
-                    lines: lines.into_iter().map(|l| l.into()).collect(),
-                    total_count: total_count.unwrap_or(0),
-                })
-                .await;
+        if let Some(event) = page_event(cursor, key, epoch, response) {
+            let _ = logs_tx.send(event).await;
         }
 
         return Ok(());
@@ -475,10 +643,7 @@ async fn handle_command(
         "sending daemon request"
     );
 
-    let response = client
-        .request(&request)
-        .await
-        .map_err(|e| TuiError::Connection(e.to_string()))?;
+    let response = client.request(&request).await.map_err(connection_error)?;
 
     // Handle response
     match response {
@@ -566,11 +731,222 @@ mod tests {
         assert_eq!(command_name(&ClientCommand::RefreshStatus), "Status");
         assert_eq!(
             command_name(&ClientCommand::FetchPage {
-                name: "*".to_string(),
-                offset: 0,
-                limit: 10,
+                key: key("*"),
+                epoch: 0,
             }),
-            "GetLogs"
+            "GetLogsByNumber"
         );
+    }
+
+    fn key(name: &str) -> PageKey {
+        PageKey {
+            name: name.to_string(),
+            after: None,
+            before: Some(10),
+            limit: 5,
+        }
+    }
+
+    fn reply(token: Option<&str>, numbers: &[u64]) -> ApiResponse {
+        ApiResponse::NumberedLogs {
+            lines: numbers
+                .iter()
+                .map(|&number| zaz_daemon::NumberedLine {
+                    number,
+                    line: zaz_daemon::LogLine::process("web", format!("line {number}")),
+                })
+                .collect(),
+            store_token: token.map(str::to_string),
+            skipped: Some(0),
+            rows_before: Some(0),
+            dropped: 0,
+        }
+    }
+
+    #[test]
+    fn a_follow_reply_moves_the_cursor_to_its_last_number() {
+        let mut state = LogCursor::default();
+
+        let event = follow_event(&mut state, reply(Some("a"), &[4, 5, 6]));
+
+        assert!(matches!(event, Some(LogEvent::Follow { ref lines, .. }) if lines.len() == 3));
+        assert_eq!(state.cursor, Some(6));
+        assert_eq!(state.token.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn a_reply_with_no_token_resets_nothing() {
+        let mut state = LogCursor::default();
+        follow_event(&mut state, reply(Some("a"), &[4, 5, 6]));
+
+        let event = follow_event(&mut state, reply(None, &[]));
+
+        assert!(matches!(event, Some(LogEvent::NoStore)));
+        assert_eq!(state.cursor, Some(6));
+        assert_eq!(state.token.as_deref(), Some("a"));
+        assert_eq!(state.epoch, 0);
+    }
+
+    #[test]
+    fn a_new_token_drops_the_reply_and_the_cursor() {
+        let mut state = LogCursor::default();
+        follow_event(&mut state, reply(Some("a"), &[4, 5, 6]));
+
+        let event = follow_event(&mut state, reply(Some("b"), &[1, 2]));
+
+        assert!(matches!(event, Some(LogEvent::Reset)));
+        assert_eq!(state.cursor, None, "the next read starts with no cursor");
+        assert_eq!(state.token.as_deref(), Some("b"));
+        assert_eq!(state.epoch, 1);
+
+        // The read after it starts over from the newest lines, and is taken.
+        let event = follow_event(&mut state, reply(Some("b"), &[1, 2]));
+        assert!(matches!(event, Some(LogEvent::Follow { ref lines, .. }) if lines.len() == 2));
+        assert_eq!(state.cursor, Some(2));
+    }
+
+    #[test]
+    fn a_follow_error_keeps_the_cursor() {
+        let mut state = LogCursor::default();
+        follow_event(&mut state, reply(Some("a"), &[4, 5, 6]));
+
+        let event = follow_event(&mut state, ApiResponse::error("log read failed: busy"));
+
+        assert!(matches!(event, Some(LogEvent::FollowError(ref m)) if m.contains("busy")));
+        assert_eq!(state.cursor, Some(6));
+    }
+
+    #[test]
+    fn a_page_asked_before_a_reset_is_dropped() {
+        let mut state = LogCursor::default();
+        follow_event(&mut state, reply(Some("a"), &[4]));
+        follow_event(&mut state, reply(Some("b"), &[]));
+        assert_eq!(state.epoch, 1);
+
+        // Sent when the sender had seen no reset, and answered by the new store.
+        let stale = page_event(&mut state, key("*"), 0, reply(Some("b"), &[1, 2]));
+        assert!(stale.is_none());
+
+        let current = page_event(&mut state, key("*"), 1, reply(Some("b"), &[1, 2]));
+        assert!(matches!(current, Some(LogEvent::Page { ref lines, .. }) if lines.len() == 2));
+    }
+
+    #[test]
+    fn a_page_with_a_new_token_resets_and_is_not_applied() {
+        let mut state = LogCursor::default();
+        follow_event(&mut state, reply(Some("a"), &[4]));
+
+        let event = page_event(&mut state, key("*"), 0, reply(Some("b"), &[1, 2]));
+
+        assert!(matches!(event, Some(LogEvent::Reset)));
+        assert_eq!(state.cursor, None);
+    }
+
+    #[test]
+    fn a_page_from_a_daemon_with_no_store_is_an_error_not_an_empty_page() {
+        let mut state = LogCursor::default();
+
+        let event = page_event(&mut state, key("*"), 0, reply(None, &[]));
+
+        assert!(matches!(event, Some(LogEvent::PageError { .. })));
+        assert_eq!(state.token, None);
+    }
+
+    #[test]
+    fn a_failed_page_read_names_its_key() {
+        let mut state = LogCursor::default();
+
+        let event = page_event(
+            &mut state,
+            key("web"),
+            0,
+            ApiResponse::error("log read failed: database is locked"),
+        );
+
+        match event {
+            Some(LogEvent::PageError { key, message }) => {
+                assert_eq!(key.name, "web");
+                assert!(message.contains("locked"));
+            }
+            other => panic!("expected a page error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unexpected_reply_to_a_page_read_is_an_error_not_silence() {
+        let mut state = LogCursor::default();
+
+        let event = page_event(&mut state, key("*"), 0, status_response());
+
+        assert!(
+            matches!(event, Some(LogEvent::PageError { ref message, .. }) if message.contains("unexpected")),
+            "{event:?}"
+        );
+    }
+
+    fn status_response() -> ApiResponse {
+        ApiResponse::Status {
+            state: DaemonState::default(),
+        }
+    }
+
+    #[test]
+    fn a_lost_page_read_is_an_error_unless_a_reset_came_after_it() {
+        let mut state = LogCursor::default();
+        let error = TuiError::Connection("broken pipe".to_string());
+
+        let event = page_lost_event(&state, key("web"), 0, &error);
+        assert!(
+            matches!(event, Some(LogEvent::PageError { ref key, ref message }) if key.name == "web" && message.contains("broken pipe")),
+            "{event:?}"
+        );
+
+        state.epoch = 1;
+        assert!(page_lost_event(&state, key("web"), 0, &error).is_none());
+    }
+
+    /// A socket that takes one request and hangs up.
+    async fn hanging_up_client() -> (Client, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("zaz-tui-hangup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hangup.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            let _ = tokio::io::BufReader::new(stream).read_line(&mut line).await;
+        });
+        let client = Client::connect(&path).await.unwrap();
+        (client, dir)
+    }
+
+    #[tokio::test]
+    async fn a_page_read_lost_to_a_dropped_connection_reports_an_error() {
+        let (mut client, dir) = hanging_up_client().await;
+        let mut cursor = LogCursor::default();
+        let (state_tx, _state_rx) = mpsc::channel(4);
+        let (logs_tx, mut logs_rx) = mpsc::channel(4);
+
+        let result = handle_command(
+            &mut client,
+            ClientCommand::FetchPage {
+                key: key("web"),
+                epoch: 0,
+            },
+            &mut cursor,
+            &state_tx,
+            &logs_tx,
+            Path::new("/unused"),
+        )
+        .await;
+
+        assert!(result.is_err(), "the connection is lost");
+        match logs_rx.try_recv() {
+            Ok(LogEvent::PageError { key, .. }) => assert_eq!(key.name, "web"),
+            other => panic!("expected a page error, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
