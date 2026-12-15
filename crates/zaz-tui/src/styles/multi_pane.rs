@@ -252,7 +252,7 @@ impl StyleRenderer for MultiPaneStyle {
             KeyCode::Char('R') => KeyResult::RestartAll,
             KeyCode::Char('c') => {
                 if let Some(process) = self.get_process_at_index(app, app.selected_pane) {
-                    app.logs.numbered_clear_view(&process.name);
+                    app.logs.clear_log_view(&process.name);
                 }
                 app.pane_anchor.insert(app.selected_pane, 0);
                 app.pane_loading.insert(app.selected_pane, false);
@@ -346,7 +346,7 @@ impl StyleRenderer for MultiPaneStyle {
 
     fn log_dimensions(&self, app: &App) -> (usize, usize) {
         if let Some(process) = self.get_process_at_index(app, app.selected_pane) {
-            let total = app.logs.numbered_total(&process.name);
+            let total = app.logs.log_total(&process.name);
             (app.pane_height(app.selected_pane), total)
         } else {
             (20, 0)
@@ -688,7 +688,7 @@ impl MultiPaneStyle {
         let visible_height = area.height.saturating_sub(2) as usize;
 
         // Per-pane scroll handling
-        let view = app.logs.numbered_view(
+        let view = app.logs.log_view(
             &process.name,
             app.pane_view_anchor(pane_index),
             visible_height,
@@ -892,7 +892,12 @@ impl MultiPaneStyle {
             Span::styled(follow_icon, follow_style),
             Span::raw(&filter_status),
         ];
-        if let Some(notice) = app.dropped_notice() {
+        let notices = app
+            .reduced_mode_notice()
+            .map(str::to_string)
+            .into_iter()
+            .chain(app.dropped_notice());
+        for notice in notices {
             status_spans.push(Span::raw(" │ "));
             status_spans.push(Span::styled(notice, Style::default().fg(Color::Yellow)));
         }

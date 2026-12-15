@@ -131,7 +131,7 @@ impl StyleRenderer for FullStyle {
             }
             KeyCode::Char('R') => KeyResult::RestartAll,
             KeyCode::Char('c') => {
-                app.logs.numbered_clear_view("*");
+                app.logs.clear_log_view("*");
                 app.log_anchor = 0;
                 app.log_loading = false;
                 KeyResult::SetStatus("Logs cleared".to_string())
@@ -232,7 +232,7 @@ impl StyleRenderer for FullStyle {
     }
 
     fn log_dimensions(&self, app: &App) -> (usize, usize) {
-        (app.log_visible_height, app.logs.numbered_total("*"))
+        (app.log_visible_height, app.logs.log_total("*"))
     }
 }
 
@@ -519,9 +519,7 @@ impl FullStyle {
 
         let visible_height = area.height.saturating_sub(2) as usize;
 
-        let view = app
-            .logs
-            .numbered_view("*", app.full_anchor(), visible_height);
+        let view = app.logs.log_view("*", app.full_anchor(), visible_height);
         let total_lines = view.total;
         let scroll_offset = view.first_position;
         let display_lines = view.entries;
@@ -769,15 +767,22 @@ impl FullStyle {
     }
 }
 
-/// The status bar's note on lines the daemon dropped, when there are any.
+/// The status bar's notes on the log: that it reads in reduced mode, and the lines the daemon
+/// dropped, when either holds.
 fn dropped_spans(app: &App) -> Vec<Span<'static>> {
-    match app.dropped_notice() {
-        Some(notice) => vec![
-            Span::raw(" │ "),
-            Span::styled(notice, Style::default().fg(Color::Yellow)),
-        ],
-        None => Vec::new(),
-    }
+    let notices = app
+        .reduced_mode_notice()
+        .map(str::to_string)
+        .into_iter()
+        .chain(app.dropped_notice());
+    notices
+        .flat_map(|notice| {
+            [
+                Span::raw(" │ "),
+                Span::styled(notice, Style::default().fg(Color::Yellow)),
+            ]
+        })
+        .collect()
 }
 
 /// The duration after a task's name. It shows only once the task finished, since a rebuilt group

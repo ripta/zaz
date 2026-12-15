@@ -238,7 +238,10 @@ already holds, shows the error at the bottom of the log view, and keeps
 polling. When SQLite and the backlog recover, the error goes and the view
 follows the new lines again, including the lines that waited in the backlog.
 A page read that fails shows its error in the scrolled view, and is tried
-again when the view moves or after a short wait.
+again when the view moves or after a short wait. A daemon older than the TUI
+cannot read by number, and the TUI then shows no error for a SQLite write
+failure. See [Reduced mode against an older
+daemon](tui.md#reduced-mode-against-an-older-daemon).
 
 #### Distinction from debug log files
 

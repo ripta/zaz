@@ -1,6 +1,6 @@
 //! Application state and logic.
 
-use crate::daemon::{ClientCommand, DaemonConnection, LogEvent, PageKey};
+use crate::daemon::{ClientCommand, DaemonConnection, LogEvent, PageKey, ReadMode};
 use crate::logs::LogBuffer;
 use crate::styles::{get_renderer, KeyResult};
 use crate::{events, Event, TuiError};
@@ -170,6 +170,15 @@ pub struct App {
     was_connected: bool,
 }
 
+/// What the TUI says when it latches legacy mode against a daemon older than itself.
+///
+/// It follows the MCP server's too-old-daemon text. The status line cuts it short, so it leads
+/// with the risk and the fix, then points to `docs/tui.md`, which holds the same text.
+pub const LEGACY_NOTICE: &str = "The log view can miss log lines, because the running daemon is older than this zaz. Run `zaz stop`, then `zaz start`, to replace it. That stops the running services. See \"Reduced mode against an older daemon\" in docs/tui.md. The reduced mode can miss a line with the same timestamp as the newest one shown, a line that reaches the store after a later-stamped one, and a burst of more than 500 lines between two polls. A SQLite write failure leaves the view still, with no error. A cleared view shows no new lines once retention holds the count flat.";
+
+/// The status bar's lasting mark of legacy mode. The notice expires, and this does not.
+pub const LEGACY_MARKER: &str = "reduced log mode: older daemon";
+
 /// A transient status message that auto-expires.
 #[derive(Debug, Clone)]
 pub struct TransientMessage {
@@ -287,9 +296,9 @@ impl App {
     /// Move the all-process view by `delta` lines, down for a positive one. A manual scroll
     /// leaves follow mode.
     pub fn scroll_logs(&mut self, delta: isize) {
-        let anchor =
-            self.logs
-                .numbered_step("*", self.full_anchor(), delta, self.log_visible_height);
+        let anchor = self
+            .logs
+            .log_step("*", self.full_anchor(), delta, self.log_visible_height);
         self.logs.disable_follow();
         self.log_anchor = anchor;
     }
@@ -302,7 +311,7 @@ impl App {
 
     /// Jump to the newest line of the all-process view, and follow.
     pub fn scroll_logs_to_bottom(&mut self) {
-        self.log_anchor = self.logs.numbered_bottom("*", self.log_visible_height);
+        self.log_anchor = self.logs.log_bottom("*", self.log_visible_height);
         self.logs.enable_follow();
     }
 
@@ -310,7 +319,7 @@ impl App {
     /// it is.
     pub fn toggle_logs_follow(&mut self) {
         if self.logs.is_following() {
-            self.log_anchor = self.logs.numbered_bottom("*", self.log_visible_height);
+            self.log_anchor = self.logs.log_bottom("*", self.log_visible_height);
             self.logs.disable_follow();
         } else {
             self.logs.enable_follow();
@@ -329,8 +338,8 @@ impl App {
         let visible = self.pane_height(pane);
         let anchor = self
             .logs
-            .numbered_step(name, self.pane_view_anchor(pane), delta, visible);
-        let bottom = self.logs.numbered_bottom(name, visible);
+            .log_step(name, self.pane_view_anchor(pane), delta, visible);
+        let bottom = self.logs.log_bottom(name, visible);
         if !keep_follow_at_bottom || anchor < bottom {
             self.pane_follow.insert(pane, false);
         }
@@ -345,7 +354,7 @@ impl App {
 
     /// Jump to a pane's newest line, and follow.
     pub fn scroll_pane_to_bottom(&mut self, pane: usize, name: &str) {
-        let bottom = self.logs.numbered_bottom(name, self.pane_height(pane));
+        let bottom = self.logs.log_bottom(name, self.pane_height(pane));
         self.pane_anchor.insert(pane, bottom);
         self.pane_follow.insert(pane, true);
     }
@@ -353,7 +362,7 @@ impl App {
     /// Turn follow mode of a pane on or off. Turning it off keeps the view where it is.
     pub fn toggle_pane_follow(&mut self, pane: usize, name: &str) {
         if self.is_pane_following(pane) {
-            let bottom = self.logs.numbered_bottom(name, self.pane_height(pane));
+            let bottom = self.logs.log_bottom(name, self.pane_height(pane));
             self.pane_anchor.insert(pane, bottom);
             self.pane_follow.insert(pane, false);
         } else {
@@ -369,6 +378,12 @@ impl App {
             1 => Some("1 log line dropped".to_string()),
             n => Some(format!("{n} log lines dropped")),
         }
+    }
+
+    /// What the status bar says while the log views read in legacy mode. A follow that sees no
+    /// gap and no error would otherwise look trustworthy once the notice expires.
+    pub fn reduced_mode_notice(&self) -> Option<&'static str> {
+        (self.logs.mode() == ReadMode::Legacy).then_some(LEGACY_MARKER)
     }
 
     /// The error a log view shows: a page read that failed for it, or else the failed follow
@@ -518,6 +533,37 @@ impl App {
                 self.follow_error = None;
             }
             LogEvent::Reset => self.reset_log_views(),
+            LogEvent::ReadMode { mode, reset } => {
+                if reset {
+                    self.reset_log_views();
+                }
+                self.logs.set_mode(mode);
+                if mode == ReadMode::Legacy {
+                    self.set_error(LEGACY_NOTICE);
+                }
+            }
+            LogEvent::LegacyFollow { lines, total_count } => {
+                self.follow_error = None;
+                for line in lines {
+                    self.logs.push(line);
+                }
+                self.logs.set_total_count("*", total_count);
+            }
+            LogEvent::OffsetPage {
+                name,
+                offset,
+                lines,
+                total_count,
+            } => {
+                self.logs.insert_page(&name, offset, lines, total_count);
+            }
+            LogEvent::OffsetPageError {
+                name,
+                offset,
+                message,
+            } => {
+                self.logs.fail_offset_page(&name, offset, message, now);
+            }
             LogEvent::FollowError(message) => {
                 self.follow_error = Some(message);
             }
@@ -534,10 +580,11 @@ impl App {
         }
     }
 
-    /// Drop everything read by number. The daemon's numbering started over, so the lines, the
-    /// pages, the scroll anchors, and the clear cutoffs match nothing.
+    /// Drop everything read of the daemon's logs. The daemon's numbering started over, or the
+    /// connection reads in another mode, so the lines, the pages, the scroll anchors, and the
+    /// clear cutoffs match nothing.
     fn reset_log_views(&mut self) {
-        self.logs.reset_numbered();
+        self.logs.clear_all();
         self.log_epoch += 1;
         self.log_anchor = 0;
         self.pane_anchor.clear();
@@ -554,14 +601,8 @@ impl App {
     fn request_pages_if_needed(&mut self, now: Instant) {
         match self.style {
             TuiStyle::Full => {
-                let keys = self.logs.plan_page_fetches(
-                    "*",
-                    self.full_anchor(),
-                    self.log_visible_height,
-                    now,
-                );
-                self.send_page_reads(keys);
-                self.log_loading = self.logs.has_pending_pages("*");
+                self.log_loading =
+                    self.read_pages_for("*", self.full_anchor(), self.log_visible_height, now);
             }
             TuiStyle::MultiPane => {
                 let mut processes = Vec::new();
@@ -578,16 +619,60 @@ impl App {
                 let first = self.current_page * per_page;
                 let last = (first + per_page).min(processes.len());
                 for (pane, name) in processes.iter().enumerate().take(last).skip(first) {
-                    let keys = self.logs.plan_page_fetches(
+                    let loading = self.read_pages_for(
                         name,
                         self.pane_view_anchor(pane),
                         self.pane_height(pane),
                         now,
                     );
-                    self.send_page_reads(keys);
-                    let loading = self.logs.has_pending_pages(name);
                     self.pane_loading.insert(pane, loading);
                 }
+            }
+        }
+    }
+
+    /// Plan and send the page reads of one view, by number or by offset as the mode says. Returns
+    /// whether one is in flight for the view.
+    fn read_pages_for(
+        &mut self,
+        name: &str,
+        anchor: Option<u64>,
+        visible: usize,
+        now: Instant,
+    ) -> bool {
+        match self.logs.mode() {
+            ReadMode::Numbered => {
+                let keys = self.logs.plan_page_fetches(name, anchor, visible, now);
+                self.send_page_reads(keys);
+            }
+            ReadMode::Legacy => {
+                let reads = self.logs.plan_offset_fetches(name, anchor, visible, now);
+                self.send_offset_page_reads(name, reads);
+            }
+        }
+        self.logs.has_pending_pages(name)
+    }
+
+    fn send_offset_page_reads(&mut self, name: &str, reads: Vec<(usize, usize)>) {
+        for (offset, limit) in reads {
+            let sent = match self.daemon {
+                Some(ref daemon) => {
+                    tracing::debug!(
+                        socket = %daemon.socket_path().display(),
+                        request = "GetLogs",
+                        name,
+                        offset,
+                        limit,
+                        "scheduling log page read by offset"
+                    );
+                    daemon
+                        .fetch_offset_page(name, offset, limit, self.log_epoch)
+                        .is_ok()
+                }
+                None => false,
+            };
+            if !sent {
+                self.logs.unsent_offset_page(name, offset);
             }
         }
     }
@@ -1245,8 +1330,8 @@ mod tests {
     fn a_reset_drops_the_tail_the_anchors_and_the_cutoffs() {
         let mut app = App::default();
         follow(&mut app, "web", 1..=50, 0);
-        app.logs.numbered_clear_view("*");
-        app.logs.numbered_clear_view("web");
+        app.logs.clear_log_view("*");
+        app.logs.clear_log_view("web");
         app.log_anchor = 7;
         app.pane_anchor.insert(0, 9);
         app.follow_error = Some("log read failed".to_string());
@@ -1256,13 +1341,13 @@ mod tests {
         assert_eq!(app.log_anchor, 0);
         assert!(app.pane_anchor.is_empty());
         assert_eq!(app.logs.last_number(), 0);
-        assert_eq!(app.logs.numbered_total("*"), 0);
+        assert_eq!(app.logs.log_total("*"), 0);
         assert!(app.follow_error.is_none());
 
         // The new store's lines show whole, with no cutoff left over from the old numbering.
         follow(&mut app, "web", 1..=5, 0);
-        assert_eq!(app.logs.numbered_total("*"), 5);
-        assert_eq!(app.logs.numbered_view("web", None, 10).entries.len(), 5);
+        assert_eq!(app.logs.log_total("*"), 5);
+        assert_eq!(app.logs.log_view("web", None, 10).entries.len(), 5);
     }
 
     #[test]
@@ -1285,7 +1370,7 @@ mod tests {
         // New lines arrive. The view stays on its line.
         follow(&mut app, "web", 101..=150, 0);
         assert_eq!(app.log_anchor, 80);
-        let view = app.logs.numbered_view("*", app.full_anchor(), 10);
+        let view = app.logs.log_view("*", app.full_anchor(), 10);
         assert!(view.entries[0]
             .as_ref()
             .unwrap()
@@ -1427,5 +1512,274 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(text.contains("4 log lines dropped"), "{text}");
+    }
+
+    // === Reading logs by offset from an older daemon ===
+
+    fn legacy_follow(app: &mut App, numbers: std::ops::RangeInclusive<u64>, total: usize) {
+        let lines = numbers
+            .map(|n| LogLine {
+                timestamp: n * 10,
+                process: "web".to_string(),
+                group: None,
+                content: format!("web line {n}"),
+                source: LogSource::Process,
+            })
+            .collect();
+        app.apply_log_event(
+            LogEvent::LegacyFollow {
+                lines,
+                total_count: total,
+            },
+            Instant::now(),
+        );
+    }
+
+    fn latch_legacy(app: &mut App, reset: bool) {
+        app.apply_log_event(
+            LogEvent::ReadMode {
+                mode: ReadMode::Legacy,
+                reset,
+            },
+            Instant::now(),
+        );
+    }
+
+    #[test]
+    fn the_legacy_notice_names_what_the_reduced_mode_can_miss_and_how_to_replace_the_daemon() {
+        for part in [
+            "can miss log lines",
+            "older than this zaz",
+            "Reduced mode against an older daemon",
+            "docs/tui.md",
+            "same timestamp as the newest one shown",
+            "reaches the store after a later-stamped one",
+            "more than 500 lines between two polls",
+            "SQLite write failure leaves the view still, with no error",
+            "cleared view shows no new lines once retention holds the count flat",
+            "`zaz stop`, then `zaz start`",
+            "stops the running services",
+        ] {
+            assert!(LEGACY_NOTICE.contains(part), "the notice lacks: {part}");
+        }
+    }
+
+    #[test]
+    fn latching_legacy_mode_shows_the_notice_as_an_error_and_reads_by_offset() {
+        let mut app = App::default();
+        assert_eq!(app.logs.mode(), ReadMode::Numbered);
+
+        latch_legacy(&mut app, true);
+
+        assert_eq!(app.logs.mode(), ReadMode::Legacy);
+        let message = app.active_transient_message().expect("a notice");
+        assert!(message.is_error);
+        assert_eq!(message.text, LEGACY_NOTICE);
+    }
+
+    #[test]
+    fn a_reconnect_to_the_same_old_daemon_shows_the_notice_again_and_resets_nothing() {
+        let mut app = App::default();
+        latch_legacy(&mut app, true);
+        legacy_follow(&mut app, 1..=30, 30);
+        app.clear_status();
+
+        latch_legacy(&mut app, false);
+
+        assert!(app.active_transient_message().is_some_and(|m| m.is_error));
+        assert_eq!(app.logs.log_total("*"), 30, "the lines held stay");
+    }
+
+    #[test]
+    fn legacy_lines_follow_and_scroll_by_offset() {
+        let mut app = App {
+            log_visible_height: 10,
+            ..App::default()
+        };
+        latch_legacy(&mut app, true);
+        legacy_follow(&mut app, 1..=100, 100);
+        assert!(render(&mut app).contains("web line 100"));
+
+        app.scroll_logs(-5);
+        assert!(!app.logs.is_following());
+        // The render set the visible height. The view moved five rows up from the newest window.
+        assert_eq!(app.log_anchor, (100 - app.log_visible_height - 5) as u64);
+
+        // A line that arrives moves the offsets, so the view moves with the end, as it always has.
+        legacy_follow(&mut app, 101..=101, 101);
+        assert_eq!(app.logs.log_total("*"), 101);
+        app.scroll_logs_to_top();
+        assert_eq!(app.log_anchor, 0);
+        assert!(render(&mut app).contains("web line 1"));
+
+        app.scroll_logs_to_bottom();
+        assert!(app.logs.is_following());
+        assert!(render(&mut app).contains("web line 101"));
+    }
+
+    #[test]
+    fn a_failed_legacy_follow_read_shows_its_error_until_a_read_succeeds() {
+        let mut app = App::default();
+        latch_legacy(&mut app, true);
+        legacy_follow(&mut app, 1..=3, 3);
+
+        app.apply_log_event(
+            LogEvent::FollowError("log query failed: database is locked".to_string()),
+            Instant::now(),
+        );
+        app.transient_message = None;
+        let screen = render(&mut app);
+        assert!(screen.contains("web line 3"), "{screen}");
+        assert!(screen.contains("database is locked"), "{screen}");
+
+        legacy_follow(&mut app, 4..=4, 4);
+        assert!(!render(&mut app).contains("database is locked"));
+    }
+
+    #[test]
+    fn a_failed_legacy_page_read_shows_its_error_in_the_scrolled_view() {
+        let mut app = App {
+            log_visible_height: 10,
+            ..App::default()
+        };
+        latch_legacy(&mut app, true);
+        legacy_follow(&mut app, 501..=1000, 1000);
+        app.scroll_logs(-600);
+        assert_eq!(app.log_anchor, 390);
+
+        let now = Instant::now();
+        let reads =
+            app.logs
+                .plan_offset_fetches("*", app.full_anchor(), app.log_visible_height, now);
+        assert!(!reads.is_empty());
+        for (offset, _) in reads {
+            app.apply_log_event(
+                LogEvent::OffsetPageError {
+                    name: "*".to_string(),
+                    offset,
+                    message: "log query failed: busy".to_string(),
+                },
+                now,
+            );
+        }
+
+        let screen = render(&mut app);
+        assert!(screen.contains("log query failed: busy"), "{screen}");
+    }
+
+    #[test]
+    fn a_mode_change_drops_the_tail_the_pages_the_anchors_and_the_cutoffs() {
+        let mut app = App {
+            log_visible_height: 10,
+            ..App::default()
+        };
+        latch_legacy(&mut app, true);
+        legacy_follow(&mut app, 501..=1000, 1000);
+        app.scroll_logs(-600);
+        let reads = app
+            .logs
+            .plan_offset_fetches("*", app.full_anchor(), 10, Instant::now());
+        assert!(!reads.is_empty());
+        app.logs.clear_log_view("web");
+        app.pane_anchor.insert(0, 9);
+        app.follow_error = Some("log query failed".to_string());
+
+        app.apply_log_event(
+            LogEvent::ReadMode {
+                mode: ReadMode::Numbered,
+                reset: true,
+            },
+            Instant::now(),
+        );
+
+        assert_eq!(app.logs.mode(), ReadMode::Numbered);
+        assert_eq!(app.log_anchor, 0);
+        assert!(app.pane_anchor.is_empty());
+        assert!(app.follow_error.is_none());
+        assert!(!app.log_loading);
+
+        // The new daemon's lines show whole. Nothing of the old tail, the page cache, or the
+        // clear cutoff is left, in either model.
+        follow(&mut app, "web", 1..=5, 0);
+        assert_eq!(app.logs.log_total("*"), 5);
+        assert_eq!(app.logs.log_view("web", None, 10).entries.len(), 5);
+        app.logs.set_mode(ReadMode::Legacy);
+        assert_eq!(app.logs.log_total("*"), 0, "the offset model is empty");
+        assert!(!app.logs.has_pending_pages("*"));
+    }
+
+    #[test]
+    fn a_mode_event_that_resets_bumps_the_epoch_and_one_that_does_not_leaves_it() {
+        let mut app = App::default();
+        assert_eq!(app.log_epoch, 0);
+
+        latch_legacy(&mut app, true);
+        assert_eq!(app.log_epoch, 1);
+
+        // The daemon task's epoch moves in step, so it drops pages asked before the reset. A
+        // reconnect that changes nothing leaves it alone.
+        latch_legacy(&mut app, false);
+        assert_eq!(app.log_epoch, 1);
+    }
+
+    #[test]
+    fn a_lasting_marker_shows_in_both_styles_while_legacy_mode_holds_and_clears_with_the_mode() {
+        for style in [TuiStyle::Full, TuiStyle::MultiPane] {
+            let mut app = App {
+                style,
+                ..App::default()
+            };
+            legacy_follow(&mut app, 1..=3, 3);
+            assert!(
+                !render(&mut app).contains("reduced log mode"),
+                "{style:?} shows no marker in numbered mode"
+            );
+
+            latch_legacy(&mut app, true);
+            assert!(
+                render(&mut app).contains("reduced log mode: older daemon"),
+                "{style:?}"
+            );
+
+            // The notice goes after a while. The marker stays.
+            app.clear_status();
+            assert!(
+                render(&mut app).contains("reduced log mode: older daemon"),
+                "{style:?}"
+            );
+
+            // A reconnect to the same older daemon changes nothing.
+            latch_legacy(&mut app, false);
+            assert!(
+                render(&mut app).contains("reduced log mode: older daemon"),
+                "{style:?}"
+            );
+
+            // A daemon that reads by number clears it.
+            app.apply_log_event(
+                LogEvent::ReadMode {
+                    mode: ReadMode::Numbered,
+                    reset: true,
+                },
+                Instant::now(),
+            );
+            assert_eq!(app.reduced_mode_notice(), None);
+            assert!(!render(&mut app).contains("reduced log mode"), "{style:?}");
+        }
+    }
+
+    #[test]
+    fn the_marker_shows_beside_the_dropped_line_count() {
+        let mut app = App::default();
+        latch_legacy(&mut app, true);
+        follow_dropping(&mut app, 1..=3, 4);
+
+        let screen = render(&mut app);
+
+        assert!(
+            screen.contains("reduced log mode: older daemon"),
+            "{screen}"
+        );
+        assert!(screen.contains("4 log lines dropped"), "{screen}");
     }
 }

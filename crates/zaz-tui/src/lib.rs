@@ -16,7 +16,7 @@ mod ui;
 pub use app::{App, Focus, InputMode, QuitAction, TuiStyle};
 pub use daemon::{
     ClientCommand, DaemonConnection, LogEvent, LogLine, LogSource, NumberedLogLine, PageKey,
-    POLL_INTERVAL,
+    ReadMode, POLL_INTERVAL,
 };
 pub use error::TuiError;
 pub use events::Event;

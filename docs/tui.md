@@ -66,6 +66,8 @@ Narrow or short terminals collapse the bar to the state text alone.
 Each log view reads the daemon's log by line number. The daemon numbers every
 line in the order it stores them (see [cli.md](cli.md#reads-by-number)), and
 the TUI finds a line by its number, never by how many lines come before it.
+A daemon that predates reads by number is the exception. See
+[Reduced mode against an older daemon](#reduced-mode-against-an-older-daemon).
 
 The title of a log view reads `Logs (a-b/N)`: the position of the first and
 last row shown, out of the rows the TUI counts. The daemon gives the TUI its
@@ -77,7 +79,7 @@ such read. Leaving follow mode makes that read. A count that is off never
 changes which lines show.
 
 - **Follow mode** reads the newest lines after the last one received, up to
-  10,000 lines each poll, one read a poll. A service that prints more than
+  10,000 lines each poll, one follow read a poll. A service that prints more than
   that between two polls leaves a gap. The all-process view then restarts at
   the first line after the gap, and the lines before it come from pages.
   Panes of quiet processes keep the lines they held.
@@ -100,6 +102,61 @@ changes which lines show.
 - **A restarted daemon** starts its numbering over. The TUI drops the lines it
   held, its pages, its scroll position, its dropped-line count, and any clear, and follows the new
   numbering from the newest lines.
+
+### Reduced mode against an older daemon
+
+Quitting the TUI leaves the daemon running, and autostart reuses it, so a TUI
+that was upgraded can meet a daemon that was not. Such a daemon cannot read by
+number. On each connection the TUI sends the numbered read first. A daemon that
+does not know the request answers with an unknown-request error, and the TUI
+reads in reduced mode for the rest of that connection. Any other error is shown
+as a failed read, as above, and the next poll asks by number again.
+
+In reduced mode the log views read as they did before reads by number:
+
+- **Follow mode** reads the row count and then the last 500 rows by offset, from
+  the same store, so each poll makes two reads. This differs from the one follow
+  read a poll of the numbered mode. Offset pages and the tail come from one
+  order, so they line up. The TUI shows the rows that are newer than the
+  newest timestamp it has seen.
+- **Scrolling** fetches pages of 200 lines by offset. A page that fails shows its
+  error in the scrolled view, and is tried again after two seconds. A failed
+  read of the tail shows its error at the bottom of the log view, until a read
+  succeeds.
+
+The TUI shows a notice once on each connection that reads in reduced mode, as
+an error in the status bar. A reconnect to the same older daemon shows it
+again. The notice expires after a few seconds. While reduced mode holds, the
+status bar of both styles also shows `reduced log mode: older daemon`, beside
+the dropped-line count, so a follow that shows no error is not read as one that
+missed nothing. The marker goes when the mode changes. The status bar cuts a
+long line short, so the full text of the notice is here:
+
+> The log view can miss log lines, because the running daemon is older than this
+> zaz. Run `zaz stop`, then `zaz start`, to replace it. That stops the running
+> services. See "Reduced mode against an older daemon" in docs/tui.md. The
+> reduced mode can miss a line with the same timestamp as the newest one shown,
+> a line that reaches the store after a later-stamped one, and a burst of more
+> than 500 lines between two polls. A SQLite write failure leaves the view still,
+> with no error. A cleared view shows no new lines once retention holds the
+> count flat.
+
+What reduced mode can miss:
+
+- A line stamped with the same millisecond as the newest line already shown.
+- A line that reaches the store after a line stamped later than it.
+- Lines past 500 that arrive between two polls.
+- A SQLite write failure. The older daemon never stores the line and answers
+  without an error, so the view stays still. A read that fails shows its error.
+- New lines in a cleared view, once the daemon's retention holds the row count
+  flat.
+
+`zaz stop`, then `zaz start`, replaces the daemon with this version. It stops the
+services the daemon runs.
+
+A reconnect that changes the mode, to a daemon that reads by number or to one
+that does not, drops the lines held, the pages, the scroll position, and any
+clear, as a restarted daemon does.
 
 ## Keyboard shortcuts
 

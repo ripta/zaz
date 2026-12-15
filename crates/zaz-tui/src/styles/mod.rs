@@ -136,7 +136,7 @@ pub trait StyleRenderer: Send + Sync {
     ///
     /// Used for calculating scroll limits. Returns (visible_height, total_lines).
     fn log_dimensions(&self, app: &App) -> (usize, usize) {
-        (20, app.logs.numbered_total("*")) // Default: 20 visible lines
+        (20, app.logs.log_total("*")) // Default: 20 visible lines
     }
 }
 
