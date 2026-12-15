@@ -338,11 +338,12 @@ A reply also carries:
   the numbers a client holds, so it resets nothing.
 - `skipped`, in a `follow` reply, counts the new lines the reply left out
   because more than `limit` were new. They are the oldest of the new lines.
+  With no `after`, it counts every row before the lines returned.
 - `rows_before`, in a `page` reply, counts the rows the same store holds
   before the page, for the same process filter.
 - `dropped` counts the lines the store dropped since the token was made,
-  past the cap on lines waiting for SQLite or because SQLite rejected them
-  on their own.
+  past the cap on lines waiting for SQLite, past the log memory limit in
+  bytes, or because SQLite rejected them on their own.
 
 ## Subcommands
 

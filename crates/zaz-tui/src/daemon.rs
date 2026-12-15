@@ -96,7 +96,7 @@ pub enum LogEvent {
         lines: Vec<NumberedLogLine>,
         /// How many new lines the daemon left out because more than the limit were new.
         skipped: usize,
-        /// How many lines the daemon dropped while SQLite refused them. Nothing shows it yet.
+        /// How many lines the daemon dropped while SQLite refused them. The status bar shows it while it is not zero.
         dropped: u64,
     },
     /// The daemon has no log store yet. Nothing is held or reset.
@@ -1140,6 +1140,30 @@ mod tests {
         assert!(matches!(event, Some(LogEvent::Follow { ref lines, .. }) if lines.len() == 3));
         assert_eq!(state.cursor, Some(6));
         assert_eq!(state.token.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn a_follow_reply_carries_its_skipped_and_dropped_counts() {
+        let mut state = LogCursor::default();
+        let mut response = reply(Some("a"), &[4, 5, 6]);
+        if let ApiResponse::NumberedLogs {
+            skipped, dropped, ..
+        } = &mut response
+        {
+            *skipped = Some(7);
+            *dropped = 3;
+        }
+
+        let event = follow_event(&mut state, response);
+
+        assert!(matches!(
+            event,
+            Some(LogEvent::Follow {
+                skipped: 7,
+                dropped: 3,
+                ..
+            })
+        ));
     }
 
     #[test]
