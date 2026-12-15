@@ -301,12 +301,48 @@ Two behaviors are worth flagging for scripted consumers:
   `offset` and `limit`. When the daemon prunes rows mid-read — which
   happens after every batch write and on a bounded periodic cadence —
   the page after the one you just received may have shifted underneath
-  you. A cursor-based pagination contract is a future proposal; the
-  current MCP and CLI request shape stays offset-based.
+  you. [Reads by number](#reads-by-number) do not shift. The MCP and CLI
+  request shape stays offset-based.
 - **Group rename semantics.** `group_name` on each row is a write-time
   snapshot, so renaming a group in `zaz.toml` does not retroactively
   retag historical rows. Filter by process name or by the original
   group name to reach logs written before the rename.
+
+### Reads by number
+
+A client that follows the log, or pages through it, can read lines by
+number instead of by offset. The daemon socket takes one request for it,
+`get_logs_by_number`, and answers with a `numbered_logs` reply. The
+request has two forms, chosen by its `form` field:
+
+- `follow` returns the newest lines after the number in `after`, up to
+  `limit`. It reads `*` only, and takes no `before`. With no `after` it
+  returns the newest `limit` lines.
+- `page` returns up to `limit` lines after one number, before another, or
+  both. It reads `*` or one process. With only `before`, the page holds
+  the lines nearest `before`. Otherwise it holds the lines nearest
+  `after`.
+
+Each line in a reply carries a `number` beside the line's own fields. A
+number increases in the order lines are stored, so a client resumes after
+the last number it holds. A gap in the numbers of an all-process `follow`
+read marks a line the store evicted.
+
+A reply also carries:
+
+- `store_token` names one run of the log store. A token that differs from
+  the one a client holds means numbering started over, so every number the
+  client holds matches nothing. The client drops its position and starts
+  from the newest lines. A reply with no `store_token` means the daemon has
+  no store yet, such as while it loads its config. It says nothing about
+  the numbers a client holds, so it resets nothing.
+- `skipped`, in a `follow` reply, counts the new lines the reply left out
+  because more than `limit` were new. They are the oldest of the new lines.
+- `rows_before`, in a `page` reply, counts the rows the same store holds
+  before the page, for the same process filter.
+- `dropped` counts the lines the store dropped since the token was made,
+  past the cap on lines waiting for SQLite or because SQLite rejected them
+  on their own.
 
 ## Subcommands
 

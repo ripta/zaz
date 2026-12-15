@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
-use zaz_daemon::{is_unknown_request_error, ApiRequest, ApiResponse, LogLine};
+use zaz_daemon::{
+    is_unknown_request_error, ApiRequest, ApiResponse, LogLine, NumberedForm, NumberedLine,
+};
 
 pub fn zaz_bin() -> &'static str {
     env!("CARGO_BIN_EXE_zaz")
@@ -213,6 +215,102 @@ pub fn get_logs_response(
     send_raw_lines(socket, &[&payload])
         .pop()
         .expect("one response per request")
+}
+
+/// What a daemon answered to a read by number.
+pub struct NumberedReply {
+    pub lines: Vec<NumberedLine>,
+    pub store_token: Option<String>,
+    pub skipped: Option<usize>,
+    pub rows_before: Option<usize>,
+    pub dropped: u64,
+}
+
+impl NumberedReply {
+    pub fn numbers(&self) -> Vec<u64> {
+        self.lines.iter().map(|l| l.number).collect()
+    }
+
+    pub fn contents(&self) -> Vec<&str> {
+        self.lines.iter().map(|l| l.line.content.as_str()).collect()
+    }
+}
+
+/// Send `ApiRequest::GetLogsByNumber` and return the response as-is.
+pub fn get_logs_by_number_response(
+    socket: &Path,
+    form: NumberedForm,
+    name: &str,
+    after: Option<u64>,
+    before: Option<u64>,
+    limit: usize,
+) -> ApiResponse {
+    let request = ApiRequest::GetLogsByNumber {
+        form,
+        name: name.to_string(),
+        after,
+        before,
+        limit,
+    };
+    let payload = serde_json::to_string(&request).expect("serialize ApiRequest");
+    send_raw_lines(socket, &[&payload])
+        .pop()
+        .expect("one response per request")
+}
+
+/// Send a read by number and expect a numbered reply.
+pub fn get_logs_by_number(
+    socket: &Path,
+    form: NumberedForm,
+    name: &str,
+    after: Option<u64>,
+    before: Option<u64>,
+    limit: usize,
+) -> NumberedReply {
+    match get_logs_by_number_response(socket, form, name, after, before, limit) {
+        ApiResponse::NumberedLogs {
+            lines,
+            store_token,
+            skipped,
+            rows_before,
+            dropped,
+        } => NumberedReply {
+            lines,
+            store_token,
+            skipped,
+            rows_before,
+            dropped,
+        },
+        other => panic!("expected ApiResponse::NumberedLogs, got {other:?}"),
+    }
+}
+
+/// Follow from `after` every 50ms until a line whose content contains `needle` shows up, and
+/// return every line read since `after`. Panics with what it saw when `timeout` elapses first.
+pub fn follow_until(
+    socket: &Path,
+    after: Option<u64>,
+    needle: &str,
+    timeout: Duration,
+) -> Vec<NumberedLine> {
+    let deadline = Instant::now() + timeout;
+    let mut cursor = after;
+    let mut seen: Vec<NumberedLine> = Vec::new();
+    loop {
+        let reply = get_logs_by_number(socket, NumberedForm::Follow, "*", cursor, None, 1000);
+        if let Some(last) = reply.lines.last() {
+            cursor = Some(last.number);
+        }
+        seen.extend(reply.lines);
+        if seen.iter().any(|l| l.line.content.contains(needle)) {
+            return seen;
+        }
+        if Instant::now() >= deadline {
+            let contents: Vec<&str> = seen.iter().map(|l| l.line.content.as_str()).collect();
+            panic!("timed out waiting for a line containing {needle:?}; saw {contents:?}");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Send raw JSON lines over one connection and return one parsed reply per line.

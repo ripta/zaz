@@ -19,10 +19,11 @@ use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
 use support::{
-    assert_subscribe_requests_are_rejected, await_log_lines, get_logs_response, zaz_bin,
+    assert_subscribe_requests_are_rejected, await_log_lines, get_logs_by_number_response,
+    get_logs_response, zaz_bin,
 };
 use tempfile::TempDir;
-use zaz_daemon::{socket_path_for_config, ApiResponse};
+use zaz_daemon::{socket_path_for_config, ApiResponse, NumberedForm};
 
 /// A workspace layout under a tempdir: the workspace root holds `.zaz/` but no
 /// config; each member is its own project directory with a `.zaz/` and a config.
@@ -1065,6 +1066,30 @@ fn workspace_logs_without_project_are_rejected() {
             "error should explain the project requirement: {message}"
         ),
         other => panic!("bare-* log query should error, got {other:?}"),
+    }
+
+    cleanup(&ws, &[&ws.ws_socket, &a_sock, &b_sock]);
+}
+
+#[test]
+fn workspace_answers_reads_by_number_with_not_supported_yet() {
+    let ws = Workspace::new();
+    let a = ws.member("a", long_running_config());
+    let b = ws.member("b", long_running_config());
+    let a_sock = ws.member_socket(&a);
+    let b_sock = ws.member_socket(&b);
+
+    assert!(ws.start_workspace(&[&a, &b]).status.success());
+    assert!(ws.wait_running(&ws.ws_socket, Duration::from_secs(10)));
+
+    for form in [NumberedForm::Follow, NumberedForm::Page] {
+        let response = get_logs_by_number_response(&ws.ws_socket, form, "*", None, None, 10);
+        match response {
+            ApiResponse::Error { message } => {
+                assert_eq!(message, "not supported in workspace mode yet")
+            }
+            other => panic!("a read by number should be refused, got {other:?}"),
+        }
     }
 
     cleanup(&ws, &[&ws.ws_socket, &a_sock, &b_sock]);

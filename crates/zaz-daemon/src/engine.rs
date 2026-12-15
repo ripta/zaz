@@ -6,7 +6,7 @@ use crate::api::{LogLine, OutputKind};
 use crate::dependency::DependencyResolver;
 use crate::env::{self, GroupEnv, ProcessRef};
 use crate::evaluate::{self, EvaluatedEnv, Prepared};
-use crate::log_storage::{LogQuery, LogQueryResult};
+use crate::log_storage::{LogQuery, LogQueryResult, NumberedRead};
 use crate::run_record::SpawnLedger;
 use crate::sources::{self, SourceIndex};
 use crate::state::{
@@ -1324,7 +1324,7 @@ struct ManagedGroup {
     pending_ready: Option<PendingReady>,
 }
 
-/// Answer a `GetLogs` request from a log store.
+/// Answer a `GetLogs` or `GetLogsByNumber` request from a log store.
 ///
 /// The engine and the daemon host share this, so logs read the same whether or not the engine is
 /// busy applying a config. The caller drains the store first when it needs fresh lines.
@@ -1387,7 +1387,91 @@ pub(crate) fn answer_log_request(
                 }
             }
         }
+        ApiRequest::GetLogsByNumber { .. } => {
+            let read = match numbered_read(&request) {
+                Ok(read) => read,
+                Err(message) => return ApiResponse::error(message),
+            };
+
+            match store.read_numbered(&read) {
+                Ok(reply) => {
+                    let (skipped, rows_before) = match read {
+                        NumberedRead::Follow { .. } => (Some(reply.page.count), None),
+                        NumberedRead::Page { .. } => (None, Some(reply.page.count)),
+                    };
+
+                    ApiResponse::NumberedLogs {
+                        lines: reply.page.lines,
+                        store_token: Some(reply.token),
+                        skipped,
+                        rows_before,
+                        dropped: reply.dropped,
+                    }
+                }
+                Err(e) => ApiResponse::error(format!("log read failed: {e}")),
+            }
+        }
         _ => ApiResponse::error("not a log request"),
+    }
+}
+
+/// The read a `GetLogsByNumber` request asks for, or why it is malformed.
+pub(crate) fn numbered_read(request: &crate::ApiRequest) -> Result<NumberedRead, String> {
+    use crate::{ApiRequest, NumberedForm};
+
+    let ApiRequest::GetLogsByNumber {
+        form,
+        name,
+        after,
+        before,
+        limit,
+    } = request
+    else {
+        return Err("not a read by number".to_string());
+    };
+
+    match form {
+        NumberedForm::Follow => {
+            if name != "*" {
+                return Err("the follow form reads `*` only".to_string());
+            }
+            if before.is_some() {
+                return Err("the follow form takes no `before`".to_string());
+            }
+
+            Ok(NumberedRead::Follow {
+                after: *after,
+                limit: *limit,
+            })
+        }
+        NumberedForm::Page => Ok(NumberedRead::Page {
+            process: (name != "*").then(|| name.clone()),
+            after: *after,
+            before: *before,
+            limit: *limit,
+        }),
+    }
+}
+
+/// The answer to a read by number when there is no store yet: no lines and no token.
+pub(crate) fn numbered_answer_without_store(request: &crate::ApiRequest) -> crate::ApiResponse {
+    use crate::ApiResponse;
+
+    let read = match numbered_read(request) {
+        Ok(read) => read,
+        Err(message) => return ApiResponse::error(message),
+    };
+    let (skipped, rows_before) = match read {
+        NumberedRead::Follow { .. } => (Some(0), None),
+        NumberedRead::Page { .. } => (None, Some(0)),
+    };
+
+    ApiResponse::NumberedLogs {
+        lines: Vec::new(),
+        store_token: None,
+        skipped,
+        rows_before,
+        dropped: 0,
     }
 }
 
@@ -3655,7 +3739,9 @@ impl Engine {
                     state: self.state.clone(),
                 }
             }
-            request @ ApiRequest::GetLogs { .. } => answer_log_request(&self.log_store, request),
+            request @ (ApiRequest::GetLogs { .. } | ApiRequest::GetLogsByNumber { .. }) => {
+                answer_log_request(&self.log_store, request)
+            }
             ApiRequest::RestartGroup { name, .. } => match self.restart_group(&name).await {
                 Ok(()) => {
                     ApiResponse::ok_with_message(format!("restart initiated for group '{}'", name))
@@ -4493,7 +4579,7 @@ fn topological_sort(groups: &[Group]) -> Result<Vec<String>, DaemonError> {
 mod tests {
     use super::*;
     use crate::time::testing::{ManualClock, SteppingClock};
-    use crate::ApiRequest;
+    use crate::{ApiRequest, NumberedForm};
     use zaz_config::{Group, ServiceCommand, Silence, TaskCommand};
 
     // =========================================================================
@@ -4795,6 +4881,118 @@ mod tests {
             }
             other => panic!("expected logs response, got {:?}", other),
         }
+    }
+
+    #[tokio::test]
+    async fn the_engine_answers_both_numbered_forms_with_the_stores_token() {
+        let groups = vec![test_group("mygroup", &["task1"])];
+        let mut engine = create_test_engine(groups);
+        for i in 1..=5 {
+            engine
+                .push_log(LogLine::process("task1", format!("line {i}")))
+                .unwrap();
+        }
+
+        let follow = engine
+            .handle_request(ApiRequest::GetLogsByNumber {
+                form: NumberedForm::Follow,
+                name: "*".to_string(),
+                after: Some(1),
+                before: None,
+                limit: 2,
+            })
+            .await;
+        let page = engine
+            .handle_request(ApiRequest::GetLogsByNumber {
+                form: NumberedForm::Page,
+                name: "task1".to_string(),
+                after: None,
+                before: Some(4),
+                limit: 2,
+            })
+            .await;
+
+        let ApiResponse::NumberedLogs {
+            lines,
+            store_token: Some(token),
+            skipped,
+            rows_before,
+            dropped,
+        } = follow
+        else {
+            panic!("expected a numbered reply, got {follow:?}");
+        };
+        let numbers: Vec<u64> = lines.iter().map(|l| l.number).collect();
+        assert_eq!(numbers, vec![4, 5]);
+        assert_eq!((skipped, rows_before, dropped), (Some(2), None, 0));
+
+        let ApiResponse::NumberedLogs {
+            lines,
+            store_token: Some(page_token),
+            skipped,
+            rows_before,
+            ..
+        } = page
+        else {
+            panic!("expected a numbered reply, got {page:?}");
+        };
+        let numbers: Vec<u64> = lines.iter().map(|l| l.number).collect();
+        assert_eq!(numbers, vec![2, 3]);
+        assert_eq!((skipped, rows_before), (None, Some(1)));
+        assert_eq!(page_token, token);
+    }
+
+    #[tokio::test]
+    async fn a_malformed_numbered_read_is_an_error_not_an_empty_answer() {
+        let groups = vec![test_group("mygroup", &["task1"])];
+        let mut engine = create_test_engine(groups);
+
+        for (name, before) in [("task1", None), ("*", Some(3))] {
+            let response = engine
+                .handle_request(ApiRequest::GetLogsByNumber {
+                    form: NumberedForm::Follow,
+                    name: name.to_string(),
+                    after: None,
+                    before,
+                    limit: 5,
+                })
+                .await;
+
+            assert!(
+                matches!(response, ApiResponse::Error { ref message } if message.contains("follow form")),
+                "{response:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_numbered_read_fails_with_the_storage_error_while_sqlite_does() {
+        let groups = vec![test_group("mygroup", &["task1"])];
+        let mut engine = create_test_engine(groups);
+        let sqlite = crate::log_storage_sqlite::SqliteLogStorage::open_in_memory().unwrap();
+        sqlite
+            .conn_for_test()
+            .execute("DROP TABLE log_entries", ())
+            .unwrap();
+        engine.log_store = crate::log_store::SharedLogStore::new(
+            crate::log_store::LogStore::new().with_sqlite(sqlite),
+        );
+
+        let response = engine
+            .handle_request(ApiRequest::GetLogsByNumber {
+                form: NumberedForm::Follow,
+                name: "*".to_string(),
+                after: None,
+                before: None,
+                limit: 5,
+            })
+            .await;
+
+        let ApiResponse::Error { message } = response else {
+            panic!("expected an error, got {response:?}");
+        };
+        assert!(message.contains("failed to query logs"), "{message}");
+        assert!(message.contains("log_entries"), "{message}");
     }
 
     #[tokio::test]

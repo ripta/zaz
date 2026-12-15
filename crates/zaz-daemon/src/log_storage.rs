@@ -14,7 +14,7 @@
 //! - **Future-proof**: The trait is designed to work with both in-memory
 //!   and persistent storage backends.
 
-use crate::api::LogLine;
+use crate::api::{LogLine, NumberedLine};
 use crate::error::LogStorageError;
 
 /// Query parameters for retrieving logs.
@@ -139,6 +139,47 @@ impl LogQueryResult {
             offset: 0,
         }
     }
+}
+
+/// A read of lines by number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NumberedRead {
+    /// The newest `limit` lines numbered above `after`, from every process.
+    Follow { after: Option<u64>, limit: usize },
+    /// Up to `limit` lines of `process` (every process for `None`) between `after` and `before`.
+    ///
+    /// With only `before`, the page holds the lines nearest it. Otherwise it holds the lines
+    /// nearest `after`.
+    Page {
+        process: Option<String>,
+        after: Option<u64>,
+        before: Option<u64>,
+        limit: usize,
+    },
+}
+
+/// Whether a page takes the highest-numbered lines of its range, not the lowest.
+pub(crate) fn page_anchors_at_before(after: Option<u64>, before: Option<u64>) -> bool {
+    after.is_none() && before.is_some()
+}
+
+/// The lines a numbered read found, with the count that goes with its form.
+#[derive(Debug, Clone)]
+pub struct NumberedPage {
+    /// The lines, lowest number first.
+    pub lines: Vec<NumberedLine>,
+    /// For a follow read, the new lines it left out. For a page, the rows held before it.
+    pub count: usize,
+}
+
+/// A numbered read's answer from the store, with what the store says about itself.
+#[derive(Debug, Clone)]
+pub struct NumberedReply {
+    pub page: NumberedPage,
+    /// Names this run of the store.
+    pub token: String,
+    /// Lines dropped while SQLite refused them, since the token was made.
+    pub dropped: u64,
 }
 
 /// Statistics about the log storage.

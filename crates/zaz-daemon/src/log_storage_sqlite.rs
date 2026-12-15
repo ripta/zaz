@@ -24,16 +24,19 @@ use std::time::Duration;
 use rusqlite::types::Value;
 use rusqlite::Connection;
 
-use crate::api::{LogLine, LogSource, OutputKind};
+use crate::api::{LogLine, LogSource, NumberedLine, OutputKind};
 use crate::error::LogStorageError;
-use crate::log_storage::{LogQuery, LogQueryResult, LogStorage, LogStorageStats};
+use crate::log_storage::{
+    page_anchors_at_before, LogQuery, LogQueryResult, LogStorage, LogStorageStats, NumberedPage,
+    NumberedRead,
+};
 
 /// Latest schema version this build understands.
 pub const CURRENT_SCHEMA_VERSION: i32 = 1;
 
 /// Busy-timeout applied to every connection. Tolerates short read
 /// contention from the API path while keeping shutdown responsive.
-const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 
 /// Maximum rows deleted per pass when pruning for the size budget.
 /// The size sweep loops until the logical data size is under the
@@ -68,6 +71,10 @@ pub struct RetentionPolicy {
 pub struct SqliteLogStorage {
     conn: Connection,
     policy: Option<RetentionPolicy>,
+
+    /// Runs between the count and the select of a follow read, so a test can commit a write there.
+    #[cfg(test)]
+    between_reads: Option<Box<dyn Fn() + Send>>,
 }
 
 impl SqliteLogStorage {
@@ -88,7 +95,12 @@ impl SqliteLogStorage {
             .map_err(|e| LogStorageError::Open(format!("open {}: {e}", path.display())))?;
         apply_pragmas(&conn)?;
         migrate(&conn)?;
-        Ok(Self { conn, policy: None })
+        Ok(Self {
+            conn,
+            policy: None,
+            #[cfg(test)]
+            between_reads: None,
+        })
     }
 
     /// Open an in-memory SQLite database with the same lifecycle as
@@ -100,7 +112,12 @@ impl SqliteLogStorage {
             .map_err(|e| LogStorageError::Open(format!("open in-memory: {e}")))?;
         apply_pragmas(&conn)?;
         migrate(&conn)?;
-        Ok(Self { conn, policy: None })
+        Ok(Self {
+            conn,
+            policy: None,
+            #[cfg(test)]
+            between_reads: None,
+        })
     }
 
     /// Attach a retention policy. Without a policy, `enforce_retention`
@@ -117,13 +134,22 @@ impl SqliteLogStorage {
     /// during prepare, execute, or commit rolls the transaction back
     /// atomically; partial writes never leak.
     pub fn push_batch(&mut self, logs: Vec<LogLine>) -> Result<(), LogStorageError> {
+        self.insert_lines(&logs).map_err(|failure| failure.error)
+    }
+
+    /// Insert `logs` in one transaction, and say which line made it fail when the line is at
+    /// fault.
+    ///
+    /// A constraint or size failure on one insert belongs to that line, so `bad_line` names it.
+    /// Every other failure, such as a busy or read-only database, belongs to the database.
+    pub(crate) fn insert_lines(&mut self, logs: &[LogLine]) -> Result<(), BatchFailure> {
         if logs.is_empty() {
             return Ok(());
         }
         let tx = self
             .conn
             .transaction()
-            .map_err(|e| LogStorageError::Write(format!("begin transaction: {e}")))?;
+            .map_err(|e| BatchFailure::database(format!("begin transaction: {e}")))?;
         {
             let mut stmt = tx
                 .prepare(
@@ -131,8 +157,8 @@ impl SqliteLogStorage {
                         (timestamp_ms, process, group_name, source, output_kind, content)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 )
-                .map_err(|e| LogStorageError::Write(format!("prepare insert: {e}")))?;
-            for log in &logs {
+                .map_err(|e| BatchFailure::database(format!("prepare insert: {e}")))?;
+            for (index, log) in logs.iter().enumerate() {
                 stmt.execute(rusqlite::params![
                     log.timestamp as i64,
                     log.process,
@@ -141,12 +167,109 @@ impl SqliteLogStorage {
                     output_kind_to_str(log.output_kind),
                     log.content,
                 ])
-                .map_err(|e| LogStorageError::Write(format!("insert log: {e}")))?;
+                .map_err(|e| BatchFailure {
+                    error: LogStorageError::Write(format!("insert log: {e}")),
+                    bad_line: is_line_fault(&e).then_some(index),
+                })?;
             }
         }
         tx.commit()
-            .map_err(|e| LogStorageError::Write(format!("commit transaction: {e}")))?;
+            .map_err(|e| BatchFailure::database(format!("commit transaction: {e}")))?;
         Ok(())
+    }
+
+    /// Change how long a statement waits on a lock held by another connection.
+    pub(crate) fn set_busy_timeout(&self, timeout: Duration) -> Result<(), LogStorageError> {
+        self.conn
+            .busy_timeout(timeout)
+            .map_err(|e| LogStorageError::Open(format!("busy_timeout: {e}")))
+    }
+
+    /// Read lines by their `id`.
+    ///
+    /// The count and the lines come from one read transaction, so they agree under concurrent
+    /// writers and retention.
+    pub(crate) fn read_numbered(
+        &self,
+        read: &NumberedRead,
+    ) -> Result<NumberedPage, LogStorageError> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| LogStorageError::Query(format!("begin read: {e}")))?;
+        let page = match read {
+            NumberedRead::Follow { after, limit } => {
+                let (lines, newer) = {
+                    let after = after.unwrap_or(0);
+                    let newer = count_rows(&tx, "id > ?1", &[Value::Integer(bind_number(after))])?;
+                    #[cfg(test)]
+                    if let Some(hook) = &self.between_reads {
+                        hook();
+                    }
+                    let lines = select_numbered(
+                        &tx,
+                        "id > ?1",
+                        vec![Value::Integer(bind_number(after))],
+                        true,
+                        *limit,
+                    )?;
+                    (lines, newer)
+                };
+                let skipped = newer.saturating_sub(lines.len());
+                NumberedPage {
+                    lines,
+                    count: skipped,
+                }
+            }
+            NumberedRead::Page {
+                process,
+                after,
+                before,
+                limit,
+            } => {
+                let mut clauses: Vec<String> = Vec::new();
+                let mut params: Vec<Value> = Vec::new();
+                if let Some(process) = process {
+                    params.push(Value::Text(process.clone()));
+                    clauses.push(format!("process = ?{}", params.len()));
+                }
+                let filter_len = clauses.len();
+                if let Some(after) = after {
+                    params.push(Value::Integer(bind_number(*after)));
+                    clauses.push(format!("id > ?{}", params.len()));
+                }
+                if let Some(before) = before {
+                    params.push(Value::Integer(bind_number(*before)));
+                    clauses.push(format!("id < ?{}", params.len()));
+                }
+                let newest = page_anchors_at_before(*after, *before);
+                let lines =
+                    select_numbered(&tx, &clauses.join(" AND "), params.clone(), newest, *limit)?;
+
+                // Rows before the page: those below its first line, or at or below `after` for
+                // an empty page. The process filter is the first clause, if any.
+                let mut before_clauses: Vec<String> = clauses[..filter_len].to_vec();
+                let mut before_params: Vec<Value> = params[..filter_len].to_vec();
+                match lines.first() {
+                    Some(first) => {
+                        before_params.push(Value::Integer(bind_number(first.number)));
+                        before_clauses.push(format!("id < ?{}", before_params.len()));
+                    }
+                    None => {
+                        before_params.push(Value::Integer(bind_number(after.unwrap_or(0))));
+                        before_clauses.push(format!("id <= ?{}", before_params.len()));
+                    }
+                }
+                let rows_before = count_rows(&tx, &before_clauses.join(" AND "), &before_params)?;
+                NumberedPage {
+                    lines,
+                    count: rows_before,
+                }
+            }
+        };
+        tx.commit()
+            .map_err(|e| LogStorageError::Query(format!("end read: {e}")))?;
+        Ok(page)
     }
 
     /// Run a query against the persisted log set.
@@ -529,6 +652,99 @@ impl LogStorage for SqliteLogStorage {
     fn set_max_lines_per_process(&mut self, _max: usize) -> usize {
         0
     }
+}
+
+/// A line number as a SQLite integer. No row has an `id` above `i64::MAX`, so a bigger number
+/// from a client binds as `i64::MAX`, which sits above every row, as it does in the memory backend.
+fn bind_number(number: u64) -> i64 {
+    i64::try_from(number).unwrap_or(i64::MAX)
+}
+
+/// Why a batch insert failed, and which line caused it when the line is at fault.
+pub(crate) struct BatchFailure {
+    pub(crate) error: LogStorageError,
+    /// The index of the line whose insert the database rejected for its own content.
+    pub(crate) bad_line: Option<usize>,
+}
+
+impl BatchFailure {
+    fn database(message: String) -> Self {
+        Self {
+            error: LogStorageError::Write(message),
+            bad_line: None,
+        }
+    }
+}
+
+/// Whether an insert error is the line's own, as opposed to the database's.
+fn is_line_fault(error: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode;
+
+    matches!(
+        error.sqlite_error_code(),
+        Some(ErrorCode::ConstraintViolation | ErrorCode::TooBig)
+    )
+}
+
+/// Count the rows that match `clause`, which is a bare condition such as `id > ?1`.
+fn count_rows(conn: &Connection, clause: &str, params: &[Value]) -> Result<usize, LogStorageError> {
+    let where_clause = if clause.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {clause}")
+    };
+    let count: i64 = conn
+        .query_row(
+            &format!("SELECT COUNT(*) FROM log_entries {where_clause}"),
+            rusqlite::params_from_iter(params.iter()),
+            |row| row.get(0),
+        )
+        .map_err(|e| LogStorageError::Query(format!("count rows: {e}")))?;
+    Ok(count.max(0) as usize)
+}
+
+/// Select up to `limit` rows that match `clause`, lowest `id` first. With `newest`, the rows are
+/// the highest-numbered ones that match.
+fn select_numbered(
+    conn: &Connection,
+    clause: &str,
+    mut params: Vec<Value>,
+    newest: bool,
+    limit: usize,
+) -> Result<Vec<NumberedLine>, LogStorageError> {
+    let where_clause = if clause.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {clause}")
+    };
+    let direction = if newest { "DESC" } else { "ASC" };
+    params.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+    let sql = format!(
+        "SELECT timestamp_ms, process, group_name, source, output_kind, content, id
+         FROM log_entries {where_clause}
+         ORDER BY id {direction}
+         LIMIT ?{}",
+        params.len()
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| LogStorageError::Query(format!("prepare select: {e}")))?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            Ok(NumberedLine {
+                line: row_to_log_line(row)?,
+                number: row.get::<_, i64>(6)?.max(0) as u64,
+            })
+        })
+        .map_err(|e| LogStorageError::Query(format!("execute select: {e}")))?;
+    let mut lines = Vec::new();
+    for row in rows {
+        lines.push(row.map_err(|e| LogStorageError::Query(format!("decode row: {e}")))?);
+    }
+    if newest {
+        lines.reverse();
+    }
+    Ok(lines)
 }
 
 /// Resolve the persistent log database path for `config_path`.
@@ -979,6 +1195,98 @@ mod tests {
 
         assert_eq!(result.logs[2].process, "worker");
         assert_eq!(result.logs[2].output_kind, OutputKind::Stderr);
+    }
+
+    #[test]
+    fn a_line_the_database_rejects_on_its_own_is_named_and_a_database_fault_is_not() {
+        let mut storage = SqliteLogStorage::open_in_memory().expect("open");
+        install_poison_trigger(&storage.conn, "bad");
+        let batch = [
+            line(100, "web", None, "fine"),
+            line(200, "web", None, "bad"),
+            line(300, "web", None, "also fine"),
+        ];
+
+        let failure = storage
+            .insert_lines(&batch)
+            .expect_err("the trigger aborts");
+        assert_eq!(failure.bad_line, Some(1));
+        assert_eq!(row_count(&storage.conn), 0, "the batch rolled back");
+
+        storage
+            .conn
+            .pragma_update(None, "query_only", "ON")
+            .expect("turn on query_only");
+        let failure = storage
+            .insert_lines(&batch[..1])
+            .expect_err("the database is read-only");
+        assert_eq!(failure.bad_line, None);
+    }
+
+    #[test]
+    fn a_follow_read_counts_and_selects_from_one_snapshot() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("logs.sqlite3");
+        let mut storage = SqliteLogStorage::open(&path).expect("open");
+        storage
+            .push_batch(vec![
+                line(100, "web", None, "a"),
+                line(100, "web", None, "b"),
+                line(100, "web", None, "c"),
+            ])
+            .expect("seed");
+
+        // Another writer commits a fourth row after the read counted the new lines and before it
+        // selects them. One snapshot hides the row from both halves, so the lines and the skipped
+        // count agree. Two snapshots would count three rows and select the newest two of four.
+        let writer = Connection::open(&path).expect("second connection");
+        storage.between_reads = Some(Box::new(move || {
+            writer
+                .execute(
+                    "INSERT INTO log_entries
+                        (timestamp_ms, process, group_name, source, output_kind, content)
+                     VALUES (100, 'web', NULL, 'process', 'combined', 'late')",
+                    (),
+                )
+                .expect("concurrent insert");
+        }));
+
+        let page = storage
+            .read_numbered(&NumberedRead::Follow {
+                after: None,
+                limit: 2,
+            })
+            .expect("follow");
+
+        let numbers: Vec<u64> = page.lines.iter().map(|l| l.number).collect();
+        assert_eq!(numbers, vec![2, 3]);
+        assert_eq!(page.count, 1);
+        assert_eq!(row_count(&storage.conn), 4, "the concurrent row did commit");
+    }
+
+    #[test]
+    fn a_page_read_filters_one_process_and_counts_its_own_rows_before() {
+        let mut storage = SqliteLogStorage::open_in_memory().expect("open");
+        storage
+            .push_batch(vec![
+                line(100, "web", None, "a"),
+                line(100, "api", None, "b"),
+                line(100, "web", None, "c"),
+            ])
+            .expect("seed");
+
+        let page = storage
+            .read_numbered(&NumberedRead::Page {
+                process: Some("web".to_string()),
+                after: Some(1),
+                before: None,
+                limit: 10,
+            })
+            .expect("page");
+
+        let numbers: Vec<u64> = page.lines.iter().map(|l| l.number).collect();
+        assert_eq!(numbers, vec![3]);
+        assert_eq!(page.count, 1);
     }
 
     #[test]

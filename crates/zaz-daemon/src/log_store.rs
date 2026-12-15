@@ -9,10 +9,14 @@
 //! The key invariant is: logs sent to the channel are available
 //! via `get()` after calling `drain()`.
 
-use crate::api::{LogLine, LogSource};
+use crate::api::{LogLine, LogSource, NumberedLine};
 use crate::error::LogStorageError;
-use crate::log_storage::{LogQuery, LogQueryResult, LogStorage, LogStorageStats};
-use crate::log_storage_sqlite::SqliteLogStorage;
+use crate::log_storage::{
+    page_anchors_at_before, LogQuery, LogQueryResult, LogStorage, LogStorageStats, NumberedPage,
+    NumberedRead, NumberedReply,
+};
+use crate::log_storage_sqlite::{SqliteLogStorage, BUSY_TIMEOUT};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -24,14 +28,59 @@ const DEFAULT_MAX_LINES_PER_PROCESS: usize = 100_000;
 /// Default memory limit (100 MB).
 const DEFAULT_MEMORY_LIMIT: usize = 100 * 1024 * 1024;
 
+/// How many lines wait for SQLite after a failed write. Past it the oldest pending lines are
+/// dropped and counted. It is fixed, and holds whatever the memory limit is.
+const BACKLOG_CAP: usize = 100_000;
+
+/// The wait before the first retry of a failed write. Each failure in a row doubles it.
+const RETRY_BACKOFF_MIN: Duration = Duration::from_millis(250);
+
+/// The longest wait between retries of a failed write.
+const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(5);
+
+/// How long a retry waits on a lock another connection holds. A retry runs on the daemon's loop,
+/// so it waits far less than the connection's normal busy timeout.
+const RETRY_BUSY_TIMEOUT: Duration = Duration::from_millis(25);
+
 /// Log storage with channel-based ingestion.
 ///
 /// Spawned tasks send logs via the channel sender. The main loop
 /// must call `drain()` to move logs from the channel to the buffer
 /// before they become visible via `get()`.
 pub struct LogStore {
-    /// Per-process log ring buffers.
-    buffers: HashMap<String, VecDeque<LogLine>>,
+    /// Per-process log ring buffers. Each line carries the number the store gave it, which the
+    /// memory backend answers reads by. With SQLite attached the number only orders lines whose
+    /// timestamps tie.
+    buffers: HashMap<String, VecDeque<NumberedLine>>,
+
+    /// The number the next accepted line gets. Starts at 1 each run.
+    next_number: u64,
+
+    /// Names this run of the store, as 32 hex digits. Made when the store is built.
+    token: String,
+
+    /// Lines SQLite has not accepted yet, oldest first. Newer batches queue behind them, so
+    /// SQLite assigns ids in the order the store accepted the lines.
+    backlog: VecDeque<LogLine>,
+
+    /// The most lines the backlog holds.
+    backlog_cap: usize,
+
+    /// Lines dropped from the backlog, past its cap or because SQLite rejected them on their own.
+    /// Kept until the store is rebuilt.
+    dropped_lines: u64,
+
+    /// Why the last write attempt failed. Set while the backlog is non-empty.
+    write_failure: Option<String>,
+
+    /// Failed write attempts in a row.
+    write_failures: u32,
+
+    /// Whether this run of failures has already warned about the cap.
+    cap_warned: bool,
+
+    /// The earliest instant the next write attempt may run, while writes are failing.
+    retry_at: Option<Instant>,
 
     /// Channel receiver for logs from spawned tasks.
     rx: mpsc::Receiver<LogLine>,
@@ -77,6 +126,15 @@ impl LogStore {
 
         Self {
             buffers: HashMap::new(),
+            next_number: 1,
+            token: new_store_token(),
+            backlog: VecDeque::new(),
+            backlog_cap: BACKLOG_CAP,
+            dropped_lines: 0,
+            write_failure: None,
+            write_failures: 0,
+            cap_warned: false,
+            retry_at: None,
             rx,
             tx,
             max_lines_per_process: DEFAULT_MAX_LINES_PER_PROCESS,
@@ -132,15 +190,22 @@ impl LogStore {
     ///
     /// The drained lines are written through `push_batch` so persistent
     /// backends can commit the residual set inside a single transaction.
+    ///
+    /// With nothing to drain, this still retries a batch SQLite refused earlier, once its backoff
+    /// has passed. The daemon's tick calls it, so a retry needs no new output.
     pub fn drain(&mut self) -> Result<(), LogStorageError> {
+        self.drain_at(Instant::now())
+    }
+
+    fn drain_at(&mut self, now: Instant) -> Result<(), LogStorageError> {
         let mut batch = Vec::new();
         while let Ok(log) = self.rx.try_recv() {
             batch.push(log);
         }
         if batch.is_empty() {
-            return Ok(());
+            return self.write_backlog(now, false);
         }
-        self.push_batch(batch)
+        self.push_batch_at(batch, now)
     }
 
     /// Drain the channel and run the shutdown-time flush hook.
@@ -148,9 +213,28 @@ impl LogStore {
     /// This is the contract invoked from `Engine::shutdown` so persistent
     /// backends can commit and checkpoint before exit. The memory backend's
     /// `flush_now` is a no-op.
+    ///
+    /// The last write attempt ignores the retry backoff. Lines SQLite still refuses are lost
+    /// when the daemon exits, so the count is logged.
     pub fn drain_and_flush_now(&mut self) -> Result<(), LogStorageError> {
-        self.drain()?;
-        self.flush_now()
+        let mut batch = Vec::new();
+        while let Ok(log) = self.rx.try_recv() {
+            batch.push(log);
+        }
+        let now = Instant::now();
+        let drained = if batch.is_empty() {
+            self.write_backlog(now, true)
+        } else {
+            self.push_batch_forced(batch, now)
+        };
+        if !self.backlog.is_empty() {
+            tracing::warn!(
+                "shutting down with {} log lines that SQLite did not accept, which are lost",
+                self.backlog.len()
+            );
+        }
+        let flushed = self.flush_now();
+        drained.and(flushed)
     }
 
     /// Run the persistent retention sweep if `cadence` has elapsed since
@@ -193,16 +277,20 @@ impl LogStore {
         let log_size = Self::estimate_log_size(&log);
         self.estimated_memory += log_size;
 
+        // Number the line as the store accepts it, under the store's lock.
+        let number = self.next_number;
+        self.next_number += 1;
+
         // Store in per-process buffer
         let buffer = self.buffers.entry(log.process.clone()).or_default();
-        buffer.push_back(log);
+        buffer.push_back(NumberedLine { number, line: log });
 
         // Per-process eviction: trim to max size
         while buffer.len() > self.max_lines_per_process {
             if let Some(evicted) = buffer.pop_front() {
                 self.estimated_memory = self
                     .estimated_memory
-                    .saturating_sub(Self::estimate_log_size(&evicted));
+                    .saturating_sub(Self::estimate_log_size(&evicted.line));
             }
         }
 
@@ -255,7 +343,7 @@ impl LogStore {
                 if let Some(evicted) = buffer.pop_front() {
                     self.estimated_memory = self
                         .estimated_memory
-                        .saturating_sub(Self::estimate_log_size(&evicted));
+                        .saturating_sub(Self::estimate_log_size(&evicted.line));
                 } else {
                     break;
                 }
@@ -265,15 +353,13 @@ impl LogStore {
         }
     }
 
-    /// Get all logs sorted by timestamp (internal helper).
+    /// Get all logs sorted by timestamp, with ties broken by number (internal helper).
     fn get_all_internal(&self, limit: Option<usize>) -> Vec<LogLine> {
-        let mut all: Vec<LogLine> = self
-            .buffers
-            .values()
-            .flat_map(|buf| buf.iter().cloned())
-            .collect();
+        let mut all: Vec<&NumberedLine> =
+            self.buffers.values().flat_map(|buf| buf.iter()).collect();
 
-        all.sort_by_key(|l| l.timestamp);
+        all.sort_by_key(|l| (l.line.timestamp, l.number));
+        let all: Vec<LogLine> = all.into_iter().map(|l| l.line.clone()).collect();
 
         match limit {
             Some(n) => all
@@ -293,7 +379,7 @@ impl LogStore {
         self.buffers
             .get(name)
             .map(|buf| {
-                let iter = buf.iter().cloned();
+                let iter = buf.iter().map(|l| l.line.clone());
                 match limit {
                     Some(n) => iter
                         .rev()
@@ -401,6 +487,351 @@ impl SharedLogStore {
     pub fn query(&self, query: LogQuery) -> Result<LogQueryResult, LogStorageError> {
         self.lock().query(query)
     }
+
+    /// Read lines by number.
+    pub fn read_numbered(&self, read: &NumberedRead) -> Result<NumberedReply, LogStorageError> {
+        self.lock().read_numbered(read)
+    }
+}
+
+impl LogStore {
+    /// Accept a batch at `now`.
+    ///
+    /// The hot buffer is authoritative for the live path and recent-tail, so it always lands
+    /// first. Then the batch joins the backlog behind any lines SQLite refused earlier, and the
+    /// backlog is written in order. A failed write keeps the lines for a later retry, and the
+    /// error reaches the caller.
+    fn push_batch_at(&mut self, logs: Vec<LogLine>, now: Instant) -> Result<(), LogStorageError> {
+        self.accept(logs);
+        let written = self.write_backlog(now, false);
+        self.enforce_backlog_cap();
+        written
+    }
+
+    /// Like [`push_batch_at`](Self::push_batch_at), but the write ignores the retry backoff.
+    fn push_batch_forced(
+        &mut self,
+        logs: Vec<LogLine>,
+        now: Instant,
+    ) -> Result<(), LogStorageError> {
+        self.accept(logs);
+        let written = self.write_backlog(now, true);
+        self.enforce_backlog_cap();
+        written
+    }
+
+    /// Put a batch in the hot buffer, and queue it for SQLite when one is attached.
+    fn accept(&mut self, logs: Vec<LogLine>) {
+        let persisted = self.sqlite.is_some().then(|| logs.clone());
+        for log in logs {
+            self.push_internal(log);
+        }
+        if let Some(persisted) = persisted {
+            self.backlog.extend(persisted);
+        }
+    }
+
+    /// Write the backlog to SQLite in order, unless a failed write is still backing off at `now`.
+    ///
+    /// `force` ignores the backoff. A failure keeps the lines and widens the backoff. A line the
+    /// database rejects for its own content is dropped and counted, and the rest are written. A
+    /// retention failure after a committed insert returns its error, and leaves the committed
+    /// lines out of the backlog.
+    fn write_backlog(&mut self, now: Instant, force: bool) -> Result<(), LogStorageError> {
+        if self.backlog.is_empty() {
+            return Ok(());
+        }
+        let Some(sqlite) = self.sqlite.as_mut() else {
+            return Ok(());
+        };
+        if !force && self.retry_at.is_some_and(|at| now < at) {
+            return Ok(());
+        }
+
+        // The first attempt waits out a lock as long as the connection allows. A retry runs on the
+        // daemon's loop every few ticks, so it waits briefly.
+        if self.write_failures > 0 {
+            let timeout = if force {
+                BUSY_TIMEOUT
+            } else {
+                RETRY_BUSY_TIMEOUT
+            };
+            let _ = sqlite.set_busy_timeout(timeout);
+        }
+
+        let outcome = loop {
+            let lines = self.backlog.make_contiguous();
+            match sqlite.insert_lines(lines) {
+                Ok(()) => break Ok(()),
+                Err(failure) => match failure.bad_line {
+                    Some(index) => {
+                        if let Some(dropped) = self.backlog.remove(index) {
+                            self.dropped_lines += 1;
+                            tracing::warn!(
+                                line_process = %dropped.process,
+                                error = %failure.error,
+                                "dropped a log line that SQLite rejects on its own"
+                            );
+                        }
+                        if self.backlog.is_empty() {
+                            break Ok(());
+                        }
+                    }
+                    None => break Err(failure.error),
+                },
+            }
+        };
+
+        match outcome {
+            Ok(()) => {
+                self.backlog.clear();
+                if self.write_failures > 0 {
+                    let _ = sqlite.set_busy_timeout(BUSY_TIMEOUT);
+                }
+                self.write_failure = None;
+                self.write_failures = 0;
+                self.retry_at = None;
+                self.cap_warned = false;
+                // Retention sweeps directly after the batch so the persisted
+                // row count and on-disk size stay near the configured budget
+                // without waiting for the periodic tick. The sweep is cheap
+                // when nothing needs trimming.
+                sqlite.enforce_retention()?;
+                self.last_retention_at = Some(Instant::now());
+                Ok(())
+            }
+            Err(error) => {
+                self.write_failures = self.write_failures.saturating_add(1);
+                self.retry_at = Some(now + retry_backoff(self.write_failures));
+                self.write_failure = Some(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    /// Drop the oldest pending lines past the cap, and count them.
+    ///
+    /// The cap is a line count, and also the memory limit when one is set, counted the way the hot
+    /// buffer counts its lines. A line size is not capped anywhere upstream, so the line count
+    /// alone would let the backlog grow without a bound in bytes. This runs after a batch joins
+    /// the backlog, so a batch that SQLite accepts is never trimmed.
+    fn enforce_backlog_cap(&mut self) {
+        let mut excess = self.backlog.len().saturating_sub(self.backlog_cap);
+        if let Some(limit) = self.memory_limit {
+            let mut bytes: usize = self
+                .backlog
+                .iter()
+                .skip(excess)
+                .map(Self::estimate_log_size)
+                .sum();
+            while bytes > limit && excess < self.backlog.len() {
+                bytes -= Self::estimate_log_size(&self.backlog[excess]);
+                excess += 1;
+            }
+        }
+        if excess == 0 {
+            return;
+        }
+        self.backlog.drain(..excess);
+        self.dropped_lines += excess as u64;
+
+        // Every later batch drops more while SQLite stays down, so the warning speaks once per
+        // run of failures.
+        if !self.cap_warned {
+            self.cap_warned = true;
+            tracing::warn!(
+                dropped = excess,
+                "dropping the oldest log lines waiting for SQLite, which is past the backlog cap"
+            );
+        }
+    }
+
+    /// Answer a read by number.
+    ///
+    /// With SQLite attached the read answers from SQLite, and fails while SQLite does or while
+    /// lines wait to be written. Otherwise it answers from the hot buffers.
+    pub fn read_numbered(&self, read: &NumberedRead) -> Result<NumberedReply, LogStorageError> {
+        let page = match self.sqlite.as_ref() {
+            Some(sqlite) => {
+                if !self.backlog.is_empty() {
+                    return Err(LogStorageError::Backlog {
+                        pending: self.backlog.len(),
+                        cause: self
+                            .write_failure
+                            .clone()
+                            .unwrap_or_else(|| "a write has not been retried yet".to_string()),
+                    });
+                }
+                sqlite.read_numbered(read)?
+            }
+            None => self.read_numbered_from_memory(read),
+        };
+
+        Ok(NumberedReply {
+            page,
+            token: self.token.clone(),
+            dropped: self.dropped_lines,
+        })
+    }
+
+    /// The hot buffers' answer to a read by number, for the memory backend.
+    fn read_numbered_from_memory(&self, read: &NumberedRead) -> NumberedPage {
+        match read {
+            NumberedRead::Follow { after, limit } => {
+                let (lines, newer) =
+                    self.take_numbered(None, after.unwrap_or(0), u64::MAX, *limit, true);
+                NumberedPage {
+                    count: newer - lines.len(),
+                    lines,
+                }
+            }
+            NumberedRead::Page {
+                process,
+                after,
+                before,
+                limit,
+            } => {
+                let low = after.unwrap_or(0);
+                let high = before.unwrap_or(u64::MAX);
+                let newest = page_anchors_at_before(*after, *before);
+                let (lines, _) = self.take_numbered(process.as_deref(), low, high, *limit, newest);
+
+                // Rows before the page: those below its first line, or at or below `after` for an
+                // empty page.
+                let rows_before = match lines.first() {
+                    Some(first) => self.count_numbered(process.as_deref(), |n| n < first.number),
+                    None => self.count_numbered(process.as_deref(), |n| n <= low),
+                };
+                NumberedPage {
+                    lines,
+                    count: rows_before,
+                }
+            }
+        }
+    }
+
+    /// Up to `limit` buffered lines of `process` (every process for `None`) numbered above `low`
+    /// and below `high`, lowest number first, with how many lines the range holds in all.
+    ///
+    /// The lines are the highest-numbered ones in the range with `newest`, and the lowest-numbered
+    /// ones otherwise. Each buffer holds its lines in number order, so a search finds its slice of
+    /// the range and a merge across buffers stops at `limit`. Only the lines returned are cloned,
+    /// since this runs under the lock that every drain and push waits on.
+    fn take_numbered(
+        &self,
+        process: Option<&str>,
+        low: u64,
+        high: u64,
+        limit: usize,
+        newest: bool,
+    ) -> (Vec<NumberedLine>, usize) {
+        use std::collections::BinaryHeap;
+
+        let mut in_range = 0;
+        let mut slices = Vec::new();
+        for buffer in self.buffers_for(process) {
+            let start = buffer.partition_point(|l| l.number <= low);
+            let end = buffer.partition_point(|l| l.number < high).max(start);
+            in_range += end - start;
+            slices.push(buffer.range(start..end));
+        }
+
+        // The heap holds each slice's next line by a key that puts the wanted end on top. Numbers
+        // are unique, so no two keys tie.
+        let key = |number: u64| if newest { number } else { u64::MAX - number };
+        let mut heads: Vec<Option<&NumberedLine>> = Vec::with_capacity(slices.len());
+        let mut heap = BinaryHeap::new();
+        for (index, slice) in slices.iter_mut().enumerate() {
+            let head = if newest {
+                slice.next_back()
+            } else {
+                slice.next()
+            };
+            if let Some(line) = head {
+                heap.push((key(line.number), index));
+            }
+            heads.push(head);
+        }
+
+        let mut lines = Vec::with_capacity(limit.min(in_range));
+        while lines.len() < limit {
+            let Some((_, index)) = heap.pop() else {
+                break;
+            };
+            let Some(taken) = heads[index].take() else {
+                break;
+            };
+            lines.push(taken.clone());
+
+            let next = if newest {
+                slices[index].next_back()
+            } else {
+                slices[index].next()
+            };
+            if let Some(line) = next {
+                heap.push((key(line.number), index));
+            }
+            heads[index] = next;
+        }
+        if newest {
+            lines.reverse();
+        }
+
+        (lines, in_range)
+    }
+
+    /// How many buffered lines of `process` (every process for `None`) have a number `keep`
+    /// accepts, where `keep` accepts a prefix of the numbers.
+    fn count_numbered(&self, process: Option<&str>, keep: impl Fn(u64) -> bool) -> usize {
+        self.buffers_for(process)
+            .map(|buffer| buffer.partition_point(|l| keep(l.number)))
+            .sum()
+    }
+
+    fn buffers_for<'a>(
+        &'a self,
+        process: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a VecDeque<NumberedLine>> + 'a {
+        self.buffers
+            .iter()
+            .filter(move |(name, _)| match process {
+                Some(wanted) => wanted == name.as_str(),
+                None => true,
+            })
+            .map(|(_, buffer)| buffer)
+    }
+}
+
+/// The wait before the retry that follows `failures` failed writes in a row.
+fn retry_backoff(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(16);
+    RETRY_BACKOFF_MIN
+        .saturating_mul(1 << doublings)
+        .min(RETRY_BACKOFF_MAX)
+}
+
+/// A fresh token for a store: 128 random bits as 32 hex digits.
+///
+/// The system's random source supplies the bits. When it fails, the bits come from the clock, the
+/// process id, and a counter, hashed together, which still differ between two runs.
+fn new_store_token() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static FALLBACK: AtomicU64 = AtomicU64::new(0);
+
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let mut hasher = Sha256::new();
+        hasher.update(nanos.to_le_bytes());
+        hasher.update(std::process::id().to_le_bytes());
+        hasher.update(FALLBACK.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+        bytes.copy_from_slice(&hasher.finalize()[..16]);
+    }
+
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl LogStorage for LogStore {
@@ -412,23 +843,7 @@ impl LogStorage for LogStore {
     }
 
     fn push_batch(&mut self, logs: Vec<LogLine>) -> Result<(), LogStorageError> {
-        // Hot buffer is authoritative for the live path and recent-tail, so it always lands first.
-        // SQLite write failures surface to the caller without dropping what the live UI already
-        // saw.
-        let persisted = logs.clone();
-        for log in logs {
-            self.push_internal(log);
-        }
-        if let Some(sqlite) = self.sqlite.as_mut() {
-            sqlite.push_batch(persisted)?;
-            // Retention sweeps directly after the batch so the persisted
-            // row count and on-disk size stay near the configured budget
-            // without waiting for the periodic tick. The sweep is cheap
-            // when nothing needs trimming.
-            sqlite.enforce_retention()?;
-            self.last_retention_at = Some(Instant::now());
-        }
-        Ok(())
+        self.push_batch_at(logs, Instant::now())
     }
 
     fn get(&self, name: &str, limit: Option<usize>) -> Result<Vec<LogLine>, LogStorageError> {
@@ -493,6 +908,7 @@ impl LogStorage for LogStore {
             .buffers
             .values()
             .flat_map(|b| b.iter())
+            .map(|numbered| &numbered.line)
             .fold((None, None), |(oldest, newest), log| {
                 let oldest = match oldest {
                     None => Some(log.timestamp),
@@ -518,6 +934,7 @@ impl LogStorage for LogStore {
 
     fn clear(&mut self) -> Result<(), LogStorageError> {
         self.buffers.clear();
+        self.backlog.clear();
         self.estimated_memory = 0;
         if let Some(sqlite) = self.sqlite.as_mut() {
             sqlite.clear()?;
@@ -527,9 +944,13 @@ impl LogStorage for LogStore {
 
     fn clear_process(&mut self, name: &str) -> Result<(), LogStorageError> {
         if let Some(buffer) = self.buffers.remove(name) {
-            let memory_freed: usize = buffer.iter().map(Self::estimate_log_size).sum();
+            let memory_freed: usize = buffer
+                .iter()
+                .map(|numbered| Self::estimate_log_size(&numbered.line))
+                .sum();
             self.estimated_memory = self.estimated_memory.saturating_sub(memory_freed);
         }
+        self.backlog.retain(|line| line.process != name);
         if let Some(sqlite) = self.sqlite.as_mut() {
             sqlite.clear_process(name)?;
         }
@@ -579,7 +1000,7 @@ impl LogStorage for LogStore {
                 if let Some(evicted) = buffer.pop_front() {
                     self.estimated_memory = self
                         .estimated_memory
-                        .saturating_sub(Self::estimate_log_size(&evicted));
+                        .saturating_sub(Self::estimate_log_size(&evicted.line));
                 }
             }
         }
@@ -1063,6 +1484,59 @@ mod tests {
         )
     }
 
+    /// Make SQLite refuse every write on the store's connection, while reads keep working.
+    fn make_writes_fail(store: &LogStore) {
+        store
+            .sqlite
+            .as_ref()
+            .expect("hybrid store has sqlite")
+            .conn_for_test()
+            .pragma_update(None, "query_only", "ON")
+            .expect("turn on query_only");
+    }
+
+    /// Let SQLite accept writes again.
+    fn allow_writes(store: &LogStore) {
+        store
+            .sqlite
+            .as_ref()
+            .expect("hybrid store has sqlite")
+            .conn_for_test()
+            .pragma_update(None, "query_only", "OFF")
+            .expect("turn off query_only");
+    }
+
+    fn contents(lines: &[NumberedLine]) -> Vec<&str> {
+        lines.iter().map(|l| l.line.content.as_str()).collect()
+    }
+
+    fn numbers(lines: &[NumberedLine]) -> Vec<u64> {
+        lines.iter().map(|l| l.number).collect()
+    }
+
+    fn follow(store: &LogStore, after: Option<u64>, limit: usize) -> NumberedReply {
+        store
+            .read_numbered(&NumberedRead::Follow { after, limit })
+            .expect("follow read")
+    }
+
+    fn page(
+        store: &LogStore,
+        process: Option<&str>,
+        after: Option<u64>,
+        before: Option<u64>,
+        limit: usize,
+    ) -> NumberedReply {
+        store
+            .read_numbered(&NumberedRead::Page {
+                process: process.map(str::to_string),
+                after,
+                before,
+                limit,
+            })
+            .expect("page read")
+    }
+
     #[test]
     fn hybrid_get_serves_from_hot_buffer() {
         let mut store = hybrid_store();
@@ -1339,39 +1813,22 @@ mod tests {
     #[test]
     fn hybrid_sqlite_write_failure_does_not_drop_hot_buffer_line() {
         let mut store = hybrid_store();
-
-        // Install a trigger that aborts inserts whose content matches the sentinel, so the next
-        // push_batch hits a SQLite write error while the hot-buffer path has already succeeded.
-        let sentinel = "__POISON__";
-        let install_sql = format!(
-            "CREATE TRIGGER abort_on_poison
-             BEFORE INSERT ON log_entries
-             FOR EACH ROW WHEN NEW.content = '{sentinel}'
-             BEGIN
-                 SELECT RAISE(ABORT, 'poison row rejected');
-             END"
-        );
-        store
-            .sqlite
-            .as_ref()
-            .expect("hybrid store has sqlite")
-            .conn_for_test()
-            .execute(&install_sql, ())
-            .expect("install trigger");
+        make_writes_fail(&store);
 
         let err = store
-            .push(make_log("task1", sentinel, 100))
+            .push(make_log("task1", "refused", 100))
             .expect_err("expected SQLite write to fail");
         match err {
-            LogStorageError::Write(msg) => assert!(msg.contains("poison"), "msg was {msg}"),
+            LogStorageError::Write(msg) => assert!(msg.contains("readonly"), "msg was {msg}"),
             other => panic!("expected Write, got {other:?}"),
         }
 
-        // Hot buffer kept the line so live UI does not silently drop it
-        // even though SQLite refused to persist it.
+        // Hot buffer kept the line so live UI does not silently drop it even though SQLite
+        // refused to persist it. The backlog keeps it for a retry.
         let mem = store.get("task1", None).unwrap();
         assert_eq!(mem.len(), 1);
-        assert_eq!(mem[0].content, sentinel);
+        assert_eq!(mem[0].content, "refused");
+        assert_eq!(store.backlog.len(), 1);
     }
 
     // =========================================================================
@@ -1388,14 +1845,13 @@ mod tests {
     fn degraded_mode_write_failure_mid_batch_keeps_live_path_alive_and_recovers() {
         let mut store = hybrid_store();
 
-        // Seed two persisted rows so the rollback assertion has a positive
-        // pre-existing set to compare against.
+        // Seed two persisted rows so the assertions have a positive pre-existing set to compare
+        // against.
         store.push(make_log("task1", "seed-a", 50)).unwrap();
         store.push(make_log("task1", "seed-b", 75)).unwrap();
 
-        // Install a trigger that aborts inserts whose content matches the
-        // sentinel. Placed mid-batch so the assertion proves atomic rollback
-        // of the entire batch, not just the offending row.
+        // Install a trigger that aborts inserts whose content matches the sentinel. The poisoned
+        // line sits mid-batch, so the assertions prove the rest of the batch still lands.
         let sentinel = "__POISON__";
         let install_sql = format!(
             "CREATE TRIGGER abort_on_poison
@@ -1418,17 +1874,12 @@ mod tests {
             make_log("task1", sentinel, 200),
             make_log("task1", "batch-3", 300),
         ];
-        let err = store
+        store
             .push_batch(batch)
-            .expect_err("expected SQLite write to fail mid-batch");
-        match err {
-            LogStorageError::Write(msg) => assert!(msg.contains("poison"), "msg was {msg}"),
-            other => panic!("expected Write, got {other:?}"),
-        }
+            .expect("a line that fails on its own must not hold the batch back");
 
         // Live path survives: push_internal landed every batch line in the hot buffer before the
-        // SQLite transaction ran. The hot buffer holds the full sequence including the poisoned
-        // line.
+        // SQLite transaction ran, including the poisoned line.
         let mem = store.get("task1", None).unwrap();
         let mem_contents: Vec<&str> = mem.iter().map(|l| l.content.as_str()).collect();
         assert_eq!(
@@ -1436,24 +1887,19 @@ mod tests {
             vec!["seed-a", "seed-b", "batch-1", sentinel, "batch-3"],
         );
 
-        // Persisted set is the seed pair only; the failed batch rolled back
-        // atomically, so no partial-batch leak even though one of three rows
-        // would have inserted cleanly on its own.
+        // The poisoned line was dropped and counted. The lines around it persisted in order.
         let persisted = store.query(LogQuery::process("task1")).unwrap();
         let persisted_contents: Vec<&str> =
             persisted.logs.iter().map(|l| l.content.as_str()).collect();
-        assert_eq!(persisted_contents, vec!["seed-a", "seed-b"]);
+        assert_eq!(
+            persisted_contents,
+            vec!["seed-a", "seed-b", "batch-1", "batch-3"],
+        );
+        assert!(store.backlog.is_empty());
+        assert_eq!(store.dropped_lines, 1);
 
-        // Underlying issue clears: drop the trigger and retry. The next
-        // batch persists without operator intervention.
-        store
-            .sqlite
-            .as_ref()
-            .unwrap()
-            .conn_for_test()
-            .execute("DROP TRIGGER abort_on_poison", ())
-            .expect("drop trigger");
-
+        // The next batch persists without operator intervention, and every reply reports the
+        // drop.
         store
             .push_batch(vec![
                 make_log("task1", "recovery-1", 400),
@@ -1466,12 +1912,16 @@ mod tests {
             recovered.logs.iter().map(|l| l.content.as_str()).collect();
         assert_eq!(
             recovered_contents,
-            vec!["seed-a", "seed-b", "recovery-1", "recovery-2"],
+            vec![
+                "seed-a",
+                "seed-b",
+                "batch-1",
+                "batch-3",
+                "recovery-1",
+                "recovery-2"
+            ],
         );
-        assert!(
-            !recovered_contents.contains(&sentinel),
-            "the rolled-back poisoned batch must not appear in the recovered persisted set",
-        );
+        assert_eq!(follow(&store, None, 100).dropped, 1);
     }
 
     #[test]
@@ -1565,9 +2015,10 @@ mod tests {
             .busy_timeout(std::time::Duration::from_millis(50))
             .expect("shorten busy timeout");
         let mut store = LogStore::new().with_sqlite(sqlite);
+        let t0 = Instant::now();
 
         store
-            .push(make_log("task1", "before", 100))
+            .push_batch_at(vec![make_log("task1", "before", 100)], t0)
             .expect("pre-contention push persists");
 
         // Open a competing connection and hold the WAL writer slot via
@@ -1598,7 +2049,7 @@ mod tests {
         // Push through the hybrid store. The SQLite transaction's first
         // insert hits SQLITE_BUSY and the busy-timeout retry expires.
         let err = store
-            .push(make_log("task1", "during", 200))
+            .push_batch_at(vec![make_log("task1", "during", 200)], t0)
             .expect_err("expected SQLite write to fail under lock contention");
         match err {
             LogStorageError::Write(msg) => {
@@ -1615,28 +2066,773 @@ mod tests {
         let mem_contents: Vec<&str> = mem.iter().map(|l| l.content.as_str()).collect();
         assert_eq!(mem_contents, vec!["before", "during"]);
 
-        // Release the lock. Subsequent pushes resume without operator action.
+        // Release the lock. The failed line waits in the backlog, and the next batch queues
+        // behind it. Both write once the backoff has passed.
         blocker.execute("COMMIT", ()).expect("blocker commit");
         drop(blocker);
 
         store
-            .push(make_log("task1", "after", 300))
+            .push_batch_at(
+                vec![make_log("task1", "after", 300)],
+                t0 + Duration::from_millis(10),
+            )
+            .expect("a batch inside the backoff queues without a write");
+        assert_eq!(store.backlog.len(), 2);
+
+        store
+            .push_batch_at(
+                vec![make_log("task1", "later", 400)],
+                t0 + Duration::from_secs(10),
+            )
             .expect("post-recovery push persists");
+        assert!(store.backlog.is_empty());
 
         let persisted = store.query(LogQuery::process("task1")).unwrap();
         let persisted_contents: Vec<&str> =
             persisted.logs.iter().map(|l| l.content.as_str()).collect();
-        assert!(
-            persisted_contents.contains(&"before"),
-            "pre-contention row should still be persisted: {persisted_contents:?}",
+        assert_eq!(
+            persisted_contents,
+            vec!["before", "during", "after", "later"],
+            "the contended line is written, in order, once the lock clears",
         );
-        assert!(
-            persisted_contents.contains(&"after"),
-            "post-recovery row should be persisted: {persisted_contents:?}",
+    }
+
+    // =========================================================================
+    // Reads by number
+    // =========================================================================
+
+    #[test]
+    fn the_memory_backend_numbers_lines_from_one_in_the_order_it_accepts_them() {
+        let mut store = LogStore::new();
+        store.push(make_log("web", "a", 300)).unwrap();
+        store.push(make_log("api", "b", 100)).unwrap();
+        store
+            .push_batch(vec![make_log("web", "c", 200), make_log("api", "d", 50)])
+            .unwrap();
+
+        let reply = follow(&store, None, 100);
+
+        // Arrival order, not timestamp order.
+        assert_eq!(contents(&reply.page.lines), vec!["a", "b", "c", "d"]);
+        assert_eq!(numbers(&reply.page.lines), vec![1, 2, 3, 4]);
+        assert_eq!(reply.page.count, 0);
+        assert_eq!(reply.dropped, 0);
+    }
+
+    #[test]
+    fn a_follow_read_returns_the_newest_lines_after_a_number_and_counts_what_it_skipped() {
+        let mut store = LogStore::new();
+        for i in 1..=10 {
+            store
+                .push(make_log("web", &format!("line {i}"), i * 10))
+                .unwrap();
+        }
+
+        let reply = follow(&store, Some(3), 4);
+        assert_eq!(numbers(&reply.page.lines), vec![7, 8, 9, 10]);
+        assert_eq!(reply.page.count, 3, "lines 4, 5 and 6 were left out");
+
+        let reply = follow(&store, Some(3), 100);
+        assert_eq!(numbers(&reply.page.lines), vec![4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(reply.page.count, 0);
+
+        let reply = follow(&store, Some(10), 100);
+        assert!(reply.page.lines.is_empty());
+        assert_eq!(reply.page.count, 0);
+
+        // With no cursor, the newest `limit` lines come back and the skipped count covers every
+        // row before them.
+        let reply = follow(&store, None, 4);
+        assert_eq!(numbers(&reply.page.lines), vec![7, 8, 9, 10]);
+        assert_eq!(reply.page.count, 6);
+    }
+
+    #[test]
+    fn a_page_read_takes_lines_after_a_number_before_one_or_both() {
+        let mut store = LogStore::new();
+        for i in 1..=10 {
+            let process = if i % 2 == 0 { "even" } else { "odd" };
+            store
+                .push(make_log(process, &format!("line {i}"), i * 10))
+                .unwrap();
+        }
+
+        // After only: the lowest lines past the number.
+        let reply = page(&store, None, Some(2), None, 3);
+        assert_eq!(numbers(&reply.page.lines), vec![3, 4, 5]);
+        assert_eq!(reply.page.count, 2);
+
+        // Before only: the highest lines under the number.
+        let reply = page(&store, None, None, Some(8), 3);
+        assert_eq!(numbers(&reply.page.lines), vec![5, 6, 7]);
+        assert_eq!(reply.page.count, 4);
+
+        // Both: the lowest lines in the range.
+        let reply = page(&store, None, Some(2), Some(9), 3);
+        assert_eq!(numbers(&reply.page.lines), vec![3, 4, 5]);
+        assert_eq!(reply.page.count, 2);
+
+        // One process: its own lines, and its own count of rows before.
+        let reply = page(&store, Some("even"), Some(2), None, 2);
+        assert_eq!(numbers(&reply.page.lines), vec![4, 6]);
+        assert_eq!(reply.page.count, 1);
+
+        let reply = page(&store, Some("odd"), None, Some(9), 10);
+        assert_eq!(numbers(&reply.page.lines), vec![1, 3, 5, 7]);
+        assert_eq!(reply.page.count, 0);
+
+        // An empty page still says how many rows sit at or below `after`.
+        let reply = page(&store, None, Some(10), None, 5);
+        assert!(reply.page.lines.is_empty());
+        assert_eq!(reply.page.count, 10);
+
+        let reply = page(&store, Some("even"), Some(7), None, 0);
+        assert!(reply.page.lines.is_empty());
+        assert_eq!(reply.page.count, 3);
+    }
+
+    #[test]
+    fn a_gap_in_the_numbers_marks_an_eviction() {
+        let mut store = LogStore::new().with_max_lines(2);
+        for i in 1..=3 {
+            store.push(make_log("web", &format!("web {i}"), i)).unwrap();
+        }
+        store.push(make_log("api", "api 1", 4)).unwrap();
+
+        let reply = follow(&store, None, 100);
+
+        assert_eq!(
+            numbers(&reply.page.lines),
+            vec![2, 3, 4],
+            "line 1 was evicted"
         );
-        assert!(
-            !persisted_contents.contains(&"during"),
-            "contended row rolled back when the busy timeout fired: {persisted_contents:?}",
+    }
+
+    #[test]
+    fn memory_offset_pages_break_timestamp_ties_by_number() {
+        let mut store = LogStore::new();
+        // Many processes at one timestamp, so a sort over HashMap values would show an order
+        // that is not the arrival order.
+        let names: Vec<String> = (0..24).map(|i| format!("proc-{i:02}")).collect();
+        for name in names.iter().rev() {
+            store.push(make_log(name, "same", 1_000)).unwrap();
+        }
+
+        let all = store.get("*", None).unwrap();
+        let order: Vec<&str> = all.iter().map(|l| l.process.as_str()).collect();
+        let expected: Vec<&str> = names.iter().rev().map(String::as_str).collect();
+        assert_eq!(order, expected);
+
+        let result = store
+            .query(LogQuery::all().with_offset(20).with_limit(10))
+            .unwrap();
+        let order: Vec<&str> = result.logs.iter().map(|l| l.process.as_str()).collect();
+        assert_eq!(order, expected[20..].to_vec());
+    }
+
+    #[test]
+    fn every_store_gets_its_own_token_of_32_hex_digits() {
+        let first = LogStore::new();
+        let second = LogStore::new();
+
+        assert_eq!(first.token.len(), 32);
+        assert!(first.token.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(first.token, second.token);
+        assert_eq!(follow(&first, None, 1).token, first.token);
+    }
+
+    #[test]
+    fn with_sqlite_a_lines_number_is_its_row_id_and_reads_answer_from_sqlite() {
+        let mut store = hybrid_store();
+        for i in 1..=6 {
+            store
+                .push(make_log("web", &format!("line {i}"), i * 10))
+                .unwrap();
+        }
+        // The hot buffer's own numbers must not matter, so drop it.
+        store.buffers.clear();
+
+        let reply = follow(&store, Some(2), 3);
+        assert_eq!(numbers(&reply.page.lines), vec![4, 5, 6]);
+        assert_eq!(reply.page.count, 1);
+
+        let reply = page(&store, Some("web"), None, Some(5), 2);
+        assert_eq!(numbers(&reply.page.lines), vec![3, 4]);
+        assert_eq!(reply.page.count, 2);
+
+        let reply = follow(&store, None, 2);
+        assert_eq!(numbers(&reply.page.lines), vec![5, 6]);
+        assert_eq!(reply.page.count, 4);
+    }
+
+    #[test]
+    fn sqlite_numbers_are_never_reused_after_rows_are_deleted() {
+        let mut store = hybrid_store();
+        store.push(make_log("web", "one", 10)).unwrap();
+        store.push(make_log("web", "two", 20)).unwrap();
+        assert_eq!(numbers(&follow(&store, None, 10).page.lines), vec![1, 2]);
+
+        // Deleting the newest rows, then every row, must not hand their ids out again.
+        store
+            .sqlite
+            .as_ref()
+            .unwrap()
+            .conn_for_test()
+            .execute("DELETE FROM log_entries WHERE id = 2", ())
+            .unwrap();
+        store.push(make_log("web", "three", 30)).unwrap();
+        assert_eq!(numbers(&follow(&store, None, 10).page.lines), vec![1, 3]);
+
+        store.clear().unwrap();
+        store.push(make_log("web", "four", 40)).unwrap();
+        assert_eq!(numbers(&follow(&store, None, 10).page.lines), vec![4]);
+    }
+
+    #[test]
+    fn while_sqlite_queries_fail_both_forms_answer_with_an_error_naming_the_failure() {
+        let mut store = hybrid_store();
+        store.push(make_log("web", "one", 10)).unwrap();
+        store
+            .sqlite
+            .as_ref()
+            .unwrap()
+            .conn_for_test()
+            .execute("DROP TABLE log_entries", ())
+            .unwrap();
+
+        for read in [
+            NumberedRead::Follow {
+                after: None,
+                limit: 10,
+            },
+            NumberedRead::Page {
+                process: None,
+                after: None,
+                before: None,
+                limit: 10,
+            },
+        ] {
+            let err = store
+                .read_numbered(&read)
+                .expect_err("the read should fail");
+            let message = err.to_string();
+            assert!(
+                matches!(err, LogStorageError::Query(_)),
+                "expected a query error, got {message}"
+            );
+            assert!(message.contains("log_entries"), "{message}");
+        }
+    }
+
+    // =========================================================================
+    // The failed-write backlog
+    // =========================================================================
+
+    #[test]
+    fn a_failed_batch_is_kept_and_written_in_order_ahead_of_newer_batches() {
+        let mut store = hybrid_store();
+        let t0 = Instant::now();
+        store
+            .push_batch_at(vec![make_log("web", "seed", 10)], t0)
+            .unwrap();
+        make_writes_fail(&store);
+
+        store
+            .push_batch_at(vec![make_log("web", "a", 20), make_log("web", "b", 30)], t0)
+            .expect_err("SQLite refuses the batch");
+        // A newer batch inside the backoff queues behind it without another write.
+        store
+            .push_batch_at(vec![make_log("api", "c", 5)], t0 + Duration::from_millis(1))
+            .expect("queued");
+        assert_eq!(store.backlog.len(), 3);
+
+        allow_writes(&store);
+        store
+            .push_batch_at(vec![make_log("web", "d", 40)], t0 + Duration::from_secs(10))
+            .expect("the backlog drains");
+
+        assert!(store.backlog.is_empty());
+        let reply = follow(&store, None, 100);
+        assert_eq!(
+            contents(&reply.page.lines),
+            vec!["seed", "a", "b", "c", "d"]
         );
+        // The drained lines took fresh ids above the committed one, in the order accepted.
+        assert_eq!(numbers(&reply.page.lines), vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn the_backlog_drains_on_the_tick_with_no_new_output() {
+        let mut store = hybrid_store();
+        let t0 = Instant::now();
+        make_writes_fail(&store);
+        store
+            .push_batch_at(vec![make_log("web", "stuck", 10)], t0)
+            .expect_err("SQLite refuses the batch");
+        allow_writes(&store);
+
+        // Inside the backoff nothing is attempted, and the lines stay queued.
+        store.drain_at(t0 + Duration::from_millis(100)).unwrap();
+        assert_eq!(store.backlog.len(), 1);
+
+        // Once it passes, a drain with an empty channel retries.
+        store.drain_at(t0 + Duration::from_secs(1)).unwrap();
+        assert!(store.backlog.is_empty());
+        assert_eq!(
+            contents(&follow(&store, None, 10).page.lines),
+            vec!["stuck"]
+        );
+    }
+
+    #[test]
+    fn both_forms_answer_with_an_error_naming_the_backlog_until_it_drains() {
+        let mut store = hybrid_store();
+        let t0 = Instant::now();
+        make_writes_fail(&store);
+        store
+            .push_batch_at(vec![make_log("web", "a", 10), make_log("web", "b", 20)], t0)
+            .expect_err("SQLite refuses the batch");
+
+        for read in [
+            NumberedRead::Follow {
+                after: None,
+                limit: 10,
+            },
+            NumberedRead::Page {
+                process: Some("web".to_string()),
+                after: None,
+                before: None,
+                limit: 10,
+            },
+        ] {
+            let err = store
+                .read_numbered(&read)
+                .expect_err("the backlog blocks reads");
+            assert!(
+                matches!(err, LogStorageError::Backlog { pending: 2, .. }),
+                "{err}"
+            );
+            let message = err.to_string();
+            assert!(message.contains("2 log lines are waiting"), "{message}");
+            assert!(
+                message.contains("readonly"),
+                "the cause is named: {message}"
+            );
+        }
+
+        allow_writes(&store);
+        store.drain_at(t0 + Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            contents(&follow(&store, None, 10).page.lines),
+            vec!["a", "b"]
+        );
+    }
+
+    #[test]
+    fn the_backoff_widens_with_each_failure_and_stops_at_its_cap() {
+        assert_eq!(retry_backoff(1), Duration::from_millis(250));
+        assert_eq!(retry_backoff(2), Duration::from_millis(500));
+        assert_eq!(retry_backoff(3), Duration::from_secs(1));
+        assert_eq!(retry_backoff(5), Duration::from_secs(4));
+        assert_eq!(retry_backoff(6), RETRY_BACKOFF_MAX);
+        assert_eq!(retry_backoff(u32::MAX), RETRY_BACKOFF_MAX);
+
+        let mut store = hybrid_store();
+        let t0 = Instant::now();
+        make_writes_fail(&store);
+        store
+            .push_batch_at(vec![make_log("web", "a", 10)], t0)
+            .expect_err("first failure");
+        assert_eq!(store.retry_at, Some(t0 + Duration::from_millis(250)));
+
+        let t1 = t0 + Duration::from_millis(300);
+        store.drain_at(t1).expect_err("second failure");
+        assert_eq!(store.retry_at, Some(t1 + Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn a_retry_against_a_held_lock_waits_briefly_and_backs_off() {
+        let tempdir = tempfile::TempDir::new().expect("tempdir");
+        let db_path = tempdir.path().join("logs.sqlite3");
+        let sqlite = SqliteLogStorage::open(&db_path).expect("open sqlite");
+        // The connection keeps its production busy timeout. A retry must not use it.
+        let mut store = LogStore::new().with_sqlite(sqlite);
+        let t0 = Instant::now();
+
+        // The first attempt fails at once, with no lock involved.
+        make_writes_fail(&store);
+        store
+            .push_batch_at(vec![make_log("web", "a", 10)], t0)
+            .expect_err("first failure");
+        allow_writes(&store);
+
+        let blocker = rusqlite::Connection::open(&db_path).expect("open competing connection");
+        blocker
+            .execute("BEGIN IMMEDIATE", ())
+            .expect("hold the writer slot");
+
+        let started = std::time::Instant::now();
+        store
+            .drain_at(t0 + Duration::from_secs(1))
+            .expect_err("the lock is held");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a retry waited {:?} on a held lock",
+            started.elapsed()
+        );
+
+        // The retry that failed backed off further, so a drain just after it attempts nothing.
+        let started = std::time::Instant::now();
+        store
+            .drain_at(t0 + Duration::from_secs(1) + Duration::from_millis(1))
+            .expect("inside the backoff, nothing is attempted");
+        assert!(started.elapsed() < Duration::from_millis(20));
+        assert_eq!(store.backlog.len(), 1);
+
+        blocker.execute("COMMIT", ()).expect("release the lock");
+        store.drain_at(t0 + Duration::from_secs(30)).unwrap();
+        assert!(store.backlog.is_empty());
+        assert_eq!(contents(&follow(&store, None, 10).page.lines), vec!["a"]);
+    }
+
+    #[test]
+    fn past_the_cap_the_oldest_pending_lines_are_dropped_and_counted_on_every_reply() {
+        // No memory limit that could evict first: the cap is on the backlog alone.
+        let mut store = hybrid_store().with_memory_limit(usize::MAX / 2);
+        store.backlog_cap = 3;
+        let t0 = Instant::now();
+        make_writes_fail(&store);
+
+        store
+            .push_batch_at(
+                (1..=5)
+                    .map(|i| make_log("web", &format!("line {i}"), i * 10))
+                    .collect(),
+                t0,
+            )
+            .expect_err("SQLite refuses the batch");
+
+        assert_eq!(store.backlog.len(), 3);
+        assert_eq!(store.dropped_lines, 2);
+
+        allow_writes(&store);
+        store.drain_at(t0 + Duration::from_secs(1)).unwrap();
+
+        let reply = follow(&store, None, 100);
+        assert_eq!(
+            contents(&reply.page.lines),
+            vec!["line 3", "line 4", "line 5"]
+        );
+        assert_eq!(reply.dropped, 2, "the count stays after the backlog drains");
+        assert_eq!(page(&store, None, None, None, 10).dropped, 2);
+    }
+
+    #[test]
+    fn the_cap_does_not_trim_a_batch_that_sqlite_accepts() {
+        let mut store = hybrid_store();
+        store.backlog_cap = 3;
+
+        store
+            .push_batch_at(
+                (1..=5)
+                    .map(|i| make_log("web", &format!("line {i}"), i * 10))
+                    .collect(),
+                Instant::now(),
+            )
+            .unwrap();
+
+        assert_eq!(follow(&store, None, 100).page.lines.len(), 5);
+        assert_eq!(store.dropped_lines, 0);
+    }
+
+    #[test]
+    fn a_line_that_fails_on_its_own_during_a_retry_is_dropped_and_the_backlog_moves_on() {
+        let mut store = hybrid_store();
+        let t0 = Instant::now();
+        store
+            .sqlite
+            .as_ref()
+            .unwrap()
+            .conn_for_test()
+            .execute(
+                "CREATE TRIGGER abort_on_poison BEFORE INSERT ON log_entries
+                 FOR EACH ROW WHEN NEW.content = 'poison'
+                 BEGIN SELECT RAISE(ABORT, 'poison row rejected'); END",
+                (),
+            )
+            .unwrap();
+        make_writes_fail(&store);
+        store
+            .push_batch_at(
+                vec![
+                    make_log("web", "a", 10),
+                    make_log("web", "poison", 20),
+                    make_log("web", "b", 30),
+                ],
+                t0,
+            )
+            .expect_err("the database refuses writes");
+        assert_eq!(store.dropped_lines, 0, "a database fault drops nothing");
+
+        allow_writes(&store);
+        store.drain_at(t0 + Duration::from_secs(1)).unwrap();
+
+        let reply = follow(&store, None, 100);
+        assert_eq!(contents(&reply.page.lines), vec!["a", "b"]);
+        assert_eq!(reply.dropped, 1);
+    }
+
+    #[test]
+    fn a_retention_failure_after_a_committed_insert_neither_requeues_nor_counts_the_batch() {
+        let mut store = hybrid_store_with_retention(crate::log_storage_sqlite::RetentionPolicy {
+            max_size_bytes: usize::MAX,
+            max_lines_per_process: 1,
+        });
+        // Retention deletes the excess row, and this trigger makes that delete fail.
+        store
+            .sqlite
+            .as_ref()
+            .unwrap()
+            .conn_for_test()
+            .execute(
+                "CREATE TRIGGER abort_on_delete BEFORE DELETE ON log_entries
+                 BEGIN SELECT RAISE(ABORT, 'delete refused'); END",
+                (),
+            )
+            .unwrap();
+
+        let err = store
+            .push_batch(vec![make_log("web", "a", 10), make_log("web", "b", 20)])
+            .expect_err("retention fails");
+
+        assert!(matches!(err, LogStorageError::Retention(_)), "{err}");
+        assert!(store.backlog.is_empty(), "the insert committed");
+        assert_eq!(store.dropped_lines, 0);
+        assert_eq!(
+            contents(&follow(&store, None, 10).page.lines),
+            vec!["a", "b"],
+            "both rows stay, and the read is not blocked"
+        );
+    }
+
+    #[test]
+    fn shutdown_ignores_the_backoff_and_logs_how_many_lines_it_could_not_write() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct Captured(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> MakeWriter<'a> for Captured {
+            type Writer = Captured;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let mut store = hybrid_store();
+        make_writes_fail(&store);
+        store
+            .push_batch(vec![make_log("web", "a", 10), make_log("web", "b", 20)])
+            .expect_err("SQLite refuses the batch");
+
+        // Still inside the backoff, with writes allowed again: shutdown writes anyway.
+        allow_writes(&store);
+        store
+            .drain_and_flush_now()
+            .expect("the final write succeeds");
+        assert!(store.backlog.is_empty());
+        assert_eq!(
+            contents(&follow(&store, None, 10).page.lines),
+            vec!["a", "b"]
+        );
+
+        // With writes still refused, shutdown says how many lines it lost.
+        make_writes_fail(&store);
+        store
+            .push_batch(vec![make_log("web", "c", 30)])
+            .expect_err("SQLite refuses the batch");
+        store
+            .push_batch(vec![make_log("web", "d", 40)])
+            .expect("inside the backoff");
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .finish();
+        let result = tracing::subscriber::with_default(subscriber, || store.drain_and_flush_now());
+
+        assert!(result.is_err());
+        let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            text.contains("shutting down with 2 log lines that SQLite did not accept"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_merged_memory_read_matches_sorting_every_line_in_the_range() {
+        // Five processes, assigned by a fixed pseudo-random sequence, so each buffer interleaves
+        // with the others and no buffer is a run of consecutive numbers.
+        let mut store = LogStore::new();
+        let mut state: u64 = 12345;
+        for i in 1..=200u64 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let process = format!("p{}", (state >> 33) % 5);
+            store
+                .push(make_log(&process, &format!("line {i}"), i))
+                .unwrap();
+        }
+
+        let everything = follow(&store, None, 1000).page.lines;
+        assert_eq!(numbers(&everything), (1..=200).collect::<Vec<u64>>());
+
+        for (after, before, limit) in [
+            (None, None, 7),
+            (Some(50), None, 7),
+            (Some(50), Some(120), 7),
+            (None, Some(120), 7),
+            (Some(190), Some(200), 50),
+            (Some(10), Some(11), 5),
+            (Some(150), None, 0),
+        ] {
+            for process in [None, Some("p0"), Some("p3")] {
+                let in_range: Vec<&NumberedLine> = everything
+                    .iter()
+                    .filter(|l| process.map_or(true, |p| p == l.line.process))
+                    .filter(|l| after.map_or(true, |a| l.number > a))
+                    .filter(|l| before.map_or(true, |b| l.number < b))
+                    .collect();
+                let expected: Vec<u64> = if after.is_none() && before.is_some() {
+                    let skip = in_range.len().saturating_sub(limit);
+                    in_range[skip..].iter().map(|l| l.number).collect()
+                } else {
+                    in_range.iter().take(limit).map(|l| l.number).collect()
+                };
+
+                let reply = page(&store, process, after, before, limit);
+                assert_eq!(
+                    numbers(&reply.page.lines),
+                    expected,
+                    "{process:?} {after:?} {before:?} {limit}"
+                );
+                let first_below = expected.first().copied().unwrap_or(after.unwrap_or(0) + 1);
+                let rows_before = everything
+                    .iter()
+                    .filter(|l| process.map_or(true, |p| p == l.line.process))
+                    .filter(|l| l.number < first_below)
+                    .count();
+                assert_eq!(
+                    reply.page.count, rows_before,
+                    "{process:?} {after:?} {before:?}"
+                );
+            }
+
+            // The follow form is the same merge with no `before`, newest first.
+            if before.is_none() {
+                let newer: Vec<u64> = everything
+                    .iter()
+                    .map(|l| l.number)
+                    .filter(|n| after.map_or(true, |a| *n > a))
+                    .collect();
+                let reply = follow(&store, after, limit);
+                let skip = newer.len().saturating_sub(limit);
+                assert_eq!(numbers(&reply.page.lines), newer[skip..].to_vec());
+                assert_eq!(reply.page.count, skip);
+            }
+        }
+    }
+
+    #[test]
+    fn a_number_above_i64_max_is_unbounded_in_both_backends() {
+        let mut memory = LogStore::new();
+        let mut sqlite = hybrid_store();
+        for store in [&mut memory, &mut sqlite] {
+            for i in 1..=3 {
+                store
+                    .push(make_log("web", &format!("line {i}"), i))
+                    .unwrap();
+            }
+        }
+
+        for store in [&memory, &sqlite] {
+            // Nothing is numbered above it, so a read after it finds nothing.
+            let reply = follow(store, Some(u64::MAX), 10);
+            assert!(reply.page.lines.is_empty());
+            assert_eq!(reply.page.count, 0);
+            let reply = page(store, None, Some(u64::MAX), None, 10);
+            assert!(reply.page.lines.is_empty());
+            assert_eq!(reply.page.count, 3);
+
+            // Every line is numbered below it, so a read before it takes the newest.
+            let reply = page(store, None, None, Some(u64::MAX), 2);
+            assert_eq!(numbers(&reply.page.lines), vec![2, 3]);
+            assert_eq!(reply.page.count, 1);
+            let reply = page(store, None, Some(1), Some(1 << 63), 10);
+            assert_eq!(numbers(&reply.page.lines), vec![2, 3]);
+        }
+    }
+
+    #[test]
+    fn the_backlog_is_also_bounded_in_bytes_by_the_memory_limit() {
+        let line = |i: u32| make_log("web", &format!("{i:040}"), i as u64);
+        let one = LogStore::estimate_log_size(&line(0));
+        // Room for three lines, however few lines the line cap allows.
+        let mut store = hybrid_store().with_memory_limit(3 * one);
+        let t0 = Instant::now();
+        make_writes_fail(&store);
+
+        store
+            .push_batch_at((1..=5).map(line).collect(), t0)
+            .expect_err("SQLite refuses the batch");
+        assert_eq!(store.backlog.len(), 3);
+        assert_eq!(store.dropped_lines, 2);
+
+        // Later batches push the oldest pending lines out the same way.
+        store
+            .push_batch_at(vec![line(6)], t0 + Duration::from_millis(1))
+            .expect("queued");
+        assert_eq!(store.backlog.len(), 3);
+        assert_eq!(store.dropped_lines, 3);
+
+        allow_writes(&store);
+        store.drain_at(t0 + Duration::from_secs(1)).unwrap();
+        let reply = follow(&store, None, 10);
+        assert_eq!(
+            contents(&reply.page.lines),
+            vec![
+                format!("{:040}", 4),
+                format!("{:040}", 5),
+                format!("{:040}", 6)
+            ]
+        );
+        assert_eq!(reply.dropped, 3);
+    }
+
+    #[test]
+    fn a_line_larger_than_the_memory_limit_is_dropped_and_counted_while_writes_fail() {
+        let mut store = hybrid_store().with_memory_limit(10);
+        make_writes_fail(&store);
+
+        store
+            .push_batch_at(vec![make_log("web", "big", 1)], Instant::now())
+            .expect_err("SQLite refuses the batch");
+
+        assert!(store.backlog.is_empty());
+        assert_eq!(store.dropped_lines, 1);
     }
 }

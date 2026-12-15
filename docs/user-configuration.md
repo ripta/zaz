@@ -212,12 +212,27 @@ by the original group name.
 When SQLite fails after startup — a corrupt page, a held lock, a write
 that hits a constraint — the failure surfaces as a
 `LogStorageError` through the trait. Query errors reach the API as
-`log query failed: …`; write errors are logged via `tracing::error!`
-from the daemon's drain sites. The daemon does not exit. The hot
+`log query failed: …`. The daemon does not exit. The hot
 buffer remains authoritative for the live path, so the TUI and
 recent-tail `get(name, limit)` keep working while persistence is
-degraded. Once the underlying issue clears, the next batch write or
-query succeeds with no operator restart needed.
+degraded.
+
+A batch whose write fails is not lost. It waits in an ordered backlog,
+and newer batches queue behind it. The daemon retries the backlog on its
+tick, with a growing wait between tries, so a retry needs no new output.
+The backlog is retried up to a cap of 100,000 lines, and up to the log
+memory limit in bytes. Past either, the oldest pending lines are dropped
+and counted. A line that SQLite rejects
+on its own content is dropped and counted too, so the lines behind it
+still land. Drained lines are stored in the order the daemon accepted
+them. The daemon logs how many lines it could not write when it shuts
+down.
+
+Reads by number (see [cli.md](cli.md#reads-by-number)) answer from
+SQLite. While queries fail, or while the backlog is not empty, they fail
+with an error that names the storage failure or the backlog. Once the
+underlying issue clears, the next write or read succeeds with no operator
+restart needed.
 
 #### Distinction from debug log files
 
