@@ -1,4 +1,4 @@
-.PHONY: all bench build build-macos check ci clean dist-linux dist-macos docs-check docs-cli fmt fmt-check lint lint-md lint-rust test test-select update-golden
+.PHONY: all bench build build-macos check ci clean clean-over dist-linux dist-macos docs-check docs-cli fmt fmt-check lint lint-md lint-rust test test-select update-golden
 
 # Default target
 all: check
@@ -91,6 +91,16 @@ docs-check:
 
 clean:
 	cargo clean
+
+# Cargo's output directory. Point it at a worktree's target/ to check that one instead.
+CARGO_TARGET_DIR ?= target
+
+# Limits for clean-over: files in the target directory, and whole GB on disk.
+MAX_FILES ?= 200000
+MAX_GB ?= 15
+
+clean-over: ## Run cargo clean if the build cache is over its limits, e.g. make clean-over MAX_GB=10
+	bin/clean-over.sh "$(CARGO_TARGET_DIR)" "$(MAX_FILES)" "$(MAX_GB)"
 
 watch:
 	cargo watch -x check -x test
