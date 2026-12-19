@@ -2354,7 +2354,7 @@ impl Engine {
             let command = match expander.expand(&task.command) {
                 Ok(cmd) => cmd,
                 Err(e) => {
-                    tracing::error!(task = %task.name(), error = %e, "variable expansion failed");
+                    self.fail_task_start(group_name, task.name(), &e.to_string());
                     continue;
                 }
             };
@@ -2369,6 +2369,77 @@ impl Engine {
         }
 
         self.update_state();
+    }
+
+    /// Record that a task run started, and return the build generation of its group.
+    fn mark_task_started(&mut self, group_name: &str, task_name: &str) -> u64 {
+        let Some(group) = self.groups.get_mut(group_name) else {
+            return 0;
+        };
+
+        if let Some(task) = group.state.tasks.iter_mut().find(|t| t.name == task_name) {
+            task.status = ProcessStatus::Running;
+            task.last_started_at = Some(self.clock.now());
+        }
+
+        group.generation
+    }
+
+    /// Fail a task whose command did not expand, through the path every failed run takes. The
+    /// task never runs. Its log says why, and its completion arrives as a failure, so the group
+    /// settles and the groups behind it are skipped.
+    ///
+    /// A task that is already running queues a rerun instead. The rerun expands again when the
+    /// run ends, and fails there if the command still will not expand.
+    fn fail_task_start(&mut self, group_name: &str, task_name: &str, error: &str) {
+        let task_id = format!("{}:{}", group_name, task_name);
+
+        if self.running_tasks.contains(&task_id) {
+            tracing::debug!(task_id = %task_id, "task already running, queuing for later");
+            self.pending_tasks.insert(task_id);
+            return;
+        }
+
+        tracing::error!(task = %task_name, group = %group_name, error = %error, "variable expansion failed");
+
+        self.running_tasks.insert(task_id.clone());
+        let generation = self.mark_task_started(group_name, task_name);
+
+        if let Some(held) = &self.silenced_runs {
+            held.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .begin(group_name, task_name);
+        }
+
+        let log_tx = TaskLogSender {
+            tx: self.log_store.sender(),
+            wake: self.task_wake.clone(),
+            held: self.silenced_runs.clone(),
+        };
+        let completion_tx = self.task_completion_tx.clone();
+        let wake = self.task_wake.clone();
+        let line = LogLine::daemon(
+            task_name,
+            format!("failed: variable expansion failed: {error}"),
+        )
+        .with_group(group_name);
+        let completion = TaskCompletion {
+            task_id,
+            group_name: group_name.to_string(),
+            task_name: task_name.to_string(),
+            success: false,
+            status: ProcessStatus::Failed,
+            duration_ms: Some(0),
+            exit_code: None,
+            finished_at: self.clock.now(),
+            generation,
+        };
+
+        tokio::spawn(async move {
+            let _ = log_tx.send(line).await;
+            let _ = completion_tx.send(completion).await;
+            wake.notify_one();
+        });
     }
 
     /// Spawn a single task if not already running.
@@ -2394,15 +2465,7 @@ impl Engine {
         // code, and duration in place until this run ends.
         self.running_tasks.insert(task_id.clone());
 
-        let mut generation = 0;
-        if let Some(group) = self.groups.get_mut(group_name) {
-            generation = group.generation;
-
-            if let Some(task) = group.state.tasks.iter_mut().find(|t| t.name == task_name) {
-                task.status = ProcessStatus::Running;
-                task.last_started_at = Some(self.clock.now());
-            }
-        }
+        let generation = self.mark_task_started(group_name, task_name);
 
         let executor =
             executor.with_spawn_hook(self.ledger.hook(format!("{group_name}/{task_name}")));
@@ -2660,15 +2723,20 @@ impl Engine {
                                     .to_path_buf(),
                             );
                         let expander = zaz_vars::Expander::new(&context);
-                        if let Ok(command) = expander.expand(&task.command) {
-                            let task_executor = group.task_executor(task_idx);
-                            self.spawn_task(
-                                group_name,
-                                task_name,
-                                command,
-                                task_executor,
-                                task.silence,
-                            );
+                        match expander.expand(&task.command) {
+                            Ok(command) => {
+                                let task_executor = group.task_executor(task_idx);
+                                self.spawn_task(
+                                    group_name,
+                                    task_name,
+                                    command,
+                                    task_executor,
+                                    task.silence,
+                                );
+                            }
+                            Err(e) => {
+                                self.fail_task_start(group_name, task_name, &e.to_string());
+                            }
                         }
                     }
                 }
@@ -10693,5 +10761,66 @@ silence = "all"
                 .is_empty(),
             "a service's lines reached a task run's buffer"
         );
+    }
+
+    const UNSET_COMMAND: &str = "echo ${ZAZ_TEST_UNSET_VARIABLE}";
+
+    /// A task whose command cannot expand never runs, and that is a failure. The group fails, the
+    /// groups behind it are skipped, and the task's own log says why.
+    #[tokio::test]
+    async fn a_task_whose_command_will_not_expand_fails_its_group_and_skips_dependents() {
+        let mut dependent = test_group("d", &["after"]);
+        dependent.depends_on = vec!["g".to_string()];
+        let mut engine = create_test_engine(vec![
+            test_group_with_command("g", &["t"], UNSET_COMMAND),
+            dependent,
+        ]);
+
+        engine.restart_all().await.unwrap();
+        let passed = tokio::time::timeout(Duration::from_secs(30), engine.wait_for_tasks())
+            .await
+            .expect("the failed start settles");
+
+        assert!(!passed);
+        assert_eq!(task(&engine, "g", "t").status, ProcessStatus::Failed);
+        assert_eq!(task(&engine, "g", "t").exit_code, None);
+        assert_eq!(engine.groups["g"].state.status, GroupStatus::Failed);
+        assert_eq!(engine.groups["d"].state.status, GroupStatus::Skipped);
+        assert_eq!(task(&engine, "d", "after").status, ProcessStatus::Pending);
+        assert!(engine.running_tasks.is_empty());
+
+        let logs = engine.get_logs("t", None).unwrap();
+        assert!(
+            logs.iter().any(|line| line.content.starts_with("failed: ")
+                && line.content.contains("ZAZ_TEST_UNSET_VARIABLE")),
+            "the task's log names the variable: {logs:?}"
+        );
+    }
+
+    /// A rerun queued behind a running task expands when the run ends. A command that will not
+    /// expand then fails the task, and does not leave the earlier pass standing.
+    #[tokio::test]
+    async fn a_queued_rerun_whose_command_will_not_expand_fails_the_task() {
+        let mut engine =
+            create_test_engine(vec![test_group_with_command("g", &["t"], UNSET_COMMAND)]);
+
+        engine.running_tasks.insert("g:t".to_string());
+        engine.pending_tasks.insert("g:t".to_string());
+        engine
+            .task_completion_tx
+            .send(task_completion("g", "t", true))
+            .await
+            .unwrap();
+        engine.process_task_completions().await;
+
+        let passed = tokio::time::timeout(Duration::from_secs(30), engine.wait_for_tasks())
+            .await
+            .expect("the failed rerun settles");
+
+        assert!(!passed);
+        assert_eq!(task(&engine, "g", "t").status, ProcessStatus::Failed);
+        assert_eq!(engine.groups["g"].state.status, GroupStatus::Failed);
+        assert!(engine.pending_tasks.is_empty());
+        assert!(engine.running_tasks.is_empty());
     }
 }

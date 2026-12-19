@@ -69,6 +69,52 @@ fn task_returns_zero_when_all_tasks_succeed() {
     assert_eq!(output.status.code(), Some(0));
 }
 
+#[test]
+fn task_fails_and_skips_dependents_when_a_command_will_not_expand() {
+    let temp = TempDir::new().unwrap();
+    let config_path = temp.path().join("zaz.toml");
+    let marker = temp.path().join("dependent-ran");
+
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"
+[settings]
+shell = "/bin/sh"
+
+[[group]]
+name = "first"
+patterns = ["**/*.rs"]
+
+[[group.task]]
+name = "unset"
+command = "echo ${{ZAZ_TEST_UNSET_VARIABLE}}"
+
+[[group]]
+name = "second"
+patterns = ["**/*.rs"]
+depends_on = ["first"]
+
+[[group.task]]
+name = "after"
+command = "touch {}"
+"#,
+            marker.display()
+        ),
+    )
+    .unwrap();
+
+    let output = run_zaz(
+        temp.path(),
+        &["--config", config_path.to_str().unwrap(), "task"],
+    );
+    let stderr = stderr_string(&output);
+
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(stderr.contains("one or more tasks failed"), "{stderr}");
+    assert!(!marker.exists(), "a group behind the failed task ran");
+}
+
 // Each case runs a `pwd` task so the assertion covers the default working directory and not only
 // the watcher setup.
 #[test]
