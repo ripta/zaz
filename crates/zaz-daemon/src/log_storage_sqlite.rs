@@ -19,7 +19,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::types::Value;
 use rusqlite::Connection;
@@ -906,13 +906,46 @@ fn build_where(query: &LogQuery) -> (String, Vec<Value>) {
     (where_clause, params)
 }
 
+/// Switch `conn` to WAL and return the journal mode now in effect.
+///
+/// Switching a rollback-mode file to WAL rewrites the version bytes in the database header. The
+/// switch first opens a read transaction, then upgrades it to a write transaction. When another
+/// connection holds the write lock at that upgrade, SQLite returns `SQLITE_BUSY` at once and
+/// never calls the busy handler, because waiting while holding a read transaction could deadlock.
+/// The busy timeout therefore does not cover this call. Only the first opener of a fresh file
+/// does the switch, since WAL persists in the file. A loser retries until the timeout passes and
+/// rereads the mode each time, so it stops as soon as the winner's switch is visible.
+fn switch_to_wal(conn: &Connection) -> Result<String, LogStorageError> {
+    const RETRY_PAUSE: Duration = Duration::from_millis(2);
+
+    let deadline = Instant::now() + BUSY_TIMEOUT;
+    loop {
+        let attempt = conn
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0));
+        match attempt {
+            Ok(mode) => return Ok(mode),
+            Err(e) if is_busy(&e) && Instant::now() < deadline => {
+                std::thread::sleep(RETRY_PAUSE);
+            }
+            Err(e) => {
+                return Err(LogStorageError::Open(format!("pragma journal_mode: {e}")));
+            }
+        }
+    }
+}
+
+fn is_busy(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(f, _)
+            if f.code == rusqlite::ErrorCode::DatabaseBusy
+                || f.code == rusqlite::ErrorCode::DatabaseLocked
+    )
+}
+
 /// Apply the daemon-standard SQLite pragmas to `conn`.
 fn apply_pragmas(conn: &Connection) -> Result<(), LogStorageError> {
-    conn.pragma_update(None, "journal_mode", "WAL")
-        .map_err(|e| LogStorageError::Open(format!("pragma journal_mode: {e}")))?;
-    let mode: String = conn
-        .pragma_query_value(None, "journal_mode", |row| row.get(0))
-        .map_err(|e| LogStorageError::Open(format!("read journal_mode: {e}")))?;
+    let mode = switch_to_wal(conn)?;
     let normalized = mode.to_ascii_lowercase();
     if normalized != "wal" && normalized != "memory" {
         return Err(LogStorageError::Open(format!(
@@ -933,20 +966,26 @@ fn apply_pragmas(conn: &Connection) -> Result<(), LogStorageError> {
 ///
 /// A version above the build's `CURRENT_SCHEMA_VERSION` is rejected so a
 /// downgrade does not silently truncate or rewrite history.
+///
+/// A newer or up-to-date file is never written to. Otherwise the migrations run in one immediate
+/// transaction that rereads `user_version` under the write lock. Another opener may have
+/// migrated the file between the first read and the lock.
 fn migrate(conn: &Connection) -> Result<(), LogStorageError> {
-    let current: i32 = conn
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(|e| LogStorageError::SchemaInit(format!("read user_version: {e}")))?;
-
-    if current > CURRENT_SCHEMA_VERSION {
-        return Err(LogStorageError::SchemaInit(format!(
-            "database created by a newer zaz (schema version {current}, this build understands up to {CURRENT_SCHEMA_VERSION})"
-        )));
+    let first = read_user_version(conn)?;
+    reject_newer(first)?;
+    if first == CURRENT_SCHEMA_VERSION {
+        return Ok(());
     }
+
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| LogStorageError::SchemaInit(format!("begin migration: {e}")))?;
+    let current = read_user_version(&tx)?;
+
+    reject_newer(current)?;
 
     for next in (current + 1)..=CURRENT_SCHEMA_VERSION {
         match next {
-            1 => migrate_to_v1(conn)?,
+            1 => migrate_to_v1(&tx)?,
             other => {
                 return Err(LogStorageError::SchemaInit(format!(
                     "missing migration for schema version {other}"
@@ -955,16 +994,33 @@ fn migrate(conn: &Connection) -> Result<(), LogStorageError> {
         }
     }
 
+    tx.commit()
+        .map_err(|e| LogStorageError::SchemaInit(format!("commit migration: {e}")))
+}
+
+/// Refuse a file written by a newer build. The check runs before the write lock, so a file this
+/// build cannot write to still gets this message, and again under the lock, since the version
+/// can change in between.
+fn reject_newer(current: i32) -> Result<(), LogStorageError> {
+    if current > CURRENT_SCHEMA_VERSION {
+        return Err(LogStorageError::SchemaInit(format!(
+            "database created by a newer zaz (schema version {current}, this build understands up to {CURRENT_SCHEMA_VERSION})"
+        )));
+    }
     Ok(())
+}
+
+fn read_user_version(conn: &Connection) -> Result<i32, LogStorageError> {
+    conn.pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|e| LogStorageError::SchemaInit(format!("read user_version: {e}")))
 }
 
 /// Initial schema. Creates `log_entries` plus the three indexes the
 /// query patterns named in ZAZ-012 will rely on, then stamps
-/// `user_version = 1`.
+/// `user_version = 1`. The caller holds the transaction.
 fn migrate_to_v1(conn: &Connection) -> Result<(), LogStorageError> {
     conn.execute_batch(
-        "BEGIN;
-         CREATE TABLE log_entries (
+        "CREATE TABLE log_entries (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
              timestamp_ms INTEGER NOT NULL,
              process TEXT NOT NULL,
@@ -976,8 +1032,7 @@ fn migrate_to_v1(conn: &Connection) -> Result<(), LogStorageError> {
          CREATE INDEX log_entries_process_id_idx ON log_entries(process, id);
          CREATE INDEX log_entries_time_id_idx ON log_entries(timestamp_ms, id);
          CREATE INDEX log_entries_group_id_idx ON log_entries(group_name, id);
-         PRAGMA user_version = 1;
-         COMMIT;",
+         PRAGMA user_version = 1;",
     )
     .map_err(|e| LogStorageError::SchemaInit(format!("apply v1 schema: {e}")))
 }
@@ -1090,6 +1145,31 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_file_is_refused_without_taking_the_write_lock() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("logs.sqlite3");
+        let holder = Connection::open(&path).expect("open holder");
+        apply_pragmas(&holder).expect("pragmas");
+        holder
+            .pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 5)
+            .expect("seed future version");
+        holder
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("hold the write lock");
+
+        let conn = Connection::open(&path).expect("open second");
+        conn.busy_timeout(Duration::ZERO).expect("no wait");
+        let err = migrate(&conn).expect_err("expected future-version rejection");
+
+        match err {
+            LogStorageError::SchemaInit(msg) => {
+                assert!(msg.contains("newer zaz"), "message was: {msg}");
+            }
+            other => panic!("expected SchemaInit, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn migrate_runs_from_version_zero() {
         let conn = Connection::open_in_memory().expect("in-memory conn");
         assert_eq!(user_version(&conn), 0);
@@ -1098,6 +1178,40 @@ mod tests {
 
         assert_eq!(user_version(&conn), CURRENT_SCHEMA_VERSION);
         assert_eq!(count_schema_objects(&conn, "table", "log_entries"), 1);
+    }
+
+    /// Opens one fresh file from several threads released together, many times over. It catches
+    /// openers that both read `user_version` 0 and then both create the schema, and openers that
+    /// collide while switching the journal to WAL. It cannot prove the absence of a rarer
+    /// interleaving.
+    #[test]
+    fn concurrent_first_opens_all_succeed() {
+        const OPENERS: usize = 6;
+        const ROUNDS: usize = 25;
+
+        let dir = tempdir().expect("tempdir");
+        for round in 0..ROUNDS {
+            let path = dir.path().join(format!("logs-{round}.sqlite3"));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(OPENERS));
+            let handles: Vec<_> = (0..OPENERS)
+                .map(|_| {
+                    let path = path.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        SqliteLogStorage::open(&path).map(|s| user_version(&s.conn))
+                    })
+                })
+                .collect();
+
+            for handle in handles {
+                let version = handle
+                    .join()
+                    .expect("opener thread panicked")
+                    .unwrap_or_else(|e| panic!("round {round}: open failed: {e}"));
+                assert_eq!(version, CURRENT_SCHEMA_VERSION, "round {round}");
+            }
+        }
     }
 
     #[test]
