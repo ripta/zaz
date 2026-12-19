@@ -22,7 +22,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 use zaz_config::{Config, Group, LogStorageBackend};
 use zaz_process::{
     describe_signal, CancelHandle, CommandOutput, Executor, ExpiredDeadline, GroupRegistry,
@@ -667,65 +667,77 @@ async fn wait_for_stops(
     expander: &zaz_vars::Expander<'_>,
     log_tx: &LogSender,
 ) {
-    loop {
-        let now = Instant::now();
-        let mut waiting = false;
+    while stop_pass(groups, only, &mut stopping, stop_began, expander, log_tx).await {
+        tokio::time::sleep(STOP_POLL_INTERVAL).await;
+    }
+}
 
-        for (group_name, group) in groups.iter_mut() {
-            if only.is_some_and(|names| !names.contains(group_name)) {
+/// One pass of [`wait_for_stops`]: log the exits, enforce each deadline that has come due, and
+/// say whether any stop is still in progress.
+///
+/// It borrows only the groups, so a caller that loops over it has the rest of the engine free
+/// between passes.
+async fn stop_pass(
+    groups: &mut IndexMap<String, ManagedGroup>,
+    only: Option<&[String]>,
+    stopping: &mut HashSet<(String, String)>,
+    stop_began: Instant,
+    expander: &zaz_vars::Expander<'_>,
+    log_tx: &LogSender,
+) -> bool {
+    let now = Instant::now();
+    let mut waiting = false;
+
+    for (group_name, group) in groups.iter_mut() {
+        if only.is_some_and(|names| !names.contains(group_name)) {
+            continue;
+        }
+
+        for service in &mut group.services {
+            let running = service.is_running();
+            let key = (group_name.clone(), service.name().to_string());
+
+            if !running && stopping.remove(&key) {
+                tracing::info!(
+                    service = %service.name(),
+                    group = %group_name,
+                    elapsed_ms = stop_began.elapsed().as_millis() as u64,
+                    "service stopped"
+                );
+            }
+
+            if !running && !service.has_running_hook() {
                 continue;
             }
 
-            for service in &mut group.services {
-                let running = service.is_running();
-                let key = (group_name.clone(), service.name().to_string());
+            if let Some(escalation) = service.enforce_hook_deadline(now) {
+                handle_escalation(service, group_name, escalation, expander, log_tx).await;
+            }
 
-                if !running && stopping.remove(&key) {
-                    tracing::info!(
+            if let Some(escalation) = service.enforce_stop_deadline(now) {
+                if running && escalation.expired == ExpiredDeadline::Stop {
+                    tracing::warn!(
                         service = %service.name(),
                         group = %group_name,
+                        pid = service.pid(),
                         elapsed_ms = stop_began.elapsed().as_millis() as u64,
-                        "service stopped"
+                        "service outlived its stop timeout; killing it"
                     );
+                    stopping.remove(&key);
                 }
 
-                if !running && !service.has_running_hook() {
-                    continue;
-                }
+                handle_escalation(service, group_name, escalation, expander, log_tx).await;
+            }
 
-                if let Some(escalation) = service.enforce_hook_deadline(now) {
-                    handle_escalation(service, group_name, escalation, expander, log_tx).await;
-                }
-
-                if let Some(escalation) = service.enforce_stop_deadline(now) {
-                    if running && escalation.expired == ExpiredDeadline::Stop {
-                        tracing::warn!(
-                            service = %service.name(),
-                            group = %group_name,
-                            pid = service.pid(),
-                            elapsed_ms = stop_began.elapsed().as_millis() as u64,
-                            "service outlived its stop timeout; killing it"
-                        );
-                        stopping.remove(&key);
-                    }
-
-                    handle_escalation(service, group_name, escalation, expander, log_tx).await;
-                }
-
-                // Checked after an escalation too: handing the kill to a kill hook arms
-                // the hook's own deadline, and the loop must stay for it.
-                if service.has_stop_deadline() {
-                    waiting = true;
-                }
+            // Checked after an escalation too: handing the kill to a kill hook arms
+            // the hook's own deadline, and the loop must stay for it.
+            if service.has_stop_deadline() {
+                waiting = true;
             }
         }
-
-        if !waiting {
-            break;
-        }
-
-        tokio::time::sleep(STOP_POLL_INTERVAL).await;
     }
+
+    waiting
 }
 
 /// Send the signal that stands in for an absent or unusable `stop_command`.
@@ -1162,11 +1174,14 @@ pub struct TriggerContext {
     pub should_cascade: bool,
 }
 
-/// The state and loaded environment as they stood when the engine became busy.
+/// What read-only requests answer from while an apply holds the engine.
 ///
-/// An apply holds the engine, so read-only requests answer from this copy.
+/// The state is a live view of what the engine publishes. The environment is a copy.
 pub(crate) struct BusySnapshot {
-    pub(crate) state: DaemonState,
+    /// The engine's latest published state.
+    pub(crate) state: watch::Receiver<DaemonState>,
+
+    /// The environment as the busy work began. It does not change while the work runs.
     pub(crate) env: crate::EnvReport,
 
     /// How long the engine's shutdown may take if it cuts the busy work short.
@@ -1200,6 +1215,10 @@ pub struct Engine {
 
     /// Current daemon state (for status queries).
     state: DaemonState,
+
+    /// The newest published copy of `state`. A host that hands the engine to an apply keeps a
+    /// receiver, so status requests during the apply read what the apply last published.
+    state_tx: watch::Sender<DaemonState>,
 
     /// Topologically sorted group names for dependency ordering.
     execution_order: Vec<String>,
@@ -1768,6 +1787,8 @@ impl Engine {
         // Create mpsc channel for task completion signals
         let (task_completion_tx, task_completion_rx) = mpsc::channel(64);
 
+        let (state_tx, _) = watch::channel(state.clone());
+
         Ok(Self {
             config,
             config_path,
@@ -1776,6 +1797,7 @@ impl Engine {
             group_patterns,
             groups,
             state,
+            state_tx,
             execution_order,
             log_store,
             running_tasks: std::collections::HashSet::new(),
@@ -1895,12 +1917,23 @@ impl Engine {
     }
 
     /// What the host answers read-only requests from while the engine is busy.
+    ///
+    /// The state follows the engine as it publishes. The environment report and the stop budget
+    /// are fixed as of this call.
     pub(crate) fn busy_snapshot(&mut self) -> BusySnapshot {
+        self.update_state();
+
         BusySnapshot {
-            state: self.status_snapshot(),
+            state: self.state_tx.subscribe(),
             env: self.env_report(),
             stop_budget: self.stop_budget(),
         }
+    }
+
+    /// Report the daemon as `Running`, as a first start does from the moment its groups are built.
+    pub(crate) fn mark_running(&mut self) {
+        self.state.status = DaemonStatus::Running;
+        self.update_state();
     }
 
     /// A handle to the log store that outlives a borrow of the engine.
@@ -2049,7 +2082,7 @@ impl Engine {
     /// all tasks complete successfully.
     pub async fn startup(&mut self) -> Result<(), DaemonError> {
         tracing::info!("starting initial run");
-        self.state.status = DaemonStatus::Running;
+        self.mark_running();
 
         let trigger_ctx = self.startup_context();
 
@@ -2073,6 +2106,8 @@ impl Engine {
 
             ready_groups.push(group_name.clone());
         }
+
+        self.update_state();
 
         self.execute_groups(&ready_groups, &trigger_ctx).await;
 
@@ -2849,81 +2884,95 @@ impl Engine {
         let log_tx = self.log_store.sender();
         let clock = self.clock.clone();
 
-        if let Some(group) = self.groups.get_mut(group_name) {
-            for (idx, service) in group.services.iter_mut().enumerate() {
-                // Check if service is actually running before deciding what to do
-                let is_running = service.is_running();
+        // Each service publishes as it moves, so status shows a group's progress through a chain of
+        // delayed starts. That needs `self` between services, so the loop walks by index.
+        let service_count = self
+            .groups
+            .get(group_name)
+            .map_or(0, |group| group.services.len());
 
-                if should_start || !is_running {
-                    // Start service if:
-                    // - This is the first time (should_start=true), OR
-                    // - The service is not running (crashed before file change)
-                    if !should_start && !is_running {
-                        tracing::info!(
-                            service = %service.name(),
-                            "service not running, starting instead of signaling"
-                        );
-                    }
+        for idx in 0..service_count {
+            let Some(group) = self.groups.get_mut(group_name) else {
+                break;
+            };
+            let service = &mut group.services[idx];
 
-                    // Apply startup delay if configured
-                    if let Some(delay) = service.startup_delay() {
-                        tracing::info!(
-                            service = %service.name(),
-                            delay_ms = delay.as_millis(),
-                            "waiting before starting service"
-                        );
-                        tokio::time::sleep(delay).await;
-                    }
+            // Check if service is actually running before deciding what to do
+            let is_running = service.is_running();
 
-                    let command = match expander.expand(service.command_template()) {
-                        Ok(cmd) => cmd,
-                        Err(e) => {
-                            tracing::error!(
-                                service = %service.name(),
-                                error = %e,
-                                "variable expansion failed; skipping service start"
-                            );
-                            continue;
-                        }
-                    };
-
-                    run_cleanup_hook(service, group_name, &expander, &log_tx).await;
-
-                    // Start service
-                    tracing::info!(service = %service.name(), "starting service");
-                    service.start(&command).map_err(DaemonError::Process)?;
-                    service.arm_readiness();
-
-                    // The start is the spawn. The restart branch below only signals, and the
-                    // respawn it leads to is stamped where it happens.
-                    group.state.services[idx].last_started_at = Some(clock.now());
-
-                    outputs.extend(ServiceOutput::claim(service, group_name));
-                } else {
-                    // Signal existing service to restart
-                    tracing::info!(service = %service.name(), "signaling service restart");
-                    stop_service(
-                        service,
-                        group_name,
-                        StopFallback::Restart,
-                        &expander,
-                        &log_tx,
-                    )
-                    .await
-                    .map_err(DaemonError::Process)?;
+            if should_start || !is_running {
+                // Start service if:
+                // - This is the first time (should_start=true), OR
+                // - The service is not running (crashed before file change)
+                if !should_start && !is_running {
+                    tracing::info!(
+                        service = %service.name(),
+                        "service not running, starting instead of signaling"
+                    );
                 }
 
-                // A service with a `ready_check` is spawned, not ready. Only the readiness
-                // tick moves it on from here. The signal branch above armed nothing, so a
-                // service being asked to restart stays where it was until it respawns.
-                group.state.services[idx].status = if service.awaiting_readiness() {
-                    ProcessStatus::Starting
-                } else {
-                    ProcessStatus::Running
+                // Apply startup delay if configured
+                if let Some(delay) = service.startup_delay() {
+                    tracing::info!(
+                        service = %service.name(),
+                        delay_ms = delay.as_millis(),
+                        "waiting before starting service"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+
+                let command = match expander.expand(service.command_template()) {
+                    Ok(cmd) => cmd,
+                    Err(e) => {
+                        tracing::error!(
+                            service = %service.name(),
+                            error = %e,
+                            "variable expansion failed; skipping service start"
+                        );
+                        continue;
+                    }
                 };
-                group.state.services[idx].pid = service.pid();
+
+                run_cleanup_hook(service, group_name, &expander, &log_tx).await;
+
+                // Start service
+                tracing::info!(service = %service.name(), "starting service");
+                service.start(&command).map_err(DaemonError::Process)?;
+                service.arm_readiness();
+
+                // The start is the spawn. The restart branch below only signals, and the
+                // respawn it leads to is stamped where it happens.
+                group.state.services[idx].last_started_at = Some(clock.now());
+
+                outputs.extend(ServiceOutput::claim(service, group_name));
+            } else {
+                // Signal existing service to restart
+                tracing::info!(service = %service.name(), "signaling service restart");
+                stop_service(
+                    service,
+                    group_name,
+                    StopFallback::Restart,
+                    &expander,
+                    &log_tx,
+                )
+                .await
+                .map_err(DaemonError::Process)?;
             }
 
+            // A service with a `ready_check` is spawned, not ready. Only the readiness
+            // tick moves it on from here. The signal branch above armed nothing, so a
+            // service being asked to restart stays where it was until it respawns.
+            group.state.services[idx].status = if service.awaiting_readiness() {
+                ProcessStatus::Starting
+            } else {
+                ProcessStatus::Running
+            };
+            group.state.services[idx].pid = service.pid();
+
+            self.update_state();
+        }
+
+        if let Some(group) = self.groups.get_mut(group_name) {
             group.services_started = true;
 
             // This spawn supersedes whatever the last one was still waiting on. The caller
@@ -3585,7 +3634,7 @@ impl Engine {
 
         for group_name in &stopping {
             if let Some(group) = self.groups.get_mut(group_name) {
-                for (idx, service) in group.services.iter_mut().enumerate() {
+                for service in group.services.iter_mut() {
                     if service.is_running() {
                         stopping_services.insert((group_name.clone(), service.name().to_string()));
                     }
@@ -3606,20 +3655,6 @@ impl Engine {
                             "failed to stop service during reload"
                         );
                     }
-
-                    // The stop step stamps the finish because `commit_groups` drops the group
-                    // before `check_services` could record the exit.
-                    //
-                    // A service that still holds a pid has an exit nobody has observed. Its exit
-                    // code and duration are unknown, and a stale pair from an earlier run must
-                    // not sit beside the new finish. A service whose exit `check_services`
-                    // already recorded has no pid and keeps that record whole.
-                    let process = &mut group.state.services[idx];
-                    if process.pid.is_some() {
-                        process.last_finished_at = Some(self.clock.now());
-                        process.exit_code = None;
-                        process.duration_ms = None;
-                    }
                 }
             }
         }
@@ -3632,15 +3667,30 @@ impl Engine {
         //
         // The running config is still in place, so a shutdown that cuts this short finds the
         // same services and stops them itself.
-        wait_for_stops(
+        //
+        // Each pass records the exits it sees and publishes, so status shows the stops as they
+        // finish.
+        self.update_state();
+
+        while stop_pass(
             &mut self.groups,
             Some(&stopping),
-            stopping_services,
+            &mut stopping_services,
             stop_began,
             &expander,
             &log_tx,
         )
-        .await;
+        .await
+        {
+            self.record_stopped(&stopping);
+            self.update_state();
+
+            tokio::time::sleep(STOP_POLL_INTERVAL).await;
+        }
+
+        self.record_stopped(&stopping);
+        self.update_state();
+
         self.reap_stopped(&stopping).await;
 
         // 3. Apply the new configuration. Nothing past this point can fail.
@@ -3724,6 +3774,59 @@ impl Engine {
         }
     }
 
+    /// Record the stopped services of `groups` whose exit was seen as no longer running.
+    ///
+    /// `commit_groups` drops these groups before `check_services` could record the exits. A
+    /// service whose state still holds a pid has an exit nobody recorded, so its code and
+    /// duration stay empty. It reads `Pending`, since any other status would claim a result.
+    fn record_stopped(&mut self, groups: &[String]) {
+        let now = self.clock.now();
+
+        for group_name in groups {
+            let Some(group) = self.groups.get_mut(group_name) else {
+                continue;
+            };
+
+            for (service, process) in group
+                .services
+                .iter_mut()
+                .zip(group.state.services.iter_mut())
+            {
+                if service.is_running() || process.pid.is_none() {
+                    continue;
+                }
+
+                process.status = ProcessStatus::Pending;
+                process.pid = None;
+                process.last_finished_at = Some(now);
+                process.exit_code = None;
+                process.duration_ms = None;
+            }
+        }
+    }
+
+    /// Stamp the finish of a service that outlived its force kill.
+    ///
+    /// The service keeps its pid, since the process is still there.
+    fn stamp_finish(&mut self, group_name: &str, service_name: &str) {
+        let now = self.clock.now();
+
+        let Some(group) = self.groups.get_mut(group_name) else {
+            return;
+        };
+
+        if let Some(process) = group
+            .state
+            .services
+            .iter_mut()
+            .find(|p| p.name == service_name)
+        {
+            process.last_finished_at = Some(now);
+            process.exit_code = None;
+            process.duration_ms = None;
+        }
+    }
+
     /// Give the services of `groups` that were just force killed a moment to die.
     ///
     /// SIGKILL is not instant, and the stop's deadlines are already spent by the time it is
@@ -3735,6 +3838,9 @@ impl Engine {
         let settle_by = Instant::now() + KILL_GRACE;
 
         loop {
+            self.record_stopped(groups);
+            self.update_state();
+
             let mut running = Vec::new();
 
             for group_name in groups {
@@ -3758,7 +3864,10 @@ impl Engine {
                         group = %group,
                         "service outlived its force kill and is left running"
                     );
+                    self.stamp_finish(&group, &service);
                 }
+
+                self.update_state();
 
                 return;
             }
@@ -3851,11 +3960,7 @@ impl Engine {
         self.group_patterns = patterns;
         self.groups = new_groups;
 
-        self.state.groups = self
-            .groups
-            .iter()
-            .map(|(k, v)| (k.clone(), v.state.clone()))
-            .collect();
+        self.update_state();
     }
 
     /// Restart a specific process (task or service) within a group.
@@ -4526,13 +4631,14 @@ impl Engine {
         Ok(())
     }
 
-    /// Update the internal state from group states.
+    /// Update the internal state from group states, and publish it.
     fn update_state(&mut self) {
         self.state.groups = self
             .groups
             .iter()
             .map(|(k, v)| (k.clone(), v.state.clone()))
             .collect();
+        self.state_tx.send_replace(self.state.clone());
     }
 }
 
@@ -7842,6 +7948,101 @@ stop_timeout = "{timeout}"
         panic!("service never installed its SIGTERM trap");
     }
 
+    /// Two services of one group, where one stops at once and the other ignores SIGTERM until its
+    /// stop timeout.
+    fn write_mixed_stop_config(paths: &HookPaths) {
+        let config = format!(
+            r#"
+[[group]]
+name = "g"
+patterns = ["*.never-matches"]
+
+[[group.service]]
+name = "quick"
+command = "sleep 60"
+no_pty = true
+
+[[group.service]]
+name = "stubborn"
+command = "trap '' TERM; : > '{ready}'; while true; do sleep 1; done"
+no_pty = true
+stop_timeout = "2s"
+"#,
+            ready = paths.ready.display(),
+        );
+        std::fs::write(&paths.config, config).unwrap();
+    }
+
+    /// Status during a reload's stop wait follows the stops. A stopped service reads `Pending`
+    /// with no pid and a finish, and one still holding the wait reads `Running` with no finish.
+    /// Catches a stop wait that publishes nothing, which leaves status frozen until the apply
+    /// returns, and a finish stamped when the stop is sent instead of when the exit is seen.
+    #[tokio::test]
+    async fn status_during_a_reload_follows_each_stop_as_it_finishes() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let paths = hook_paths(temp_dir.path());
+        write_mixed_stop_config(&paths);
+
+        let mut engine = stubborn_engine(&paths.config);
+        engine.set_clock(ManualClock::at(7_000));
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+        wait_until_trapping(&paths.ready).await;
+
+        let mut config = engine.config.clone();
+        config.groups[0].patterns = vec!["*.changed".to_string()];
+        config.groups[0].services = vec![
+            ServiceCommand::new("quick", "sleep 60"),
+            ServiceCommand::new("stubborn", "sleep 60"),
+        ];
+        let evaluated = engine.evaluated.clone();
+
+        let mut state = engine.busy_snapshot().state;
+        let observer = async {
+            loop {
+                state.changed().await.unwrap();
+
+                let group = state.borrow_and_update().groups["g"].clone();
+                let quick = &group.services[0];
+                let stubborn = &group.services[1];
+
+                if quick.status == ProcessStatus::Pending
+                    && quick.pid.is_none()
+                    && stubborn.status == ProcessStatus::Running
+                    && stubborn.pid.is_some()
+                {
+                    return group;
+                }
+            }
+        };
+        let observed = async {
+            tokio::time::timeout(Duration::from_secs(10), observer)
+                .await
+                .expect("status never showed the stop in progress")
+        };
+
+        let (result, group) = tokio::join!(
+            engine.apply_prepared(Prepared { config, evaluated }),
+            observed
+        );
+        assert!(matches!(result, ReloadResult::Success { .. }), "{result:?}");
+
+        let quick = &group.services[0];
+        assert_eq!(quick.last_finished_at, at(7_000));
+        assert_eq!(quick.exit_code, None);
+        assert_eq!(quick.duration_ms, None);
+
+        let stubborn = &group.services[1];
+        assert_eq!(
+            stubborn.last_finished_at, None,
+            "the finish waits for the exit"
+        );
+
+        engine.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_restart_escalates_to_sigkill_when_the_stop_signal_is_ignored() {
         use tempfile::TempDir;
@@ -10165,7 +10366,7 @@ command = "true"
         engine.process_task_completions().await;
 
         let snapshot = engine.busy_snapshot();
-        let t = &snapshot.state.groups["g"].tasks[0];
+        let t = snapshot.state.borrow().groups["g"].tasks[0].clone();
         assert_eq!(t.status, ProcessStatus::Running);
         assert_eq!(t.last_finished_at, at(1_000));
         assert!(
@@ -10176,12 +10377,83 @@ command = "true"
         assert!(engine.wait_for_tasks().await);
 
         let snapshot = engine.busy_snapshot();
-        let t = &snapshot.state.groups["g"].tasks[0];
+        let t = snapshot.state.borrow().groups["g"].tasks[0].clone();
         assert_ne!(t.last_finished_at, at(1_000));
         assert!(
             !t.last_finish_carried,
             "the rerun's finish clears the marker"
         );
+    }
+
+    /// A first start reports `Running` from the moment its groups are built, before startup runs.
+    /// Catches a host that answers `Starting` to a request that lands ahead of the first poll.
+    #[tokio::test]
+    async fn the_daemon_reads_running_before_startup_is_first_polled() {
+        let mut engine = create_test_engine(vec![test_group_with_command("g", &["t"], "true")]);
+        assert_eq!(
+            engine.busy_snapshot().state.borrow().status,
+            DaemonStatus::Starting
+        );
+
+        engine.mark_running();
+
+        let snapshot = engine.busy_snapshot();
+        assert_eq!(snapshot.state.borrow().status, DaemonStatus::Running);
+        assert_eq!(snapshot.env.status, DaemonStatus::Running);
+    }
+
+    /// The commit publishes the rebuilt groups, so status shows a rebuilt group that has not
+    /// started yet. Catches a commit that leaves the old group's state in the published copy.
+    #[test]
+    fn a_commit_publishes_the_rebuilt_groups_before_they_start() {
+        let mut engine = create_test_engine(vec![test_group_with_command("g", &["t"], "true")]);
+        engine.groups.get_mut("g").unwrap().state.status = GroupStatus::Ready;
+        let state = engine.busy_snapshot().state;
+        assert_eq!(state.borrow().groups["g"].status, GroupStatus::Ready);
+
+        let mut rebuilt = test_group_with_command("g", &["t"], "true");
+        rebuilt.patterns = vec!["*.rs".to_string()];
+        rebuild_for_test(&mut engine, vec![rebuilt]);
+
+        assert_eq!(state.borrow().groups["g"].status, GroupStatus::Pending);
+    }
+
+    /// Each service of a group publishes as it starts, so status shows the first one running while
+    /// the next waits out its delay. Catches a group that publishes only once all its services
+    /// have started.
+    #[tokio::test]
+    async fn status_shows_the_first_service_running_while_the_next_waits_out_its_delay() {
+        let mut waits = ServiceCommand::new("waits", "sleep 30");
+        waits.delay = Some(zaz_config::HumanDuration::from_millis(600));
+        let mut group = test_service_group("g", "sleep 30");
+        group.services.push(waits);
+        let mut engine = create_test_engine(vec![group]);
+
+        let mut state = engine.busy_snapshot().state;
+        let observer = async {
+            loop {
+                state.changed().await.unwrap();
+
+                let group = state.borrow_and_update().groups["g"].clone();
+                if group.services[0].status == ProcessStatus::Running {
+                    return group;
+                }
+            }
+        };
+        let observed = async {
+            tokio::time::timeout(Duration::from_secs(10), observer)
+                .await
+                .expect("status never showed the first service running")
+        };
+
+        let (started, group) = tokio::join!(engine.startup(), observed);
+        started.unwrap();
+
+        assert!(group.services[0].pid.is_some());
+        assert_eq!(group.services[1].status, ProcessStatus::Pending);
+        assert_eq!(group.services[1].pid, None);
+
+        engine.shutdown().await.unwrap();
     }
 
     #[tokio::test]

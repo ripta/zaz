@@ -288,8 +288,12 @@ removes or rebuilds. A rebuilt group's services start only after the old
 ones are gone. So a reload can take as long as its slowest stop:
 `stop_timeout`, plus `kill_timeout` where a `kill_command` does the force
 kill. The daemon answers status and log requests meanwhile, and refuses a
-restart as `daemon_busy`. It does not poll the services of the other groups
-during the wait. An exit there is noticed once the reload returns.
+restart as `daemon_busy`. Status shows the reload's progress as it goes. A
+service being stopped reads as running until it exits. After that it shows no
+pid and the time it finished. A rebuilt group reads as pending until its
+services start. The same holds while the daemon first starts its services. The
+reload does not poll the services of the other groups during the wait. An exit
+there is noticed once the reload returns.
 
 Every hook is best-effort and never blocks the lifecycle step it belongs
 to. A nonzero exit is reported and the start or stop proceeds anyway.
@@ -395,7 +399,8 @@ The hook commands run in their service's environment. Those are `ready_check`, `
 `cleanup_command`. They need no field of their own.
 
 `zaz env` and the `zaz_env` MCP tool show which variable names the running config loaded and from which source. They
-never show values. See [cli.md](cli.md#zaz-env) and [mcp.md](mcp.md).
+never show values. See [cli.md](cli.md#zaz-env) and [mcp.md](mcp.md). During a reload or a start, they show the
+environment as the apply began, since the new one takes effect once it commits.
 
 ### When sources load
 

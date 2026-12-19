@@ -576,13 +576,15 @@ impl DaemonHost {
 
     /// Answer a request while the engine is busy starting or reloading services.
     ///
-    /// The state reads `Running` from the moment the groups are built, which is what the readiness
+    /// The state is the newest one the engine published, so it follows the apply's own stops and
+    /// starts. It reads `Running` from the moment the groups are built, which is what the readiness
     /// contract promises. Service starts that wait out a `delay` finish later, and show in the
     /// group states as they do.
     ///
     /// Log requests read the shared log store, so they answer in full during an apply. The loaded
-    /// environment answers from the snapshot taken before the apply began, like the state does.
-    /// Restarts are refused, since the engine that would run them is busy.
+    /// environment answers from the snapshot taken before the apply began, since an apply swaps
+    /// the environment only once it commits. Restarts are refused, since the engine that would
+    /// run them is busy.
     fn answer_busy(
         &mut self,
         command: EngineCommand,
@@ -598,7 +600,7 @@ impl DaemonHost {
             ApiRequest::ReloadConfig => return self.request_reload(response_tx),
             ApiRequest::Shutdown => self.begin_shutdown(snapshot.stop_budget),
             ApiRequest::Status | ApiRequest::ListGroups => ApiResponse::Status {
-                state: snapshot.state.clone(),
+                state: snapshot.state.borrow().clone(),
             },
             ApiRequest::RestartGroup { .. }
             | ApiRequest::RestartProcess { .. }
@@ -655,10 +657,9 @@ impl DaemonHost {
             engine.record_run_at(path.clone(), self.started_at);
         }
 
-        let mut snapshot = engine.busy_snapshot();
-        snapshot.state.status = DaemonStatus::Running;
-        snapshot.env.status = DaemonStatus::Running;
-        let groups = snapshot.state.groups.len();
+        engine.mark_running();
+        let snapshot = engine.busy_snapshot();
+        let groups = snapshot.state.borrow().groups.len();
 
         // A failed startup keeps the daemon up, as it always has.
         let logs = engine.log_handle();
@@ -765,6 +766,7 @@ fn answer_unloaded(
 mod tests {
     use super::*;
     use crate::api::NumberedForm;
+    use crate::state::ProcessStatus;
     use crate::time::testing::ManualClock;
     use std::time::Duration;
 
@@ -1431,6 +1433,80 @@ mod tests {
         fixture.host.shutdown().await.unwrap();
     }
 
+    /// Ask for `request` on `commands_tx` and wait for the answer.
+    async fn ask(commands_tx: &mpsc::Sender<EngineCommand>, request: ApiRequest) -> ApiResponse {
+        probe(commands_tx, Duration::ZERO, request).await.1
+    }
+
+    /// Poll `Status` until `ready` accepts the state, and return it with the answers to
+    /// `ListGroups` and `GetEnv` that follow.
+    async fn watch_status(
+        commands_tx: &mpsc::Sender<EngineCommand>,
+        ready: impl Fn(&DaemonState) -> bool,
+    ) -> (DaemonState, ApiResponse, ApiResponse) {
+        let watching = async {
+            loop {
+                let ApiResponse::Status { state } = ask(commands_tx, ApiRequest::Status).await
+                else {
+                    panic!("expected a status");
+                };
+
+                if ready(&state) {
+                    let listed = ask(commands_tx, ApiRequest::ListGroups).await;
+                    let env = ask(commands_tx, ApiRequest::GetEnv { project: None }).await;
+
+                    return (state, listed, env);
+                }
+
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(15), watching)
+            .await
+            .expect("status never showed the state the test waits for")
+    }
+
+    /// A group whose first service starts at once and whose second waits out a long delay.
+    const TWO_SERVICE_CONFIG: &str = "[[group]]\nname = \"svc\"\n\n\
+                                      [[group.service]]\nname = \"first\"\ncommand = \"sleep 60\"\n\n\
+                                      [[group.service]]\nname = \"second\"\ncommand = \"sleep 60\"\ndelay = \"30s\"\n";
+
+    /// Status during a first start shows the services that have started so far.
+    #[tokio::test]
+    async fn status_during_a_first_start_shows_the_services_started_so_far() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("zaz.toml"), TWO_SERVICE_CONFIG).unwrap();
+        let mut fixture = Fixture::at(dir);
+        fixture.host.begin_first_load();
+        let outcome = fixture.outcomes.recv().await.unwrap();
+
+        let (commands_tx, mut commands) = mpsc::channel(8);
+        let ((), (state, listed, _env)) =
+            tokio::join!(fixture.host.finish_run(outcome, &mut commands), async {
+                let seen = watch_status(&commands_tx, |state| {
+                    state
+                        .groups
+                        .get("svc")
+                        .is_some_and(|group| group.services[0].pid.is_some())
+                })
+                .await;
+                ask(&commands_tx, ApiRequest::Shutdown).await;
+
+                seen
+            },);
+
+        assert_eq!(state.status, DaemonStatus::Running);
+        assert_eq!(state.groups["svc"].services[1].pid, None);
+
+        let ApiResponse::Status { state: listed } = listed else {
+            panic!("expected a status");
+        };
+        assert!(listed.groups["svc"].services[0].pid.is_some());
+
+        fixture.host.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn shutdown_during_a_delayed_start_ends_the_wait_and_stops_the_engine() {
         let dir = tempfile::tempdir().unwrap();
@@ -1467,6 +1543,101 @@ mod tests {
             budget >= Duration::from_secs(10),
             "the budget should cover the default stop timeout, got {budget:?}"
         );
+
+        fixture.host.shutdown().await.unwrap();
+    }
+
+    /// A group of two services, one that stops on SIGTERM and one that holds the stop wait.
+    ///
+    /// The second touches `trapping` once its trap is in place. It ends on its own after 30s, so
+    /// a failing test cannot leave it behind.
+    fn stubborn_pair_config(dir: &Path) -> String {
+        format!(
+            "[[group]]\nname = \"svc\"\npatterns = [\"*.never\"]\n\n\
+             [[group.service]]\nname = \"quick\"\ncommand = \"sleep 60\"\nno_pty = true\n\n\
+             [[group.service]]\nname = \"stubborn\"\nno_pty = true\nstop_timeout = \"2s\"\n\
+             command = \"trap '' TERM; : > '{}/trapping'; i=0; while [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done\"\n",
+            dir.display()
+        )
+    }
+
+    /// The same group with its services replaced, plus a second group, as a reload would bring.
+    fn replaced_pair_config() -> &'static str {
+        "[[group]]\nname = \"svc\"\npatterns = [\"*.changed\"]\n\n\
+         [[group.service]]\nname = \"quick\"\ncommand = \"sleep 60\"\nno_pty = true\n\n\
+         [[group.service]]\nname = \"stubborn\"\ncommand = \"sleep 60\"\nno_pty = true\n\n\
+         [[group]]\nname = \"added\"\n\n\
+         [[group.service]]\nname = \"extra\"\ncommand = \"sleep 60\"\nno_pty = true\n"
+    }
+
+    /// Status and `ListGroups` during a reload's stop wait follow the stops, and `GetEnv` stays
+    /// the environment the apply began with. Catches a host that answers from a copy taken before
+    /// the apply, which shows the stopped service running until the reload returns.
+    #[tokio::test]
+    async fn status_during_a_reload_follows_the_stops_and_the_env_stays_as_it_began() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = stubborn_pair_config(dir.path());
+        std::fs::write(dir.path().join("zaz.toml"), first).unwrap();
+        let mut fixture = Fixture::at(dir);
+        fixture.host.begin_first_load();
+        fixture.next_outcome().await;
+        assert!(fixture.host.is_loaded());
+
+        for _ in 0..200 {
+            if fixture.dir.path().join("trapping").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(fixture.dir.path().join("trapping").exists());
+
+        std::fs::write(fixture.dir.path().join("zaz.toml"), replaced_pair_config()).unwrap();
+        let waiter = fixture.reload().await;
+        let outcome = fixture.outcomes.recv().await.unwrap();
+
+        let (commands_tx, mut commands) = mpsc::channel(8);
+        let ((), (state, listed, env)) = tokio::join!(
+            fixture.host.finish_run(outcome, &mut commands),
+            watch_status(&commands_tx, |state| {
+                let Some(group) = state.groups.get("svc") else {
+                    return false;
+                };
+
+                group.services[0].status == ProcessStatus::Pending
+                    && group.services[0].pid.is_none()
+                    && group.services[1].status == ProcessStatus::Running
+                    && group.services[1].pid.is_some()
+            }),
+        );
+
+        let quick = &state.groups["svc"].services[0];
+        assert!(quick.last_finished_at.is_some());
+        assert_eq!(quick.exit_code, None);
+        assert_eq!(state.groups["svc"].services[1].last_finished_at, None);
+        assert!(!state.groups.contains_key("added"));
+
+        let ApiResponse::Status { state: listed } = listed else {
+            panic!("expected a status");
+        };
+        assert_eq!(listed.groups["svc"].services[0].pid, None);
+
+        let ApiResponse::Env { report } = env else {
+            panic!("expected an env report");
+        };
+        let names: Vec<&str> = report.groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["svc"],
+            "the report is the environment as the apply began"
+        );
+        assert!(message(&waiter.await.unwrap()).contains("1 added"));
+
+        let ApiResponse::Env { report } =
+            fixture.request(ApiRequest::GetEnv { project: None }).await
+        else {
+            panic!("expected an env report");
+        };
+        assert_eq!(report.groups.len(), 2, "the report follows the commit");
 
         fixture.host.shutdown().await.unwrap();
     }
