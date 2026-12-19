@@ -991,3 +991,50 @@ impl ChildExt for Child {
         }
     }
 }
+
+/// A task whose process dies by a signal has no exit code. It must fail the run and keep its
+/// dependents from starting. Catches a missing exit code being read as success.
+#[test]
+fn task_killed_by_a_signal_fails_the_run_and_skips_dependents() {
+    let temp = TempDir::new().unwrap();
+    let config_path = temp.path().join("zaz.toml");
+    let dependent_marker = temp.path().join("dependent-ran");
+
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"
+[settings]
+shell = "/bin/sh"
+
+[[group]]
+name = "first"
+patterns = ["**/*.rs"]
+
+[[group.task]]
+name = "doomed"
+command = "echo hi; kill -KILL $$"
+
+[[group]]
+name = "second"
+patterns = ["**/*.rs"]
+depends_on = ["first"]
+
+[[group.task]]
+name = "after"
+command = "touch {}"
+"#,
+            dependent_marker.display()
+        ),
+    )
+    .unwrap();
+
+    let config = config_path.to_str().unwrap();
+    let output = run_zaz(temp.path(), &["--config", config, "task"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = stderr_string(&output);
+    let combined = format!("{stdout}{stderr}");
+
+    assert_eq!(output.status.code(), Some(1), "output: {combined}");
+    assert!(!dependent_marker.exists(), "the dependent group ran");
+}

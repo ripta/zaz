@@ -16,7 +16,7 @@ mod task;
 pub use ansi::strip_ansi;
 pub use capture::{capture, CancelHandle, CaptureError, CaptureSpec, Captured, TERMINATE_GRACE};
 pub use error::ProcessError;
-pub use executor::{CommandOutput, Executor, OutputLine, SpawnHook, StreamingRun};
+pub use executor::{describe_signal, CommandOutput, Executor, OutputLine, SpawnHook, StreamingRun};
 pub use groups::{GroupGuard, GroupRegistry};
 pub use launcher::{DaemonLauncher, LaunchHandle};
 pub use pty::{ManagedChild, OutputPipes};

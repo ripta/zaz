@@ -23,9 +23,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use zaz_config::{Config, Group, LogStorageBackend};
 use zaz_process::{
-    CancelHandle, CommandOutput, Executor, ExpiredDeadline, GroupRegistry, HookRun, KillAction,
-    OutputLine, OutputPipes, ProcessError, ReadyPoll, Service, StopEscalation, TaskRunner,
-    TERMINATE_GRACE,
+    describe_signal, CancelHandle, CommandOutput, Executor, ExpiredDeadline, GroupRegistry,
+    HookRun, KillAction, OutputLine, OutputPipes, ProcessError, ReadyPoll, Service, StopEscalation,
+    TaskRunner, TERMINATE_GRACE,
 };
 use zaz_vars::Context;
 use zaz_watch::{FileEvent, PatternSet, Watcher, WatcherConfig};
@@ -188,6 +188,21 @@ fn should_suppress(silence: zaz_config::Silence, is_stderr: bool) -> bool {
     }
 }
 
+/// The footer for a task that did not exit 0. A process killed by a signal has no exit code, so
+/// the signal is named instead of printing a made-up status.
+fn describe_task_failure(output: &CommandOutput) -> String {
+    match (output.exit_code, output.signal) {
+        (Some(code), _) => format!("failed: process exited with status {code}"),
+        (None, Some(signal)) => {
+            format!(
+                "failed: process was killed by signal {}",
+                describe_signal(signal)
+            )
+        }
+        (None, None) => "failed: process ended without an exit code".to_string(),
+    }
+}
+
 /// Execute a single task in a spawned task.
 /// Sends logs via log_tx and returns completion result.
 async fn execute_task(ctx: TaskExecutionContext, log_tx: mpsc::Sender<LogLine>) -> TaskCompletion {
@@ -269,7 +284,8 @@ async fn execute_task(ctx: TaskExecutionContext, log_tx: mpsc::Sender<LogLine>) 
 
     match result {
         Ok(output) => {
-            let is_success = output.exit_code.map(|c| c == 0).unwrap_or(true);
+            // A process killed by a signal has no exit code, and that is a failure.
+            let is_success = output.exit_code == Some(0);
             let status = if is_success {
                 ProcessStatus::Success
             } else {
@@ -288,10 +304,7 @@ async fn execute_task(ctx: TaskExecutionContext, log_tx: mpsc::Sender<LogLine>) 
                     exit_code_str
                 )
             } else {
-                format!(
-                    "failed: process exited with status {}",
-                    output.exit_code.unwrap_or(-1)
-                )
+                describe_task_failure(&output)
             };
             let _ = log_tx
                 .send(LogLine::daemon(&ctx.task_name, log_msg).with_group(ctx.group_name.clone()))
@@ -4581,6 +4594,30 @@ mod tests {
     use crate::time::testing::{ManualClock, SteppingClock};
     use crate::{ApiRequest, NumberedForm};
     use zaz_config::{Group, ServiceCommand, Silence, TaskCommand};
+
+    /// A task killed by a signal reports the signal, never a made-up status such as -1.
+    #[test]
+    fn task_failure_footer_names_the_signal_for_a_missing_exit_code() {
+        let output = |exit_code, signal| CommandOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            exit_code,
+            signal,
+        };
+
+        assert_eq!(
+            describe_task_failure(&output(None, Some(9))),
+            "failed: process was killed by signal 9 (SIGKILL)"
+        );
+        assert_eq!(
+            describe_task_failure(&output(Some(3), None)),
+            "failed: process exited with status 3"
+        );
+        assert_eq!(
+            describe_task_failure(&output(None, None)),
+            "failed: process ended without an exit code"
+        );
+    }
 
     // =========================================================================
     // Test helpers
