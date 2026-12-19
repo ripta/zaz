@@ -2511,8 +2511,10 @@ impl Engine {
     ///
     /// The task's sender puts each silenced line into the run's buffer as it sends the line. The
     /// drain comes first so that the run's unmarked lines reach the console before the failure
-    /// block does. A failed run prints. A run that passed, or that
-    /// `zaz task` stopped with a signal of its own, drops its lines.
+    /// block does.
+    ///
+    /// A failed run prints. A run that passed drops its lines. So does a run that `zaz task`
+    /// stopped with a signal of its own.
     fn settle_silenced_run(&mut self, completion: &TaskCompletion) {
         let Some(held) = self.silenced_runs.clone() else {
             return;
@@ -8418,7 +8420,7 @@ stop_timeout = "{timeout}"
             "20s",
             true,
             &format!(
-                r#"stop_command = "seq 5000; while [ ! -e '{}' ]; do sleep 0.02; done; kill -KILL $(cat '{}')""#,
+                r#"stop_command = "seq 5000; i=0; while [ ! -e '{}' ] && [ $i -lt 1000 ]; do sleep 0.02; i=$((i+1)); done; kill -KILL $(cat '{}')""#,
                 proceed.display(),
                 paths.pid.display()
             ),
