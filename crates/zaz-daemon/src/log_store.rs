@@ -433,6 +433,73 @@ impl Default for LogStore {
     }
 }
 
+/// The sending half of a [`SharedLogStore`]'s channel.
+///
+/// The channel is bounded, and the store is normally drained by one loop. That loop can be the
+/// very one awaiting a send, such as a cleanup hook that prints more than the channel holds, or a
+/// shutdown that waits on a stop hook. A send that finds the channel full therefore drains the
+/// store itself and then retries, so a send makes progress whoever else is reading.
+///
+/// The sender holds the store weakly. A reader thread on a living child must not keep the store
+/// and its database handle open after the engine is gone, and a send then fails.
+#[derive(Clone)]
+pub struct LogSender {
+    tx: mpsc::Sender<LogLine>,
+    store: std::sync::Weak<Mutex<LogStore>>,
+}
+
+impl LogSender {
+    /// Send a line, draining the store whenever the channel is full.
+    ///
+    /// Fails only when the store is gone, which hands the line back.
+    pub async fn send(&self, line: LogLine) -> Result<(), mpsc::error::SendError<LogLine>> {
+        let mut line = line;
+
+        loop {
+            match self.offer(line) {
+                Ok(sent) => return sent,
+                Err(returned) => line = returned,
+            }
+
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Send a line from a thread outside the runtime, draining the store whenever the channel is
+    /// full.
+    pub fn blocking_send(&self, line: LogLine) -> Result<(), mpsc::error::SendError<LogLine>> {
+        let mut line = line;
+
+        loop {
+            match self.offer(line) {
+                Ok(sent) => return sent,
+                Err(returned) => line = returned,
+            }
+
+            std::thread::yield_now();
+        }
+    }
+
+    /// One attempt to send. A full channel is drained and the line handed back to try again.
+    fn offer(&self, line: LogLine) -> Result<Result<(), mpsc::error::SendError<LogLine>>, LogLine> {
+        match self.tx.try_send(line) {
+            Ok(()) => Ok(Ok(())),
+            Err(mpsc::error::TrySendError::Closed(line)) => Ok(Err(mpsc::error::SendError(line))),
+            Err(mpsc::error::TrySendError::Full(line)) => {
+                let Some(store) = self.store.upgrade() else {
+                    return Ok(Err(mpsc::error::SendError(line)));
+                };
+
+                if let Err(error) = SharedLogStore(store).drain() {
+                    tracing::warn!(error = %error, "failed to drain a full log channel");
+                }
+
+                Err(line)
+            }
+        }
+    }
+}
+
 /// A log store that the engine and the daemon host both hold.
 ///
 /// The engine is borrowed for the whole of a reload or startup apply. The host answers log
@@ -454,8 +521,11 @@ impl SharedLogStore {
     }
 
     /// Get a sender for spawned tasks to submit logs.
-    pub fn sender(&self) -> mpsc::Sender<LogLine> {
-        self.lock().sender()
+    pub fn sender(&self) -> LogSender {
+        LogSender {
+            tx: self.lock().sender(),
+            store: Arc::downgrade(&self.0),
+        }
     }
 
     /// Drain logs from the channel into the buffer.
@@ -1022,6 +1092,21 @@ impl LogStore {
 mod tests {
     use super::*;
     use crate::log_storage::LogQuery;
+
+    /// A sender must not keep the store alive. Catches a reader thread on a living child holding
+    /// the store and its database open after the engine is gone.
+    #[tokio::test]
+    async fn a_send_fails_once_the_last_store_handle_is_dropped() {
+        let store = SharedLogStore::new(LogStore::new());
+        let sender = store.sender();
+        drop(store);
+
+        let sent = sender.send(LogLine::stdout("p", "late")).await;
+        assert_eq!(sent.unwrap_err().0.content, "late");
+
+        let sent = sender.blocking_send(LogLine::stdout("p", "late"));
+        assert!(sent.is_err());
+    }
 
     fn make_log(process: &str, content: &str, timestamp: u64) -> LogLine {
         LogLine {

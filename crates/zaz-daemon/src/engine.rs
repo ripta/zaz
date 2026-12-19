@@ -7,6 +7,7 @@ use crate::dependency::DependencyResolver;
 use crate::env::{self, GroupEnv, ProcessRef};
 use crate::evaluate::{self, EvaluatedEnv, Prepared};
 use crate::log_storage::{LogQuery, LogQueryResult, NumberedRead};
+use crate::log_store::LogSender;
 use crate::run_record::SpawnLedger;
 use crate::sources::{self, SourceIndex};
 use crate::state::{
@@ -30,9 +31,6 @@ use zaz_process::{
 };
 use zaz_vars::Context;
 use zaz_watch::{FileEvent, PatternSet, Watcher, WatcherConfig};
-
-/// How often completion processing drains the log channel for senders that do not wake it.
-const HOOK_DRAIN_TICK: Duration = Duration::from_millis(5);
 
 const SERVICE_START_TASK_ID: &str = "__service_start__";
 const SERVICE_RESTART_TASK_ID: &str = "__service_restart__";
@@ -146,7 +144,7 @@ async fn read_pipe(
     process: String,
     group: String,
     kind: OutputKind,
-    log_tx: mpsc::Sender<LogLine>,
+    log_tx: LogSender,
 ) {
     use tokio::io::AsyncBufReadExt;
 
@@ -213,7 +211,7 @@ fn describe_task_failure(output: &CommandOutput) -> String {
 /// The wake is a stored permit, so a line sent while nobody waits still wakes the next wait.
 #[derive(Clone)]
 struct TaskLogSender {
-    tx: mpsc::Sender<LogLine>,
+    tx: LogSender,
     wake: Arc<Notify>,
 }
 
@@ -224,6 +222,12 @@ impl TaskLogSender {
 
         Ok(())
     }
+}
+
+/// Print a line to the console echo. A closed stdout, such as `zaz task | head`, drops the line.
+/// A drain can run on a reader's thread, where a panic would end the reader and block its child.
+fn echo_line(out: &mut impl std::io::Write, log: &LogLine) {
+    let _ = writeln!(out, "[{}] {}", log.process, log.content);
 }
 
 /// Execute a single task in a spawned task.
@@ -395,7 +399,7 @@ async fn run_cleanup_hook(
     service: &Service,
     group_name: &str,
     expander: &zaz_vars::Expander<'_>,
-    log_tx: &mpsc::Sender<LogLine>,
+    log_tx: &LogSender,
 ) {
     let name = service.name();
 
@@ -459,7 +463,7 @@ async fn stop_service(
     group_name: &str,
     fallback: StopFallback,
     expander: &zaz_vars::Expander<'_>,
-    log_tx: &mpsc::Sender<LogLine>,
+    log_tx: &LogSender,
 ) -> Result<(), ProcessError> {
     let Some(template) = service.stop_command_template().map(str::to_string) else {
         return signal_service(service, fallback);
@@ -522,7 +526,7 @@ async fn kill_service(
     service: &mut Service,
     group_name: &str,
     expander: &zaz_vars::Expander<'_>,
-    log_tx: &mpsc::Sender<LogLine>,
+    log_tx: &LogSender,
 ) {
     let Some(template) = service.kill_command_template().map(str::to_string) else {
         service.force_kill();
@@ -585,7 +589,7 @@ async fn handle_escalation(
     group_name: &str,
     escalation: StopEscalation,
     expander: &zaz_vars::Expander<'_>,
-    log_tx: &mpsc::Sender<LogLine>,
+    log_tx: &LogSender,
 ) {
     let mut steps = Vec::new();
 
@@ -648,7 +652,7 @@ async fn wait_for_stops(
     mut stopping: HashSet<(String, String)>,
     stop_began: Instant,
     expander: &zaz_vars::Expander<'_>,
-    log_tx: &mpsc::Sender<LogLine>,
+    log_tx: &LogSender,
 ) {
     loop {
         let now = Instant::now();
@@ -730,7 +734,7 @@ fn spawn_hook_driver(
     name: String,
     group_name: String,
     silence: zaz_config::Silence,
-    log_tx: mpsc::Sender<LogLine>,
+    log_tx: LogSender,
 ) {
     tokio::spawn(async move {
         let (output_tx, output_rx) = mpsc::unbounded_channel::<OutputLine>();
@@ -756,7 +760,7 @@ async fn tick_readiness(
     group_name: &str,
     now: Instant,
     expander: &zaz_vars::Expander<'_>,
-    log_tx: &mpsc::Sender<LogLine>,
+    log_tx: &LogSender,
 ) -> Option<ProcessStatus> {
     match service.poll_readiness(now) {
         ReadyPoll::Idle | ReadyPoll::Waiting => None,
@@ -820,7 +824,7 @@ async fn start_ready_probe(
     group_name: &str,
     first: bool,
     expander: &zaz_vars::Expander<'_>,
-    log_tx: &mpsc::Sender<LogLine>,
+    log_tx: &LogSender,
 ) -> Option<ProcessStatus> {
     let name = service.name().to_string();
     let template = service.ready_check_template()?.to_string();
@@ -879,7 +883,7 @@ async fn drive_hook(
     name: &str,
     group_name: &str,
     silence: zaz_config::Silence,
-    log_tx: &mpsc::Sender<LogLine>,
+    log_tx: &LogSender,
 ) {
     let start = std::time::Instant::now();
 
@@ -954,7 +958,7 @@ async fn log_hook_header(
     name: &str,
     group_name: &str,
     command: &str,
-    log_tx: &mpsc::Sender<LogLine>,
+    log_tx: &LogSender,
 ) {
     let _ = log_tx
         .send(
@@ -970,7 +974,7 @@ async fn log_hook_skipped(
     name: &str,
     group_name: &str,
     reason: &str,
-    log_tx: &mpsc::Sender<LogLine>,
+    log_tx: &LogSender,
 ) {
     let _ = log_tx
         .send(
@@ -986,7 +990,7 @@ async fn forward_hook_line(
     name: &str,
     group_name: &str,
     silence: zaz_config::Silence,
-    log_tx: &mpsc::Sender<LogLine>,
+    log_tx: &LogSender,
 ) {
     let (content, is_stderr) = match line {
         OutputLine::Stdout(s) => (s, false),
@@ -1672,7 +1676,7 @@ impl Engine {
 
             if verbose_output {
                 store = store.with_verbose_callback(|log| {
-                    println!("[{}] {}", log.process, log.content);
+                    echo_line(&mut std::io::stdout().lock(), log);
                 });
             }
 
@@ -1845,7 +1849,7 @@ impl Engine {
     }
 
     /// Get a sender for submitting logs (for spawned tasks).
-    pub fn log_sender(&self) -> mpsc::Sender<LogLine> {
+    pub fn log_sender(&self) -> LogSender {
         self.log_store.sender()
     }
 
@@ -2773,10 +2777,11 @@ impl Engine {
 
     /// Wait for all running tasks to complete.
     ///
-    /// The log channel is bounded, so a task blocks on its send once 1024 lines are queued, and
-    /// it cannot complete until something reads them. This drains the channel while it waits. A
-    /// task's lines wake the waiter. Lines from senders that do not signal it, such as a service
-    /// hook, wait for the next tick.
+    /// A task's lines wake the waiter, which drains them to the log store as they arrive. That
+    /// is how output reaches the console while the task runs. A full channel is drained by its
+    /// sender, so the wait cannot stall on one. Lines from senders that do not wake the waiter,
+    /// such as a service hook, drain on the 50 ms tick, or when the channel fills while the
+    /// engine is inside a completion's processing.
     ///
     /// Dropping the future loses no queued line, since the channel keeps them, and the wake is a
     /// stored permit. A completion already taken from the queue is lost with it when the drop
@@ -2784,7 +2789,7 @@ impl Engine {
     pub async fn wait_for_tasks(&mut self) -> bool {
         while !self.running_tasks.is_empty() {
             self.drain_task_logs();
-            self.process_completions_draining().await;
+            self.process_task_completions().await;
             if self.running_tasks.is_empty() {
                 break;
             }
@@ -2795,7 +2800,7 @@ impl Engine {
             }
         }
 
-        self.process_completions_draining().await;
+        self.process_task_completions().await;
         self.drain_task_logs();
 
         !self
@@ -2803,30 +2808,6 @@ impl Engine {
             .values()
             .flat_map(|group| group.state.tasks.iter())
             .any(|task| task.status == ProcessStatus::Failed)
-    }
-
-    /// Process completions while draining the log channel.
-    ///
-    /// A finished group may start its services, and a cleanup hook then logs from inside that
-    /// await. Nothing else would read the channel, so a hook that prints past its capacity would
-    /// block here for good.
-    async fn process_completions_draining(&mut self) {
-        let store = self.log_store.clone();
-        let wake = self.task_wake.clone();
-        let completions = self.process_task_completions();
-        tokio::pin!(completions);
-
-        loop {
-            tokio::select! {
-                _ = &mut completions => break,
-                _ = wake.notified() => {}
-                _ = tokio::time::sleep(HOOK_DRAIN_TICK) => {}
-            }
-
-            if let Err(error) = store.drain() {
-                tracing::warn!(error = %error, "failed to drain output");
-            }
-        }
     }
 
     /// Move the lines tasks have sent into the log store, which echoes them to the console.
@@ -8202,6 +8183,112 @@ stop_timeout = "{timeout}"
             "shutdown waited out the stop timeout instead of the hook's own exit, taking {:?}",
             elapsed
         );
+    }
+
+    /// The console echo runs inside a drain, which can be on a reader's thread. Catches a closed
+    /// stdout panicking there.
+    #[test]
+    fn test_the_echo_ignores_a_closed_stdout() {
+        struct Closed;
+
+        impl std::io::Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        echo_line(&mut Closed, &LogLine::stdout("p", "line"));
+
+        let mut out = Vec::new();
+        echo_line(&mut out, &LogLine::stdout("p", "line"));
+        assert_eq!(out, b"[p] line\n");
+    }
+
+    /// A stop hook that prints more than the log channel holds must not stall the
+    /// shutdown. Catches a shutdown that awaits the stop with nothing reading the channel, so the
+    /// hook blocks on its output until the stop timeout kills the service, and the tail is lost.
+    #[tokio::test]
+    async fn test_a_noisy_stop_command_does_not_stall_shutdown() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let paths = hook_paths(temp_dir.path());
+
+        write_stop_hook_config(
+            &paths,
+            "20s",
+            true,
+            &format!(
+                r#"stop_command = "seq 5000; kill -KILL $(cat '{}')""#,
+                paths.pid.display()
+            ),
+        );
+
+        let mut engine = stubborn_engine(&paths.config);
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+        wait_until_trapping(&paths.ready).await;
+
+        let started = Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(10), engine.shutdown()).await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            result.is_ok(),
+            "shutdown stalled behind the stop hook's output"
+        );
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "shutdown waited out the stop timeout, taking {elapsed:?}"
+        );
+        assert!(
+            read_trace(&paths.trace).len() == 1,
+            "the service never started"
+        );
+
+        engine.process_incoming_logs().unwrap();
+        let printed = engine
+            .get_logs("hooked", Some(300_000))
+            .unwrap()
+            .iter()
+            .filter(|line| line.content.parse::<u32>().is_ok())
+            .count();
+        assert!(
+            printed > 1024,
+            "only {printed} of the hook's lines were logged, and the channel holds 1024"
+        );
+    }
+
+    /// A cleanup hook that prints more than the log channel holds runs inside the engine's own
+    /// start. Catches a start that awaits the hook with nothing reading the channel.
+    #[tokio::test]
+    async fn test_a_noisy_cleanup_hook_does_not_stall_a_service_start() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let paths = hook_paths(temp_dir.path());
+
+        write_stop_hook_config(&paths, "5s", true, r#"cleanup_command = "seq 5000""#);
+
+        let mut engine = stubborn_engine(&paths.config);
+        let started = tokio::time::timeout(Duration::from_secs(10), engine.startup()).await;
+
+        assert!(started.is_ok(), "start stalled behind the cleanup hook");
+        started.unwrap().unwrap();
+
+        engine.process_incoming_logs().unwrap();
+        let last = engine
+            .get_logs("hooked", Some(1000))
+            .unwrap()
+            .into_iter()
+            .any(|line| line.content.contains("cleanup completed"));
+        assert!(last, "the cleanup hook's footer never arrived");
+
+        engine.shutdown().await.unwrap();
     }
 
     #[tokio::test]
