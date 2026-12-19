@@ -1038,3 +1038,175 @@ command = "touch {}"
     assert_eq!(output.status.code(), Some(1), "output: {combined}");
     assert!(!dependent_marker.exists(), "the dependent group ran");
 }
+
+/// Runs `zaz task` with the log backend named, and kills it at the deadline. A hang then fails
+/// the test and cannot stall the suite.
+fn spawn_task_run(temp: &TempDir, backend: &str, command: &str) -> TaskRun {
+    let config_path = write_task_config(temp, command);
+    spawn_task_run_config(temp, backend, &config_path)
+}
+
+fn spawn_task_run_config(temp: &TempDir, backend: &str, config_path: &Path) -> TaskRun {
+    let config_home = temp.path().join("config");
+    std::fs::create_dir_all(config_home.join("zaz")).unwrap();
+    std::fs::write(
+        config_home.join("zaz").join("config.toml"),
+        format!("[log_storage]\nbackend = \"{backend}\"\n"),
+    )
+    .unwrap();
+
+    let state = temp.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+
+    let out_path = temp.path().join("task.out");
+    let out = std::fs::File::create(&out_path).unwrap();
+
+    let child = Command::new(zaz_bin())
+        .args(["--config", config_path.to_str().unwrap(), "task"])
+        .current_dir(temp.path())
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("XDG_STATE_HOME", &state)
+        .stdout(out.try_clone().unwrap())
+        .stderr(out)
+        .spawn()
+        .unwrap();
+
+    TaskRun { child, out_path }
+}
+
+/// A `zaz task` child that is ended when the test ends, whether it passes, fails, or panics.
+struct TaskRun {
+    child: Child,
+    out_path: std::path::PathBuf,
+}
+
+impl TaskRun {
+    fn output(&self) -> String {
+        std::fs::read_to_string(&self.out_path).unwrap()
+    }
+}
+
+impl Drop for TaskRun {
+    /// Sends SIGTERM, so `zaz` stops its own tasks, then reaps it.
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+
+        let _ = Command::new("kill")
+            .arg(self.child.id().to_string())
+            .status();
+        if self
+            .child
+            .wait_timeout(Duration::from_secs(10))
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// A task that prints more lines than the log channel holds must still finish. Catches a waiter
+/// that never drains the channel, so the task blocks on its send.
+fn assert_noisy_task_completes(backend: &str) {
+    const LINES: usize = 5_000;
+
+    let temp = TempDir::new().unwrap();
+    let mut run = spawn_task_run(&temp, backend, &format!("seq {LINES}"));
+
+    let status = run.child.wait_timeout(Duration::from_secs(30)).unwrap();
+    let status = status.unwrap_or_else(|| panic!("zaz task hung with {backend} logs"));
+    let output = run.output();
+
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "output tail: {}",
+        &output[output.len().saturating_sub(300)..]
+    );
+
+    let printed: Vec<usize> = output
+        .lines()
+        .filter_map(|line| {
+            line.rsplit(|c: char| c.is_whitespace())
+                .next()?
+                .parse()
+                .ok()
+        })
+        .collect();
+    let expected: Vec<usize> = (1..=LINES).collect();
+    assert!(
+        printed == expected,
+        "printed {} numbered lines out of order or missing",
+        printed.len()
+    );
+}
+
+#[test]
+fn task_printing_thousands_of_lines_completes_with_memory_logs() {
+    assert_noisy_task_completes("memory");
+}
+
+#[test]
+fn task_printing_thousands_of_lines_completes_with_sqlite_logs() {
+    assert_noisy_task_completes("sqlite");
+}
+
+/// Output reaches the console while the task still runs. Catches output held until exit. The
+/// expected text is computed by the shell, so the logged command line cannot contain it.
+#[test]
+fn task_output_reaches_the_console_before_the_task_exits() {
+    let temp = TempDir::new().unwrap();
+    let mut run = spawn_task_run(&temp, "memory", "echo early-$((1+1)); sleep 20");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut seen = false;
+    while Instant::now() < deadline {
+        if run.output().contains("early-2") {
+            seen = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    assert!(seen, "the line never reached the console");
+    assert!(
+        run.child.try_wait().unwrap().is_none(),
+        "the task exited before the line was checked"
+    );
+}
+
+/// A service's cleanup hook runs while `zaz task` finishes the group's tasks, and it can print
+/// more lines than the log channel holds. Catches a waiter that stops reading the channel while
+/// it starts services.
+#[test]
+fn a_noisy_cleanup_hook_does_not_stall_zaz_task() {
+    let temp = TempDir::new().unwrap();
+    let config_path = temp.path().join("zaz.toml");
+    std::fs::write(
+        &config_path,
+        r#"
+[[group]]
+name = "g"
+
+[[group.task]]
+name = "t"
+command = "true"
+
+[[group.service]]
+name = "s"
+command = "sleep 30"
+cleanup_command = "seq 5000"
+"#,
+    )
+    .unwrap();
+
+    let mut run = spawn_task_run_config(&temp, "memory", &config_path);
+
+    let status = run.child.wait_timeout(Duration::from_secs(30)).unwrap();
+    assert!(status.is_some(), "zaz task hung in the cleanup hook");
+    assert_eq!(status.unwrap().code(), Some(0), "{}", run.output());
+}

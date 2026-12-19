@@ -19,8 +19,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use zaz_config::{Config, Group, LogStorageBackend};
 use zaz_process::{
     describe_signal, CancelHandle, CommandOutput, Executor, ExpiredDeadline, GroupRegistry,
@@ -29,6 +30,9 @@ use zaz_process::{
 };
 use zaz_vars::Context;
 use zaz_watch::{FileEvent, PatternSet, Watcher, WatcherConfig};
+
+/// How often completion processing drains the log channel for senders that do not wake it.
+const HOOK_DRAIN_TICK: Duration = Duration::from_millis(5);
 
 const SERVICE_START_TASK_ID: &str = "__service_start__";
 const SERVICE_RESTART_TASK_ID: &str = "__service_restart__";
@@ -203,9 +207,28 @@ fn describe_task_failure(output: &CommandOutput) -> String {
     }
 }
 
+/// The log channel's sender for a running task. Each send wakes the waiter, so a task-only run
+/// drains the channel as lines arrive instead of on a timer.
+///
+/// The wake is a stored permit, so a line sent while nobody waits still wakes the next wait.
+#[derive(Clone)]
+struct TaskLogSender {
+    tx: mpsc::Sender<LogLine>,
+    wake: Arc<Notify>,
+}
+
+impl TaskLogSender {
+    async fn send(&self, line: LogLine) -> Result<(), mpsc::error::SendError<LogLine>> {
+        self.tx.send(line).await?;
+        self.wake.notify_one();
+
+        Ok(())
+    }
+}
+
 /// Execute a single task in a spawned task.
 /// Sends logs via log_tx and returns completion result.
-async fn execute_task(ctx: TaskExecutionContext, log_tx: mpsc::Sender<LogLine>) -> TaskCompletion {
+async fn execute_task(ctx: TaskExecutionContext, log_tx: TaskLogSender) -> TaskCompletion {
     let task_runner = TaskRunner::new(ctx.executor);
 
     tracing::info!(task = %ctx.task_name, "running task");
@@ -293,16 +316,8 @@ async fn execute_task(ctx: TaskExecutionContext, log_tx: mpsc::Sender<LogLine>) 
             };
 
             // Send completion log
-            let exit_code_str = output
-                .exit_code
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "?".to_string());
             let log_msg = if is_success {
-                format!(
-                    "completed in {:.2}s (exit code: {})",
-                    duration.as_secs_f64(),
-                    exit_code_str
-                )
+                format!("completed in {:.2}s (exit code: 0)", duration.as_secs_f64())
             } else {
                 describe_task_failure(&output)
             };
@@ -1204,6 +1219,9 @@ pub struct Engine {
     /// Sender for spawned tasks to signal task completion.
     task_completion_tx: mpsc::Sender<TaskCompletion>,
 
+    /// Woken when a spawned task logs a line or completes, so a waiter reacts without polling.
+    task_wake: Arc<Notify>,
+
     /// Groups whose next task completion should not cascade to dependents.
     suppress_task_completion_cascade: std::collections::HashSet<String>,
 
@@ -1706,6 +1724,7 @@ impl Engine {
             dependency_resolver,
             task_completion_rx,
             task_completion_tx,
+            task_wake: Arc::new(Notify::new()),
             suppress_task_completion_cascade: std::collections::HashSet::new(),
             notification_config,
             task_only,
@@ -2329,8 +2348,12 @@ impl Engine {
             clock: self.clock.clone(),
         };
 
-        let log_tx = self.log_store.sender();
+        let log_tx = TaskLogSender {
+            tx: self.log_store.sender(),
+            wake: self.task_wake.clone(),
+        };
         let completion_tx = self.task_completion_tx.clone();
+        let wake = self.task_wake.clone();
 
         tracing::info!(task = %task_name, group = %group_name, "spawning task execution");
 
@@ -2339,6 +2362,7 @@ impl Engine {
             let completion = execute_task(ctx, log_tx).await;
             // Send completion signal (ignore error if receiver dropped)
             let _ = completion_tx.send(completion).await;
+            wake.notify_one();
         });
     }
 
@@ -2749,24 +2773,67 @@ impl Engine {
 
     /// Wait for all running tasks to complete.
     ///
-    /// This polls for task completions until no tasks are running.
+    /// The log channel is bounded, so a task blocks on its send once 1024 lines are queued, and
+    /// it cannot complete until something reads them. This drains the channel while it waits. A
+    /// task's lines wake the waiter. Lines from senders that do not signal it, such as a service
+    /// hook, wait for the next tick.
+    ///
+    /// Dropping the future loses no queued line, since the channel keeps them, and the wake is a
+    /// stored permit. A completion already taken from the queue is lost with it when the drop
+    /// lands inside the processing of that completion.
     pub async fn wait_for_tasks(&mut self) -> bool {
         while !self.running_tasks.is_empty() {
-            self.process_task_completions().await;
+            self.drain_task_logs();
+            self.process_completions_draining().await;
             if self.running_tasks.is_empty() {
                 break;
             }
 
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::select! {
+                _ = self.task_wake.notified() => {}
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            }
         }
-        // Final drain of any remaining completions
-        self.process_task_completions().await;
+
+        self.process_completions_draining().await;
+        self.drain_task_logs();
 
         !self
             .groups
             .values()
             .flat_map(|group| group.state.tasks.iter())
             .any(|task| task.status == ProcessStatus::Failed)
+    }
+
+    /// Process completions while draining the log channel.
+    ///
+    /// A finished group may start its services, and a cleanup hook then logs from inside that
+    /// await. Nothing else would read the channel, so a hook that prints past its capacity would
+    /// block here for good.
+    async fn process_completions_draining(&mut self) {
+        let store = self.log_store.clone();
+        let wake = self.task_wake.clone();
+        let completions = self.process_task_completions();
+        tokio::pin!(completions);
+
+        loop {
+            tokio::select! {
+                _ = &mut completions => break,
+                _ = wake.notified() => {}
+                _ = tokio::time::sleep(HOOK_DRAIN_TICK) => {}
+            }
+
+            if let Err(error) = store.drain() {
+                tracing::warn!(error = %error, "failed to drain output");
+            }
+        }
+    }
+
+    /// Move the lines tasks have sent into the log store, which echoes them to the console.
+    fn drain_task_logs(&mut self) {
+        if let Err(error) = self.process_incoming_logs() {
+            tracing::warn!(error = %error, "failed to drain task output");
+        }
     }
 
     /// Poll for file changes and process them.
@@ -9864,7 +9931,11 @@ command = "true"
             groups: GroupRegistry::new(),
             clock: clock.clone(),
         };
-        let completion = execute_task(ctx, engine.log_sender()).await;
+        let log_tx = TaskLogSender {
+            tx: engine.log_sender(),
+            wake: Arc::new(Notify::new()),
+        };
+        let completion = execute_task(ctx, log_tx).await;
         assert_eq!(completion.finished_at, EpochMillis::from_millis(5_000));
 
         clock.set(9_000);
