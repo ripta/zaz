@@ -1047,13 +1047,22 @@ fn spawn_task_run(temp: &TempDir, backend: &str, command: &str) -> TaskRun {
 }
 
 fn spawn_task_run_config(temp: &TempDir, backend: &str, config_path: &Path) -> TaskRun {
+    spawn_task_run_with_user_config(
+        temp,
+        &format!("[log_storage]\nbackend = \"{backend}\"\n"),
+        config_path,
+    )
+}
+
+/// Like [`spawn_task_run_config`], with the user config's text given whole.
+fn spawn_task_run_with_user_config(
+    temp: &TempDir,
+    user_config: &str,
+    config_path: &Path,
+) -> TaskRun {
     let config_home = temp.path().join("config");
     std::fs::create_dir_all(config_home.join("zaz")).unwrap();
-    std::fs::write(
-        config_home.join("zaz").join("config.toml"),
-        format!("[log_storage]\nbackend = \"{backend}\"\n"),
-    )
-    .unwrap();
+    std::fs::write(config_home.join("zaz").join("config.toml"), user_config).unwrap();
 
     let state = temp.path().join("state");
     std::fs::create_dir_all(&state).unwrap();
@@ -1209,4 +1218,333 @@ cleanup_command = "seq 5000"
     let status = run.child.wait_timeout(Duration::from_secs(30)).unwrap();
     assert!(status.is_some(), "zaz task hung in the cleanup hook");
     assert_eq!(status.unwrap().code(), Some(0), "{}", run.output());
+}
+
+/// Write a config of one group per `(group, task, command)`, each task silenced entirely.
+fn write_silenced_config(temp: &TempDir, tasks: &[(&str, &str, &str)]) -> std::path::PathBuf {
+    let mut config = String::from("[settings]\nshell = \"/bin/sh\"\n");
+    for (group, task, command) in tasks {
+        config.push_str(&format!(
+            "\n[[group]]\nname = \"{group}\"\npatterns = [\"**/*.rs\"]\n\n[[group.task]]\nname = \"{task}\"\ncommand = \"{command}\"\nsilence = \"all\"\n"
+        ));
+    }
+
+    let path = temp.path().join("zaz.toml");
+    std::fs::write(&path, config).unwrap();
+    path
+}
+
+/// Run `zaz task` to its end, failing the test at the deadline instead of hanging.
+fn finish_task_run(run: &mut TaskRun, what: &str) -> (Option<i32>, String) {
+    let status = run
+        .child
+        .wait_timeout(Duration::from_secs(30))
+        .unwrap()
+        .unwrap_or_else(|| panic!("zaz task hung: {what}"));
+
+    (status.code(), run.output())
+}
+
+const BACKENDS: [&str; 2] = ["memory", "sqlite"];
+
+/// A silenced task that fails prints what it silenced after it exits, under a header naming the
+/// task and its group, and the last line it printed is in the block. Catches silenced output that
+/// is lost with the failure, and a block that stops short of the last line.
+#[test]
+fn a_failing_silenced_task_prints_its_lines_under_a_header_with_the_last_line() {
+    for backend in BACKENDS {
+        let temp = TempDir::new().unwrap();
+        let config = write_silenced_config(
+            &temp,
+            &[(
+                "ci",
+                "build",
+                "echo quiet-out; echo quiet-err >&2; echo final-$((6*7)); exit 3",
+            )],
+        );
+        let mut run = spawn_task_run_config(&temp, backend, &config);
+
+        let (code, output) = finish_task_run(&mut run, backend);
+
+        assert_eq!(code, Some(1), "{backend}: {output}");
+        let header = output
+            .find("--- task 'build' in group 'ci' failed. Its silenced output follows")
+            .unwrap_or_else(|| panic!("{backend}: no header in {output}"));
+        for line in ["[build] quiet-out", "[build] quiet-err", "[build] final-42"] {
+            let at = output
+                .find(line)
+                .unwrap_or_else(|| panic!("{backend}: {line:?} missing from {output}"));
+            assert!(
+                at > header,
+                "{backend}: {line:?} printed before the header: {output}"
+            );
+            assert_eq!(output.matches(line).count(), 1, "{backend}: {line:?} twice");
+        }
+    }
+}
+
+/// A silenced task that passes prints nothing of its own, and the run exits zero.
+#[test]
+fn a_passing_silenced_task_prints_nothing() {
+    for backend in BACKENDS {
+        let temp = TempDir::new().unwrap();
+        let config = write_silenced_config(
+            &temp,
+            &[("ci", "build", "echo quiet-out; echo quiet-err >&2")],
+        );
+        let mut run = spawn_task_run_config(&temp, backend, &config);
+
+        let (code, output) = finish_task_run(&mut run, backend);
+
+        assert_eq!(code, Some(0), "{backend}: {output}");
+        assert!(
+            !output.lines().any(|l| l.starts_with("[build]")),
+            "{backend}: {output}"
+        );
+        assert!(!output.contains("silenced output"), "{backend}: {output}");
+    }
+}
+
+/// Two groups hold a task named alike, and each prints only its own lines under its own header.
+/// Catches buffers keyed by the task's name alone.
+#[test]
+fn two_failing_tasks_of_one_name_in_two_groups_print_their_own_lines() {
+    let temp = TempDir::new().unwrap();
+    let config = write_silenced_config(
+        &temp,
+        &[
+            ("first", "build", "echo from-first; exit 1"),
+            ("second", "build", "echo from-second; exit 1"),
+        ],
+    );
+    let mut run = spawn_task_run_config(&temp, "memory", &config);
+
+    let (code, output) = finish_task_run(&mut run, "two groups");
+
+    assert_eq!(code, Some(1), "{output}");
+    let blocks: Vec<&str> = output.split("--- task ").skip(1).collect();
+    assert_eq!(blocks.len(), 2, "{output}");
+    for (group, own, other) in [
+        ("first", "from-first", "from-second"),
+        ("second", "from-second", "from-first"),
+    ] {
+        let block = blocks
+            .iter()
+            .find(|b| b.contains(&format!("in group '{group}'")))
+            .unwrap_or_else(|| panic!("no block for {group}: {output}"));
+        assert!(block.contains(own), "{group}: {output}");
+        assert!(!block.contains(other), "{group}: {output}");
+    }
+}
+
+/// A silenced task that prints 5,000 lines completes, prints nothing when it passes, and prints
+/// every line once when it fails. Catches a hang on a full channel and a lost line.
+#[test]
+fn a_noisy_silenced_task_completes_under_both_backends() {
+    const LINES: usize = 5_000;
+
+    for backend in BACKENDS {
+        let temp = TempDir::new().unwrap();
+        let config = write_silenced_config(&temp, &[("ci", "noisy", &format!("seq {LINES}"))]);
+        let mut run = spawn_task_run_config(&temp, backend, &config);
+        let (code, output) = finish_task_run(&mut run, backend);
+        assert_eq!(code, Some(0), "{backend}");
+        assert!(
+            output.lines().all(|l| !l.starts_with("[noisy]")),
+            "{backend}: printed a silenced line"
+        );
+
+        let temp = TempDir::new().unwrap();
+        let config =
+            write_silenced_config(&temp, &[("ci", "noisy", &format!("seq {LINES}; exit 1"))]);
+        let mut run = spawn_task_run_config(&temp, backend, &config);
+        let (code, output) = finish_task_run(&mut run, backend);
+        assert_eq!(code, Some(1), "{backend}");
+        let printed: Vec<usize> = output
+            .lines()
+            .filter_map(|l| l.strip_prefix("[noisy] ")?.parse().ok())
+            .collect();
+        assert_eq!(printed, (1..=LINES).collect::<Vec<_>>(), "{backend}");
+    }
+}
+
+/// A failing task whose silenced output passes the memory limit prints its newest lines, and the
+/// header says how many were dropped.
+#[test]
+fn a_failing_task_past_the_buffer_bound_prints_its_newest_lines_and_counts_the_drops() {
+    let temp = TempDir::new().unwrap();
+    let config = write_silenced_config(&temp, &[("ci", "noisy", "seq 5000; exit 1")]);
+    let mut run = spawn_task_run_with_user_config(
+        &temp,
+        "[log_storage]\nhot_memory_limit = \"100KB\"\n",
+        &config,
+    );
+
+    let (code, output) = finish_task_run(&mut run, "a small bound");
+
+    assert_eq!(code, Some(1));
+    let printed: Vec<usize> = output
+        .lines()
+        .filter_map(|l| l.strip_prefix("[noisy] ")?.parse().ok())
+        .collect();
+    assert!(
+        !printed.is_empty() && printed.len() < 5_000,
+        "printed {}",
+        printed.len()
+    );
+    assert_eq!(
+        printed.last(),
+        Some(&5_000),
+        "the newest line is the last one printed"
+    );
+    assert!(
+        printed.windows(2).all(|w| w[1] == w[0] + 1),
+        "the printed lines are a contiguous tail"
+    );
+
+    let dropped = 5_000 - printed.len();
+    assert!(
+        output.contains(&format!("the oldest {dropped} lines were dropped")),
+        "the header does not count the {dropped} dropped lines: {}",
+        output
+            .lines()
+            .find(|l| l.starts_with("--- task"))
+            .unwrap_or("(no header)")
+    );
+}
+
+/// A task that dies by a signal `zaz task` did not send is a failure, and prints its lines once.
+#[test]
+fn a_silenced_task_killed_by_another_signal_prints_its_lines_once() {
+    let temp = TempDir::new().unwrap();
+    let config =
+        write_silenced_config(&temp, &[("ci", "doomed", "echo last-words; kill -KILL $$")]);
+    let mut run = spawn_task_run_config(&temp, "memory", &config);
+
+    let (code, output) = finish_task_run(&mut run, "a signal death");
+
+    assert_eq!(code, Some(1), "{output}");
+    assert_eq!(output.matches("[doomed] last-words").count(), 1, "{output}");
+    assert_eq!(output.matches("--- task 'doomed'").count(), 1, "{output}");
+}
+
+/// A task stopped because `zaz task` received a signal prints no silenced lines, though it
+/// exits non-zero from that signal. Catches an interrupt that flushes the buffer.
+#[test]
+fn an_interrupted_silenced_task_prints_nothing() {
+    let temp = TempDir::new().unwrap();
+    let ready = temp.path().join("ready");
+    let config = write_silenced_config(
+        &temp,
+        &[(
+            "ci",
+            "slow",
+            &format!("echo quiet-line; touch {}; sleep 30", ready.display()),
+        )],
+    );
+    let mut run = spawn_task_run_config(&temp, "memory", &config);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !ready.exists() {
+        assert!(Instant::now() < deadline, "the task never started");
+        thread::sleep(Duration::from_millis(25));
+    }
+    thread::sleep(Duration::from_millis(100));
+
+    let signalled = Command::new("kill")
+        .arg(run.child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(signalled.success());
+
+    let (code, output) = finish_task_run(&mut run, "an interrupt");
+
+    assert_ne!(code, Some(0), "{output}");
+    assert!(!output.lines().any(|l| l.starts_with("[slow]")), "{output}");
+    assert!(!output.contains("silenced output"), "{output}");
+}
+
+/// A child that is killed and reaped when the test ends, whether it passes, fails, or panics.
+struct KilledOnDrop(Child);
+
+impl Drop for KilledOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A foreground daemon without `--quiet` echoes no marked line, and prints nothing on a failure.
+/// The lines stay stored. Catches an echo that ignores the mark.
+#[test]
+fn a_foreground_daemon_echoes_no_silenced_line_and_does_not_print_on_failure() {
+    let temp = TempDir::new().unwrap();
+    let config_path = temp.path().join("zaz.toml");
+    std::fs::write(
+        &config_path,
+        r#"
+[settings]
+shell = "/bin/sh"
+
+[[group]]
+name = "g"
+patterns = ["**/*.rs"]
+
+[[group.task]]
+name = "loud"
+command = "echo loud-line"
+
+[[group.task]]
+name = "hush"
+command = "echo hush-line; exit 1"
+silence = "all"
+"#,
+    )
+    .unwrap();
+
+    let socket = temp.path().join("daemon.sock");
+    let out_path = temp.path().join("daemon.out");
+    let out = std::fs::File::create(&out_path).unwrap();
+    let _daemon = KilledOnDrop(
+        Command::new(zaz_bin())
+            .args([
+                "--config",
+                config_path.to_str().unwrap(),
+                "--socket",
+                socket.to_str().unwrap(),
+                "daemon",
+            ])
+            .current_dir(temp.path())
+            .env("XDG_STATE_HOME", temp.path().join("state"))
+            .stdout(out.try_clone().unwrap())
+            .stderr(out)
+            .spawn()
+            .unwrap(),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut stored = false;
+    while Instant::now() < deadline {
+        if socket.exists() {
+            let logs = support::get_logs(&socket, None, "hush", None, None, None);
+            stored = logs
+                .lines
+                .iter()
+                .any(|l| l.content == "hush-line" && l.silenced);
+            let echoed = std::fs::read_to_string(&out_path).unwrap_or_default();
+            if stored && echoed.contains("loud-line") {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let echoed = std::fs::read_to_string(&out_path).unwrap_or_default();
+
+    assert!(
+        stored,
+        "the silenced line was not stored and marked: {echoed}"
+    );
+    assert!(echoed.contains("[loud] loud-line"), "{echoed}");
+    assert!(!echoed.lines().any(|l| l.starts_with("[hush]")), "{echoed}");
+    assert!(!echoed.contains("silenced output"), "{echoed}");
 }

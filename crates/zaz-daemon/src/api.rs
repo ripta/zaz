@@ -46,6 +46,10 @@ pub struct LogLine {
     /// Only meaningful when source is Process.
     #[serde(default)]
     pub output_kind: OutputKind,
+    /// Whether the line's `silence` setting hides it from displays. A peer that omits the field
+    /// sends a line that is not marked, or a line from a daemon that predates the mark.
+    #[serde(default)]
+    pub silenced: bool,
 }
 
 impl LogLine {
@@ -58,6 +62,7 @@ impl LogLine {
             content: content.into(),
             source: LogSource::Process,
             output_kind: OutputKind::Combined,
+            silenced: false,
         }
     }
 
@@ -70,6 +75,7 @@ impl LogLine {
             content: content.into(),
             source: LogSource::Process,
             output_kind: OutputKind::Stdout,
+            silenced: false,
         }
     }
 
@@ -82,6 +88,7 @@ impl LogLine {
             content: content.into(),
             source: LogSource::Process,
             output_kind: OutputKind::Stderr,
+            silenced: false,
         }
     }
 
@@ -94,6 +101,7 @@ impl LogLine {
             content: content.into(),
             source: LogSource::Daemon,
             output_kind: OutputKind::Combined,
+            silenced: false,
         }
     }
 
@@ -106,6 +114,12 @@ impl LogLine {
     /// Set the output kind for this log line.
     pub fn with_output_kind(mut self, output_kind: OutputKind) -> Self {
         self.output_kind = output_kind;
+        self
+    }
+
+    /// Mark this log line as silenced, so displays hide it.
+    pub fn with_silenced(mut self, silenced: bool) -> Self {
+        self.silenced = silenced;
         self
     }
 }
@@ -170,6 +184,10 @@ pub enum ApiRequest {
         /// Text search pattern (case-insensitive substring match).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         search: Option<String>,
+        /// Leave silenced lines out. The totals, `has_more`, and offsets then count only the lines
+        /// that stay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exclude_silenced: Option<bool>,
     },
 
     /// Read logs by line number, to follow a process's output or page through it.
@@ -191,6 +209,10 @@ pub enum ApiRequest {
         before: Option<u64>,
         /// Maximum number of lines to return.
         limit: usize,
+        /// Leave silenced lines out. `limit`, the skipped count, and the count before a page then
+        /// count only the lines that stay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exclude_silenced: Option<bool>,
     },
 
     /// Restart a specific group.
@@ -308,6 +330,12 @@ pub enum ApiResponse {
         /// How many lines the store dropped while SQLite refused them, since the token was made.
         #[serde(default)]
         dropped: u64,
+        /// The follow form with silenced lines left out: the highest number the read scanned,
+        /// which can lie past the last line returned. A reader moves its cursor here, so the next
+        /// read does not scan the same silenced lines again. Absent means the cursor is the last
+        /// line returned.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scanned_to: Option<u64>,
     },
 
     /// The key names the running config loaded, with their sources.
@@ -443,7 +471,9 @@ mod tests {
                 offset,
                 limit,
                 search,
+                exclude_silenced,
             } => {
+                assert_eq!(exclude_silenced, None);
                 assert_eq!(name, "server");
                 assert_eq!(project, None);
                 assert_eq!(lines, Some(100));
@@ -465,7 +495,9 @@ mod tests {
                 offset,
                 limit,
                 search,
+                exclude_silenced,
             } => {
+                assert_eq!(exclude_silenced, None);
                 assert_eq!(name, "*");
                 assert_eq!(project, None);
                 assert_eq!(lines, None);
@@ -475,6 +507,56 @@ mod tests {
             }
             _ => panic!("expected GetLogs"),
         }
+    }
+
+    /// Pins the exact bytes of the follow request, since the field is a published contract. An
+    /// unset field must stay off the wire so an older daemon sees the request it always saw.
+    #[test]
+    fn exclude_silenced_is_omitted_when_unset_and_named_exactly_when_set() {
+        let follow = |exclude_silenced| ApiRequest::GetLogsByNumber {
+            form: NumberedForm::Follow,
+            name: "*".to_string(),
+            after: Some(7),
+            before: None,
+            limit: 500,
+            exclude_silenced,
+        };
+
+        assert_eq!(
+            serde_json::to_string(&follow(None)).unwrap(),
+            r#"{"type":"get_logs_by_number","form":"follow","name":"*","after":7,"limit":500}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&follow(Some(true))).unwrap(),
+            r#"{"type":"get_logs_by_number","form":"follow","name":"*","after":7,"limit":500,"exclude_silenced":true}"#
+        );
+
+        let get_logs = ApiRequest::GetLogs {
+            name: "*".to_string(),
+            project: None,
+            lines: None,
+            offset: None,
+            limit: Some(5),
+            search: None,
+            exclude_silenced: Some(true),
+        };
+        assert_eq!(
+            serde_json::to_string(&get_logs).unwrap(),
+            r#"{"type":"get_logs","name":"*","limit":5,"exclude_silenced":true}"#
+        );
+    }
+
+    #[test]
+    fn a_log_line_without_the_mark_reads_as_unmarked_and_a_marked_one_keeps_it() {
+        let bare = r#"{"timestamp":1,"process":"p","content":"c","source":"process"}"#;
+        let line: LogLine = serde_json::from_str(bare).unwrap();
+        assert!(!line.silenced);
+
+        let marked = LogLine::stdout("p", "c").with_silenced(true);
+        let json = serde_json::to_string(&marked).unwrap();
+        assert!(json.contains(r#""silenced":true"#), "{json}");
+        let back: LogLine = serde_json::from_str(&json).unwrap();
+        assert!(back.silenced);
     }
 
     #[test]
@@ -597,6 +679,7 @@ mod tests {
             after: Some(40),
             before: None,
             limit: 500,
+            exclude_silenced: None,
         };
         assert_eq!(
             serde_json::to_string(&follow).unwrap(),
@@ -614,6 +697,7 @@ mod tests {
                 after,
                 before,
                 limit,
+                ..
             } => {
                 assert_eq!(form, NumberedForm::Page);
                 assert_eq!(name, "web");
@@ -642,6 +726,7 @@ mod tests {
             skipped: Some(2),
             rows_before: None,
             dropped: 4,
+            scanned_to: None,
         };
 
         let json = serde_json::to_string(&reply).unwrap();
@@ -660,6 +745,7 @@ mod tests {
                 skipped,
                 rows_before,
                 dropped,
+                ..
             } => {
                 assert_eq!(lines.len(), 1);
                 assert_eq!(lines[0].number, 7);
@@ -682,6 +768,7 @@ mod tests {
             skipped: Some(0),
             rows_before: None,
             dropped: 0,
+            scanned_to: None,
         };
 
         let json = serde_json::to_string(&reply).unwrap();
@@ -702,6 +789,7 @@ mod tests {
                 offset: None,
                 limit: None,
                 search: None,
+                exclude_silenced: None,
             },
             ApiRequest::GetLogsByNumber {
                 form: NumberedForm::Page,
@@ -709,6 +797,7 @@ mod tests {
                 after: Some(1),
                 before: Some(9),
                 limit: 5,
+                exclude_silenced: None,
             },
             ApiRequest::RestartGroup {
                 name: "test".to_string(),

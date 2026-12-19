@@ -952,6 +952,7 @@ mod tests {
                 offset: None,
                 limit: None,
                 search: None,
+                exclude_silenced: None,
             })
             .await;
         assert!(matches!(logs, ApiResponse::Logs { ref lines, .. } if lines.is_empty()));
@@ -995,6 +996,7 @@ mod tests {
             after: Some(10),
             before: None,
             limit: 50,
+            exclude_silenced: None,
         }
     }
 
@@ -1049,6 +1051,7 @@ mod tests {
                 after: None,
                 before: None,
                 limit: 5,
+                exclude_silenced: None,
             })
             .await;
         assert!(message(&malformed).contains("follow form"), "{malformed:?}");
@@ -1901,6 +1904,7 @@ mod tests {
                         offset: None,
                         limit: None,
                         search: None,
+                        exclude_silenced: None,
                     },
                 )
                 .await;
@@ -1944,6 +1948,7 @@ mod tests {
                         after: None,
                         before: None,
                         limit: 100,
+                        exclude_silenced: None,
                     },
                 )
                 .await;

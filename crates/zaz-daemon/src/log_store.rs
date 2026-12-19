@@ -51,7 +51,7 @@ pub struct LogStore {
     /// Per-process log ring buffers. Each line carries the number the store gave it, which the
     /// memory backend answers reads by. With SQLite attached the number only orders lines whose
     /// timestamps tie.
-    buffers: HashMap<String, VecDeque<NumberedLine>>,
+    buffers: HashMap<String, ProcessBuffer>,
 
     /// The number the next accepted line gets. Starts at 1 each run.
     next_number: u64,
@@ -299,7 +299,7 @@ impl LogStore {
     }
 
     /// Estimate the memory size of a log line in bytes.
-    fn estimate_log_size(log: &LogLine) -> usize {
+    pub(crate) fn estimate_log_size(log: &LogLine) -> usize {
         std::mem::size_of::<LogLine>()
             + log.process.len()
             + log.content.len()
@@ -354,9 +354,13 @@ impl LogStore {
     }
 
     /// Get all logs sorted by timestamp, with ties broken by number (internal helper).
-    fn get_all_internal(&self, limit: Option<usize>) -> Vec<LogLine> {
-        let mut all: Vec<&NumberedLine> =
-            self.buffers.values().flat_map(|buf| buf.iter()).collect();
+    fn get_all_internal(&self, limit: Option<usize>, exclude_silenced: bool) -> Vec<LogLine> {
+        let mut all: Vec<&NumberedLine> = self
+            .buffers
+            .values()
+            .flat_map(|buf| buf.iter())
+            .filter(|l| !(exclude_silenced && l.line.silenced))
+            .collect();
 
         all.sort_by_key(|l| (l.line.timestamp, l.number));
         let all: Vec<LogLine> = all.into_iter().map(|l| l.line.clone()).collect();
@@ -375,11 +379,19 @@ impl LogStore {
     }
 
     /// Get logs for a specific process (internal helper).
-    fn get_process_internal(&self, name: &str, limit: Option<usize>) -> Vec<LogLine> {
+    fn get_process_internal(
+        &self,
+        name: &str,
+        limit: Option<usize>,
+        exclude_silenced: bool,
+    ) -> Vec<LogLine> {
         self.buffers
             .get(name)
             .map(|buf| {
-                let iter = buf.iter().map(|l| l.line.clone());
+                let iter = buf
+                    .iter()
+                    .filter(|l| !(exclude_silenced && l.line.silenced))
+                    .map(|l| l.line.clone());
                 match limit {
                     Some(n) => iter
                         .rev()
@@ -398,9 +410,9 @@ impl LogStore {
     fn query_internal(&self, query: &LogQuery) -> (Vec<LogLine>, usize) {
         // Get base logs
         let mut logs = if query.is_all_processes() {
-            self.get_all_internal(None)
+            self.get_all_internal(None, query.exclude_silenced)
         } else {
-            self.get_process_internal(query.effective_process(), None)
+            self.get_process_internal(query.effective_process(), None, query.exclude_silenced)
         };
 
         // Apply group filter
@@ -553,6 +565,16 @@ impl SharedLogStore {
         self.lock().get(name, limit)
     }
 
+    /// Get the newest `limit` stored lines for a process, or for all of them with `*`, leaving
+    /// silenced lines out before the limit applies.
+    pub fn get_excluding_silenced(
+        &self,
+        name: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<LogLine>, LogStorageError> {
+        Ok(self.lock().get_with(name, limit, true))
+    }
+
     /// Query logs with pagination and filtering.
     pub fn query(&self, query: LogQuery) -> Result<LogQueryResult, LogStorageError> {
         self.lock().query(query)
@@ -565,6 +587,19 @@ impl SharedLogStore {
 }
 
 impl LogStore {
+    /// The simple recent-tail path, with silenced lines left out before the limit when asked.
+    ///
+    /// The hot buffer is the source for this path, which keeps the immediate post-restart view
+    /// aligned with what the live UI just saw. Historical reads beyond the hot buffer's window go
+    /// through `query`.
+    fn get_with(&self, name: &str, limit: Option<usize>, exclude_silenced: bool) -> Vec<LogLine> {
+        if name == "*" {
+            self.get_all_internal(limit, exclude_silenced)
+        } else {
+            self.get_process_internal(name, limit, exclude_silenced)
+        }
+    }
+
     /// Accept a batch at `now`.
     ///
     /// The hot buffer is authoritative for the live path and recent-tail, so it always lands
@@ -747,12 +782,26 @@ impl LogStore {
     /// The hot buffers' answer to a read by number, for the memory backend.
     fn read_numbered_from_memory(&self, read: &NumberedRead) -> NumberedPage {
         match read {
-            NumberedRead::Follow { after, limit } => {
+            NumberedRead::Follow {
+                after,
+                limit,
+                exclude_silenced,
+            } => {
+                let low = after.unwrap_or(0);
                 let (lines, newer) =
-                    self.take_numbered(None, after.unwrap_or(0), u64::MAX, *limit, true);
+                    self.take_numbered(None, low, u64::MAX, *limit, true, *exclude_silenced);
+
+                // The lines, the count, and the highest number all come from this one borrow of
+                // the store. A line pushed meanwhile cannot fall between them, so `scanned_to`
+                // never passes an unmarked line the reply left out of both.
+                let scanned_to = exclude_silenced
+                    .then(|| self.next_number - 1)
+                    .filter(|top| *top > lines.last().map_or(low, |last| last.number));
+                let count = newer - lines.len();
                 NumberedPage {
-                    count: newer - lines.len(),
+                    count,
                     lines,
+                    scanned_to,
                 }
             }
             NumberedRead::Page {
@@ -760,21 +809,36 @@ impl LogStore {
                 after,
                 before,
                 limit,
+                exclude_silenced,
             } => {
                 let low = after.unwrap_or(0);
                 let high = before.unwrap_or(u64::MAX);
                 let newest = page_anchors_at_before(*after, *before);
-                let (lines, _) = self.take_numbered(process.as_deref(), low, high, *limit, newest);
+                let (lines, _) = self.take_numbered(
+                    process.as_deref(),
+                    low,
+                    high,
+                    *limit,
+                    newest,
+                    *exclude_silenced,
+                );
 
                 // Rows before the page: those below its first line, or at or below `after` for an
                 // empty page.
                 let rows_before = match lines.first() {
-                    Some(first) => self.count_numbered(process.as_deref(), |n| n < first.number),
-                    None => self.count_numbered(process.as_deref(), |n| n <= low),
+                    Some(first) => {
+                        self.count_numbered(process.as_deref(), *exclude_silenced, |n| {
+                            n < first.number
+                        })
+                    }
+                    None => {
+                        self.count_numbered(process.as_deref(), *exclude_silenced, |n| n <= low)
+                    }
                 };
                 NumberedPage {
                     lines,
                     count: rows_before,
+                    scanned_to: None,
                 }
             }
         }
@@ -787,6 +851,11 @@ impl LogStore {
     /// ones otherwise. Each buffer holds its lines in number order, so a search finds its slice of
     /// the range and a merge across buffers stops at `limit`. Only the lines returned are cloned,
     /// since this runs under the lock that every drain and push waits on.
+    ///
+    /// With `exclude_silenced`, marked lines neither count toward the range nor toward `limit`.
+    /// The range's count comes from each buffer's running count of unmarked lines. The merge steps
+    /// over a marked line without spending the limit, and does not touch the lines it never
+    /// reaches.
     fn take_numbered(
         &self,
         process: Option<&str>,
@@ -794,6 +863,7 @@ impl LogStore {
         high: u64,
         limit: usize,
         newest: bool,
+        exclude_silenced: bool,
     ) -> (Vec<NumberedLine>, usize) {
         use std::collections::BinaryHeap;
 
@@ -802,7 +872,11 @@ impl LogStore {
         for buffer in self.buffers_for(process) {
             let start = buffer.partition_point(|l| l.number <= low);
             let end = buffer.partition_point(|l| l.number < high).max(start);
-            in_range += end - start;
+            in_range += if exclude_silenced {
+                buffer.unmarked_in(start, end)
+            } else {
+                end - start
+            };
             slices.push(buffer.range(start..end));
         }
 
@@ -812,11 +886,7 @@ impl LogStore {
         let mut heads: Vec<Option<&NumberedLine>> = Vec::with_capacity(slices.len());
         let mut heap = BinaryHeap::new();
         for (index, slice) in slices.iter_mut().enumerate() {
-            let head = if newest {
-                slice.next_back()
-            } else {
-                slice.next()
-            };
+            let head = next_wanted(slice, newest, exclude_silenced);
             if let Some(line) = head {
                 heap.push((key(line.number), index));
             }
@@ -833,11 +903,7 @@ impl LogStore {
             };
             lines.push(taken.clone());
 
-            let next = if newest {
-                slices[index].next_back()
-            } else {
-                slices[index].next()
-            };
+            let next = next_wanted(&mut slices[index], newest, exclude_silenced);
             if let Some(line) = next {
                 heap.push((key(line.number), index));
             }
@@ -851,17 +917,30 @@ impl LogStore {
     }
 
     /// How many buffered lines of `process` (every process for `None`) have a number `keep`
-    /// accepts, where `keep` accepts a prefix of the numbers.
-    fn count_numbered(&self, process: Option<&str>, keep: impl Fn(u64) -> bool) -> usize {
+    /// accepts, where `keep` accepts a prefix of the numbers. With `exclude_silenced`, only
+    /// unmarked lines count.
+    fn count_numbered(
+        &self,
+        process: Option<&str>,
+        exclude_silenced: bool,
+        keep: impl Fn(u64) -> bool,
+    ) -> usize {
         self.buffers_for(process)
-            .map(|buffer| buffer.partition_point(|l| keep(l.number)))
+            .map(|buffer| {
+                let end = buffer.partition_point(|l| keep(l.number));
+                if exclude_silenced {
+                    buffer.unmarked_in(0, end)
+                } else {
+                    end
+                }
+            })
             .sum()
     }
 
     fn buffers_for<'a>(
         &'a self,
         process: Option<&'a str>,
-    ) -> impl Iterator<Item = &'a VecDeque<NumberedLine>> + 'a {
+    ) -> impl Iterator<Item = &'a ProcessBuffer> + 'a {
         self.buffers
             .iter()
             .filter(move |(name, _)| match process {
@@ -869,6 +948,98 @@ impl LogStore {
                 None => true,
             })
             .map(|(_, buffer)| buffer)
+    }
+}
+
+/// One process's hot buffer, with a running count of the lines that are not silenced.
+///
+/// The buffer is still ordered by number, but `partition_point` positions no longer equal counts
+/// of unmarked lines, because marked lines sit among them. Reads that leave marked lines out need
+/// the count of unmarked lines in a range, and they must not scan the range to get it, since they
+/// run under the lock that ingest waits on. Each line therefore
+/// records how many unmarked lines the buffer has taken in up to and including it. Evicting from
+/// the front keeps the other lines' counts valid.
+#[derive(Default)]
+struct ProcessBuffer {
+    lines: VecDeque<NumberedLine>,
+
+    /// For each line in `lines`, the unmarked lines taken in so far, itself included.
+    unmarked_through: VecDeque<u64>,
+
+    /// The count at the line evicted last, which is the count before the first line held.
+    unmarked_evicted: u64,
+}
+
+impl ProcessBuffer {
+    fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    fn iter(&self) -> std::collections::vec_deque::Iter<'_, NumberedLine> {
+        self.lines.iter()
+    }
+
+    fn range(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> std::collections::vec_deque::Iter<'_, NumberedLine> {
+        self.lines.range(range)
+    }
+
+    fn partition_point(&self, keep: impl FnMut(&NumberedLine) -> bool) -> usize {
+        self.lines.partition_point(keep)
+    }
+
+    fn push_back(&mut self, line: NumberedLine) {
+        let before = self
+            .unmarked_through
+            .back()
+            .copied()
+            .unwrap_or(self.unmarked_evicted);
+        let through = before + u64::from(!line.line.silenced);
+        self.lines.push_back(line);
+        self.unmarked_through.push_back(through);
+    }
+
+    fn pop_front(&mut self) -> Option<NumberedLine> {
+        let line = self.lines.pop_front()?;
+        if let Some(through) = self.unmarked_through.pop_front() {
+            self.unmarked_evicted = through;
+        }
+        Some(line)
+    }
+
+    /// The unmarked lines among those at positions `start..end`.
+    fn unmarked_in(&self, start: usize, end: usize) -> usize {
+        let before = |index: usize| match index {
+            0 => self.unmarked_evicted,
+            index => self.unmarked_through[index - 1],
+        };
+        (before(end) - before(start)) as usize
+    }
+}
+
+/// The next line from the wanted end of `slice`, stepping over silenced lines when they are left
+/// out.
+fn next_wanted<'a>(
+    slice: &mut std::collections::vec_deque::Iter<'a, NumberedLine>,
+    newest: bool,
+    exclude_silenced: bool,
+) -> Option<&'a NumberedLine> {
+    loop {
+        let line = if newest {
+            slice.next_back()
+        } else {
+            slice.next()
+        }?;
+
+        if !(exclude_silenced && line.line.silenced) {
+            return Some(line);
+        }
     }
 }
 
@@ -917,15 +1088,7 @@ impl LogStorage for LogStore {
     }
 
     fn get(&self, name: &str, limit: Option<usize>) -> Result<Vec<LogLine>, LogStorageError> {
-        // Hot buffer is the source for the simple recent-tail path; this keeps the immediate
-        // post-restart view aligned with what the live UI just saw. Historical reads beyond the
-        // hot buffer's window go through `query`.
-        let logs = if name == "*" {
-            self.get_all_internal(limit)
-        } else {
-            self.get_process_internal(name, limit)
-        };
-        Ok(logs)
+        Ok(self.get_with(name, limit, false))
     }
 
     fn query(&self, query: LogQuery) -> Result<LogQueryResult, LogStorageError> {
@@ -1116,6 +1279,7 @@ mod tests {
             timestamp,
             source: LogSource::Process,
             output_kind: crate::api::OutputKind::Combined,
+            silenced: false,
         }
     }
 
@@ -1601,7 +1765,11 @@ mod tests {
 
     fn follow(store: &LogStore, after: Option<u64>, limit: usize) -> NumberedReply {
         store
-            .read_numbered(&NumberedRead::Follow { after, limit })
+            .read_numbered(&NumberedRead::Follow {
+                after,
+                limit,
+                exclude_silenced: false,
+            })
             .expect("follow read")
     }
 
@@ -1618,6 +1786,7 @@ mod tests {
                 after,
                 before,
                 limit,
+                exclude_silenced: false,
             })
             .expect("page read")
     }
@@ -2045,8 +2214,8 @@ mod tests {
         let mem_contents: Vec<&str> = mem.iter().map(|l| l.content.as_str()).collect();
         assert_eq!(mem_contents, vec!["alpha", "beta"]);
 
-        // Recreate the schema so subsequent writes can resume. Mirrors the
-        // initial migration's DDL.
+        // Recreate the schema so subsequent writes can resume. Mirrors the initial migration's
+        // DDL, plus the column that is added after the versioned migrations.
         store
             .sqlite
             .as_ref()
@@ -2060,7 +2229,8 @@ mod tests {
                      group_name TEXT,
                      source TEXT NOT NULL,
                      output_kind TEXT NOT NULL,
-                     content TEXT NOT NULL
+                     content TEXT NOT NULL,
+                     silenced INTEGER NOT NULL DEFAULT 0
                  );
                  CREATE INDEX log_entries_process_id_idx ON log_entries(process, id);
                  CREATE INDEX log_entries_time_id_idx ON log_entries(timestamp_ms, id);
@@ -2389,12 +2559,14 @@ mod tests {
             NumberedRead::Follow {
                 after: None,
                 limit: 10,
+                exclude_silenced: false,
             },
             NumberedRead::Page {
                 process: None,
                 after: None,
                 before: None,
                 limit: 10,
+                exclude_silenced: false,
             },
         ] {
             let err = store
@@ -2482,12 +2654,14 @@ mod tests {
             NumberedRead::Follow {
                 after: None,
                 limit: 10,
+                exclude_silenced: false,
             },
             NumberedRead::Page {
                 process: Some("web".to_string()),
                 after: None,
                 before: None,
                 limit: 10,
+                exclude_silenced: false,
             },
         ] {
             let err = store
@@ -2919,5 +3093,259 @@ mod tests {
 
         assert!(store.backlog.is_empty());
         assert_eq!(store.dropped_lines, 1);
+    }
+
+    // =========================================================================
+    // Reads that leave silenced lines out
+    // =========================================================================
+
+    /// A line the way a silenced task writes it. Timestamps rise with the push order, so the
+    /// timestamp order and the number order agree.
+    fn marked_line(process: &str, index: u64, silenced: bool) -> LogLine {
+        LogLine {
+            silenced,
+            ..make_log(process, &format!("line {index}"), index)
+        }
+    }
+
+    /// Fill `store` with lines from three processes, in runs of silenced and shown lines of
+    /// uneven length.
+    fn fill_with_silenced_runs(store: &mut LogStore) {
+        let processes = ["alpha", "beta", "gamma"];
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let mut silenced = false;
+        let mut batch = Vec::new();
+        for index in 1..=300u64 {
+            if next() % 4 == 0 {
+                silenced = !silenced;
+            }
+            let process = processes[(next() % 3) as usize];
+            batch.push(marked_line(process, index, silenced));
+        }
+        store.push_batch(batch).expect("fill the store");
+    }
+
+    /// Check every filtered read against a filter written the plain way over the same store's
+    /// unfiltered answer. It covers the follow and page forms of a read by number, an offset page,
+    /// and the tail, and it is run against each backend.
+    fn check_filtered_reads_match_a_plain_filter(store: &LogStore) {
+        let everything = follow(store, None, 100_000).page.lines;
+        let kept = |l: &&NumberedLine| !l.line.silenced;
+        assert!(everything.iter().any(|l| l.line.silenced));
+        assert!(everything.iter().any(|l| !l.line.silenced));
+        let top = everything.last().expect("lines").number;
+
+        let afters = [
+            None,
+            Some(0),
+            Some(7),
+            Some(150),
+            Some(299),
+            Some(top),
+            Some(top + 50),
+        ];
+        let limits = [0usize, 1, 5, 40, 100_000];
+
+        for after in afters {
+            for limit in limits {
+                let reply = store
+                    .read_numbered(&NumberedRead::Follow {
+                        after,
+                        limit,
+                        exclude_silenced: true,
+                    })
+                    .expect("filtered follow");
+
+                let low = after.unwrap_or(0);
+                let newer: Vec<&NumberedLine> = everything
+                    .iter()
+                    .filter(kept)
+                    .filter(|l| l.number > low)
+                    .collect();
+                let returned = &newer[newer.len().saturating_sub(limit)..];
+                let expected_numbers: Vec<u64> = returned.iter().map(|l| l.number).collect();
+
+                let ctx = format!("follow after {after:?} limit {limit}");
+                assert_eq!(numbers(&reply.page.lines), expected_numbers, "{ctx}");
+                assert!(reply.page.lines.iter().all(|l| !l.line.silenced), "{ctx}");
+                assert_eq!(reply.page.count, newer.len() - returned.len(), "{ctx}");
+
+                let reached = returned.last().map_or(low, |l| l.number);
+                let expected_scanned = (top > reached).then_some(top);
+                assert_eq!(reply.page.scanned_to, expected_scanned, "{ctx}");
+
+                // The cursor never moves past an unmarked line that was neither returned nor
+                // counted as skipped.
+                if let Some(scanned) = reply.page.scanned_to {
+                    assert!(scanned >= low, "{ctx}");
+                }
+            }
+        }
+
+        let befores = [None, Some(10), Some(120), Some(301)];
+        let processes = [None, Some("alpha"), Some("beta"), Some("missing")];
+        for process in processes {
+            for after in afters {
+                for before in befores {
+                    for limit in limits {
+                        let reply = store
+                            .read_numbered(&NumberedRead::Page {
+                                process: process.map(str::to_string),
+                                after,
+                                before,
+                                limit,
+                                exclude_silenced: true,
+                            })
+                            .expect("filtered page");
+
+                        let low = after.unwrap_or(0);
+                        let high = before.unwrap_or(u64::MAX);
+                        let in_process =
+                            |l: &&NumberedLine| process.map_or(true, |p| l.line.process == p);
+                        let candidates: Vec<&NumberedLine> = everything
+                            .iter()
+                            .filter(kept)
+                            .filter(in_process)
+                            .filter(|l| l.number > low && l.number < high)
+                            .collect();
+                        let returned: Vec<&NumberedLine> = if after.is_none() && before.is_some() {
+                            candidates[candidates.len().saturating_sub(limit)..].to_vec()
+                        } else {
+                            candidates.iter().take(limit).copied().collect()
+                        };
+                        let expected_numbers: Vec<u64> =
+                            returned.iter().map(|l| l.number).collect();
+
+                        let rows_before = everything
+                            .iter()
+                            .filter(kept)
+                            .filter(in_process)
+                            .filter(|l| match returned.first() {
+                                Some(first) => l.number < first.number,
+                                None => l.number <= low,
+                            })
+                            .count();
+
+                        let ctx = format!(
+                            "page of {process:?} after {after:?} before {before:?} limit {limit}"
+                        );
+                        assert_eq!(numbers(&reply.page.lines), expected_numbers, "{ctx}");
+                        assert_eq!(reply.page.count, rows_before, "{ctx}");
+                        assert_eq!(reply.page.scanned_to, None, "{ctx}");
+                    }
+                }
+            }
+        }
+
+        let shown: Vec<&NumberedLine> = everything.iter().filter(kept).collect();
+        for (offset, limit) in [
+            (0usize, 10usize),
+            (3, 7),
+            (shown.len() - 2, 50),
+            (shown.len(), 5),
+        ] {
+            let result = store
+                .query(
+                    LogQuery::all()
+                        .excluding_silenced()
+                        .with_offset(offset)
+                        .with_limit(limit),
+                )
+                .expect("filtered query");
+
+            let expected: Vec<&str> = shown
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .map(|l| l.line.content.as_str())
+                .collect();
+            let got: Vec<&str> = result.logs.iter().map(|l| l.content.as_str()).collect();
+            assert_eq!(got, expected, "query at {offset} limit {limit}");
+            assert_eq!(result.total_count, shown.len());
+            assert_eq!(result.has_more, offset + expected.len() < shown.len());
+        }
+
+        // The tail takes the newest unmarked lines, not the unmarked lines among the newest.
+        for limit in [1usize, 5, 40] {
+            let tail = store.get_with("*", Some(limit), true);
+            let expected: Vec<&str> = shown[shown.len() - limit..]
+                .iter()
+                .map(|l| l.line.content.as_str())
+                .collect();
+            let got: Vec<&str> = tail.iter().map(|l| l.content.as_str()).collect();
+            assert_eq!(got, expected, "tail of {limit}");
+        }
+    }
+
+    #[test]
+    fn filtered_reads_match_a_plain_filter_in_the_memory_backend_through_eviction() {
+        let mut store = LogStore::new().with_max_lines_per_process(60);
+        fill_with_silenced_runs(&mut store);
+
+        // The cap evicted lines from the front of each buffer, so the counts must stay right
+        // when the oldest lines are gone.
+        let held = follow(&store, None, 100_000).page.lines.len();
+        assert!(held < 300, "the cap evicted nothing, held {held}");
+
+        check_filtered_reads_match_a_plain_filter(&store);
+    }
+
+    #[test]
+    fn filtered_reads_match_a_plain_filter_in_the_sqlite_backend() {
+        let mut store = hybrid_store();
+        fill_with_silenced_runs(&mut store);
+
+        check_filtered_reads_match_a_plain_filter(&store);
+    }
+
+    /// A limit applied before the filter would hand the TUI a short page, which it reads as the
+    /// end of the range. The newest lines here are all silenced.
+    #[test]
+    fn a_limit_counts_only_the_lines_that_stay() {
+        for mut store in [LogStore::new(), hybrid_store()] {
+            store
+                .push_batch(vec![
+                    marked_line("p", 1, false),
+                    marked_line("p", 2, false),
+                    marked_line("p", 3, true),
+                    marked_line("p", 4, true),
+                    marked_line("p", 5, true),
+                ])
+                .unwrap();
+
+            let reply = store
+                .read_numbered(&NumberedRead::Follow {
+                    after: None,
+                    limit: 2,
+                    exclude_silenced: true,
+                })
+                .unwrap();
+
+            assert_eq!(numbers(&reply.page.lines), [1, 2]);
+            assert_eq!(reply.page.count, 0);
+            assert_eq!(reply.page.scanned_to, Some(5));
+        }
+    }
+
+    /// Without the field, nothing is left out and the follow reply carries no scanned number.
+    #[test]
+    fn without_the_field_marked_lines_are_returned_and_no_number_is_scanned() {
+        let mut store = LogStore::new();
+        store
+            .push_batch(vec![marked_line("p", 1, true), marked_line("p", 2, false)])
+            .unwrap();
+
+        let reply = follow(&store, None, 10);
+
+        assert_eq!(numbers(&reply.page.lines), [1, 2]);
+        assert!(reply.page.lines[0].line.silenced);
+        assert_eq!(reply.page.scanned_to, None);
     }
 }

@@ -46,6 +46,10 @@ pub struct LogQuery {
 
     /// Maximum timestamp (inclusive, milliseconds since epoch).
     pub until: Option<u64>,
+
+    /// Leave silenced lines out. The filter applies before the offset and the limit, and the
+    /// total count covers only the lines that stay.
+    pub exclude_silenced: bool,
 }
 
 impl LogQuery {
@@ -92,6 +96,12 @@ impl LogQuery {
     /// Set the until timestamp filter (builder pattern).
     pub fn with_until(mut self, timestamp: u64) -> Self {
         self.until = Some(timestamp);
+        self
+    }
+
+    /// Leave silenced lines out (builder pattern).
+    pub fn excluding_silenced(mut self) -> Self {
+        self.exclude_silenced = true;
         self
     }
 
@@ -145,7 +155,11 @@ impl LogQueryResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NumberedRead {
     /// The newest `limit` lines numbered above `after`, from every process.
-    Follow { after: Option<u64>, limit: usize },
+    Follow {
+        after: Option<u64>,
+        limit: usize,
+        exclude_silenced: bool,
+    },
     /// Up to `limit` lines of `process` (every process for `None`) between `after` and `before`.
     ///
     /// With only `before`, the page holds the lines nearest it. Otherwise it holds the lines
@@ -155,6 +169,7 @@ pub enum NumberedRead {
         after: Option<u64>,
         before: Option<u64>,
         limit: usize,
+        exclude_silenced: bool,
     },
 }
 
@@ -168,8 +183,13 @@ pub(crate) fn page_anchors_at_before(after: Option<u64>, before: Option<u64>) ->
 pub struct NumberedPage {
     /// The lines, lowest number first.
     pub lines: Vec<NumberedLine>,
-    /// For a follow read, the new lines it left out. For a page, the rows held before it.
+    /// For a follow read, the new lines it left out. For a page, the rows held before it. With
+    /// silenced lines excluded, both count only the lines that stay.
     pub count: usize,
+    /// A follow read that excluded silenced lines: the highest number it scanned, read in the same
+    /// step as the lines and the count. It is never below `after`, and it never passes a line the
+    /// read neither returned nor counted as skipped. `None` for every other read.
+    pub scanned_to: Option<u64>,
 }
 
 /// A numbered read's answer from the store, with what the store says about itself.

@@ -32,6 +32,11 @@ use crate::log_storage::{
 };
 
 /// Latest schema version this build understands.
+///
+/// `user_version` counts only the changes an older build must refuse, such as a rewrite of a
+/// table or a column an older INSERT would break. A column with a default that older builds may
+/// ignore does not bump it. [`migrate`] adds such a column at open, by detection, so a database a
+/// newer build has touched stays open to an older daemon and an older `zaz task`.
 pub const CURRENT_SCHEMA_VERSION: i32 = 1;
 
 /// Busy-timeout applied to every connection. Tolerates short read
@@ -94,7 +99,7 @@ impl SqliteLogStorage {
         let conn = Connection::open(path)
             .map_err(|e| LogStorageError::Open(format!("open {}: {e}", path.display())))?;
         apply_pragmas(&conn)?;
-        migrate(&conn)?;
+        migrate(&conn, path)?;
         Ok(Self {
             conn,
             policy: None,
@@ -111,7 +116,7 @@ impl SqliteLogStorage {
         let conn = Connection::open_in_memory()
             .map_err(|e| LogStorageError::Open(format!("open in-memory: {e}")))?;
         apply_pragmas(&conn)?;
-        migrate(&conn)?;
+        migrate(&conn, Path::new(":memory:"))?;
         Ok(Self {
             conn,
             policy: None,
@@ -154,8 +159,8 @@ impl SqliteLogStorage {
             let mut stmt = tx
                 .prepare(
                     "INSERT INTO log_entries
-                        (timestamp_ms, process, group_name, source, output_kind, content)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        (timestamp_ms, process, group_name, source, output_kind, content, silenced)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 )
                 .map_err(|e| BatchFailure::database(format!("prepare insert: {e}")))?;
             for (index, log) in logs.iter().enumerate() {
@@ -166,6 +171,7 @@ impl SqliteLogStorage {
                     source_to_str(log.source),
                     output_kind_to_str(log.output_kind),
                     log.content,
+                    log.silenced,
                 ])
                 .map_err(|e| BatchFailure {
                     error: LogStorageError::Write(format!("insert log: {e}")),
@@ -198,27 +204,48 @@ impl SqliteLogStorage {
             .unchecked_transaction()
             .map_err(|e| LogStorageError::Query(format!("begin read: {e}")))?;
         let page = match read {
-            NumberedRead::Follow { after, limit } => {
-                let (lines, newer) = {
-                    let after = after.unwrap_or(0);
-                    let newer = count_rows(&tx, "id > ?1", &[Value::Integer(bind_number(after))])?;
-                    #[cfg(test)]
-                    if let Some(hook) = &self.between_reads {
-                        hook();
-                    }
-                    let lines = select_numbered(
-                        &tx,
-                        "id > ?1",
-                        vec![Value::Integer(bind_number(after))],
-                        true,
-                        *limit,
-                    )?;
-                    (lines, newer)
+            NumberedRead::Follow {
+                after,
+                limit,
+                exclude_silenced,
+            } => {
+                let after = after.unwrap_or(0);
+                let clause = if *exclude_silenced {
+                    "id > ?1 AND silenced = 0"
+                } else {
+                    "id > ?1"
                 };
+                let newer = count_rows(&tx, clause, &[Value::Integer(bind_number(after))])?;
+                #[cfg(test)]
+                if let Some(hook) = &self.between_reads {
+                    hook();
+                }
+                let lines = select_numbered(
+                    &tx,
+                    clause,
+                    vec![Value::Integer(bind_number(after))],
+                    true,
+                    *limit,
+                )?;
+
+                // The highest id sits in the same read transaction as the count and the lines,
+                // so no row can fall between them.
+                let scanned_to = if *exclude_silenced {
+                    let top: Option<i64> = tx
+                        .query_row("SELECT MAX(id) FROM log_entries", (), |row| row.get(0))
+                        .map_err(|e| LogStorageError::Query(format!("read highest id: {e}")))?;
+                    let reached = lines.last().map_or(after, |last| last.number);
+                    top.map(|top| top.max(0) as u64)
+                        .filter(|top| *top > reached)
+                } else {
+                    None
+                };
+
                 let skipped = newer.saturating_sub(lines.len());
                 NumberedPage {
                     lines,
                     count: skipped,
+                    scanned_to,
                 }
             }
             NumberedRead::Page {
@@ -226,12 +253,16 @@ impl SqliteLogStorage {
                 after,
                 before,
                 limit,
+                exclude_silenced,
             } => {
                 let mut clauses: Vec<String> = Vec::new();
                 let mut params: Vec<Value> = Vec::new();
                 if let Some(process) = process {
                     params.push(Value::Text(process.clone()));
                     clauses.push(format!("process = ?{}", params.len()));
+                }
+                if *exclude_silenced {
+                    clauses.push("silenced = 0".to_string());
                 }
                 let filter_len = clauses.len();
                 if let Some(after) = after {
@@ -247,9 +278,11 @@ impl SqliteLogStorage {
                     select_numbered(&tx, &clauses.join(" AND "), params.clone(), newest, *limit)?;
 
                 // Rows before the page: those below its first line, or at or below `after` for
-                // an empty page. The process filter is the first clause, if any.
+                // an empty page. The process and silence filters are the first clauses, so the
+                // count covers only the lines the read could return.
                 let mut before_clauses: Vec<String> = clauses[..filter_len].to_vec();
-                let mut before_params: Vec<Value> = params[..filter_len].to_vec();
+                let before_filter_params = usize::from(process.is_some());
+                let mut before_params: Vec<Value> = params[..before_filter_params].to_vec();
                 match lines.first() {
                     Some(first) => {
                         before_params.push(Value::Integer(bind_number(first.number)));
@@ -264,6 +297,7 @@ impl SqliteLogStorage {
                 NumberedPage {
                     lines,
                     count: rows_before,
+                    scanned_to: None,
                 }
             }
         };
@@ -299,7 +333,7 @@ impl SqliteLogStorage {
         };
 
         let select_sql = format!(
-            "SELECT timestamp_ms, process, group_name, source, output_kind, content
+            "SELECT timestamp_ms, process, group_name, source, output_kind, content, silenced
              FROM log_entries {where_clause}
              ORDER BY timestamp_ms ASC, id ASC
              LIMIT ?{limit_idx} OFFSET ?{offset_idx}",
@@ -544,9 +578,9 @@ impl SqliteLogStorage {
         };
 
         let collected = if name == "*" {
-            let sql = "SELECT timestamp_ms, process, group_name, source, output_kind, content
+            let sql = "SELECT timestamp_ms, process, group_name, source, output_kind, content, silenced
                        FROM (
-                           SELECT id, timestamp_ms, process, group_name, source, output_kind, content
+                           SELECT id, timestamp_ms, process, group_name, source, output_kind, content, silenced
                            FROM log_entries
                            ORDER BY timestamp_ms DESC, id DESC
                            LIMIT ?1
@@ -565,9 +599,9 @@ impl SqliteLogStorage {
             }
             out
         } else {
-            let sql = "SELECT timestamp_ms, process, group_name, source, output_kind, content
+            let sql = "SELECT timestamp_ms, process, group_name, source, output_kind, content, silenced
                        FROM (
-                           SELECT id, timestamp_ms, process, group_name, source, output_kind, content
+                           SELECT id, timestamp_ms, process, group_name, source, output_kind, content, silenced
                            FROM log_entries
                            WHERE process = ?1
                            ORDER BY timestamp_ms DESC, id DESC
@@ -720,7 +754,7 @@ fn select_numbered(
     let direction = if newest { "DESC" } else { "ASC" };
     params.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
     let sql = format!(
-        "SELECT timestamp_ms, process, group_name, source, output_kind, content, id
+        "SELECT timestamp_ms, process, group_name, source, output_kind, content, silenced, id
          FROM log_entries {where_clause}
          ORDER BY id {direction}
          LIMIT ?{}",
@@ -733,7 +767,7 @@ fn select_numbered(
         .query_map(rusqlite::params_from_iter(params.iter()), |row| {
             Ok(NumberedLine {
                 line: row_to_log_line(row)?,
-                number: row.get::<_, i64>(6)?.max(0) as u64,
+                number: row.get::<_, i64>(7)?.max(0) as u64,
             })
         })
         .map_err(|e| LogStorageError::Query(format!("execute select: {e}")))?;
@@ -840,6 +874,7 @@ fn row_to_log_line(row: &rusqlite::Row<'_>) -> rusqlite::Result<LogLine> {
     let source_str: String = row.get(3)?;
     let output_kind_str: String = row.get(4)?;
     let content: String = row.get(5)?;
+    let silenced: bool = row.get(6)?;
 
     let source = parse_source(&source_str).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(
@@ -863,6 +898,7 @@ fn row_to_log_line(row: &rusqlite::Row<'_>) -> rusqlite::Result<LogLine> {
         content,
         source,
         output_kind,
+        silenced,
     })
 }
 
@@ -889,6 +925,9 @@ fn build_where(query: &LogQuery) -> (String, Vec<Value>) {
     if let Some(until) = query.until {
         clauses.push(format!("timestamp_ms <= ?{}", params.len() + 1));
         params.push(Value::Integer(until as i64));
+    }
+    if query.exclude_silenced {
+        clauses.push("silenced = 0".to_string());
     }
     if let Some(search) = &query.search {
         clauses.push(format!(
@@ -962,23 +1001,34 @@ fn apply_pragmas(conn: &Connection) -> Result<(), LogStorageError> {
     Ok(())
 }
 
-/// Dispatch forward migrations against `PRAGMA user_version`.
+/// Bring the file at `path` up to what this build writes.
 ///
-/// A version above the build's `CURRENT_SCHEMA_VERSION` is rejected so a
-/// downgrade does not silently truncate or rewrite history.
+/// First the versioned migrations run against `PRAGMA user_version`. A version above the build's
+/// `CURRENT_SCHEMA_VERSION` is rejected so a downgrade does not silently truncate or rewrite
+/// history. Then each column that older builds may ignore is added by detection.
 ///
-/// A newer or up-to-date file is never written to. Otherwise the migrations run in one immediate
-/// transaction that rereads `user_version` under the write lock. Another opener may have
-/// migrated the file between the first read and the lock.
-fn migrate(conn: &Connection) -> Result<(), LogStorageError> {
+/// `user_version` counts only the changes an older build must refuse. A column with a default
+/// that an older build's INSERT and SELECT can ignore is added by detection instead, so older
+/// daemons and older `zaz task` runs keep using a file this build opened. A later migration that
+/// rebuilds the table must carry every such column with it.
+///
+/// A newer or up-to-date file is never written to. Otherwise each step runs in one immediate
+/// transaction that rereads what it is about to change under the write lock. Another opener may
+/// have done the work between the first read and the lock. A wait for that lock that outlasts the
+/// busy timeout fails with an error that names `path`.
+fn migrate(conn: &Connection, path: &Path) -> Result<(), LogStorageError> {
+    migrate_versions(conn, path)?;
+    ensure_silenced_column(conn, path)
+}
+
+fn migrate_versions(conn: &Connection, path: &Path) -> Result<(), LogStorageError> {
     let first = read_user_version(conn)?;
     reject_newer(first)?;
     if first == CURRENT_SCHEMA_VERSION {
         return Ok(());
     }
 
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| LogStorageError::SchemaInit(format!("begin migration: {e}")))?;
+    let tx = begin_immediate(conn, path, "migration")?;
     let current = read_user_version(&tx)?;
 
     reject_newer(current)?;
@@ -996,6 +1046,65 @@ fn migrate(conn: &Connection) -> Result<(), LogStorageError> {
 
     tx.commit()
         .map_err(|e| LogStorageError::SchemaInit(format!("commit migration: {e}")))
+}
+
+/// Add `log_entries.silenced` when the table lacks it.
+///
+/// The check before the lock keeps an up-to-date file from taking the write lock on every open.
+/// The check under the lock covers two openers that both saw the column missing. The default
+/// stores 0 for an INSERT that does not name the column, which is what an older build sends.
+fn ensure_silenced_column(conn: &Connection, path: &Path) -> Result<(), LogStorageError> {
+    if has_column(conn, "log_entries", "silenced")? {
+        return Ok(());
+    }
+
+    let tx = begin_immediate(conn, path, "silenced column")?;
+    if !has_column(&tx, "log_entries", "silenced")? {
+        tx.execute_batch("ALTER TABLE log_entries ADD COLUMN silenced INTEGER NOT NULL DEFAULT 0")
+            .map_err(|e| LogStorageError::SchemaInit(format!("add silenced column: {e}")))?;
+    }
+
+    tx.commit()
+        .map_err(|e| LogStorageError::SchemaInit(format!("commit silenced column: {e}")))
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, LogStorageError> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| LogStorageError::SchemaInit(format!("read columns of {table}: {e}")))?;
+    let names = stmt
+        .query_map((), |row| row.get::<_, String>(1))
+        .map_err(|e| LogStorageError::SchemaInit(format!("read columns of {table}: {e}")))?;
+
+    for name in names {
+        let name =
+            name.map_err(|e| LogStorageError::SchemaInit(format!("read columns of {table}: {e}")))?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+/// Take the write lock for a schema step. A lock that stays held past the busy timeout is
+/// reported as a lock timeout for `path`, not as a failure of the step.
+fn begin_immediate<'c>(
+    conn: &'c Connection,
+    path: &Path,
+    step: &str,
+) -> Result<rusqlite::Transaction<'c>, LogStorageError> {
+    rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(
+        |e| {
+            if is_busy(&e) {
+                LogStorageError::LockTimeout {
+                    path: path.to_path_buf(),
+                }
+            } else {
+                LogStorageError::SchemaInit(format!("begin {step}: {e}"))
+            }
+        },
+    )
 }
 
 /// Refuse a file written by a newer build. The check runs before the write lock, so a file this
@@ -1135,7 +1244,8 @@ mod tests {
         conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 5)
             .expect("seed future version");
 
-        let err = migrate(&conn).expect_err("expected future-version rejection");
+        let err =
+            migrate(&conn, Path::new(":memory:")).expect_err("expected future-version rejection");
         match err {
             LogStorageError::SchemaInit(msg) => {
                 assert!(msg.contains("newer zaz"), "message was: {msg}");
@@ -1159,7 +1269,8 @@ mod tests {
 
         let conn = Connection::open(&path).expect("open second");
         conn.busy_timeout(Duration::ZERO).expect("no wait");
-        let err = migrate(&conn).expect_err("expected future-version rejection");
+        let err =
+            migrate(&conn, Path::new(":memory:")).expect_err("expected future-version rejection");
 
         match err {
             LogStorageError::SchemaInit(msg) => {
@@ -1174,7 +1285,7 @@ mod tests {
         let conn = Connection::open_in_memory().expect("in-memory conn");
         assert_eq!(user_version(&conn), 0);
 
-        migrate(&conn).expect("migrate");
+        migrate(&conn, Path::new(":memory:")).expect("migrate");
 
         assert_eq!(user_version(&conn), CURRENT_SCHEMA_VERSION);
         assert_eq!(count_schema_objects(&conn, "table", "log_entries"), 1);
@@ -1231,6 +1342,7 @@ mod tests {
             content: content.to_string(),
             source: LogSource::Process,
             output_kind: OutputKind::Combined,
+            silenced: false,
         }
     }
 
@@ -1268,6 +1380,7 @@ mod tests {
                 content: "first".into(),
                 source: LogSource::Process,
                 output_kind: OutputKind::Stdout,
+                silenced: false,
             },
             LogLine {
                 timestamp: 200,
@@ -1276,6 +1389,7 @@ mod tests {
                 content: "second".into(),
                 source: LogSource::Daemon,
                 output_kind: OutputKind::Combined,
+                silenced: false,
             },
             LogLine {
                 timestamp: 300,
@@ -1284,6 +1398,7 @@ mod tests {
                 content: "third".into(),
                 source: LogSource::Process,
                 output_kind: OutputKind::Stderr,
+                silenced: false,
             },
         ];
         storage.push_batch(batch).expect("push_batch");
@@ -1369,6 +1484,7 @@ mod tests {
             .read_numbered(&NumberedRead::Follow {
                 after: None,
                 limit: 2,
+                exclude_silenced: false,
             })
             .expect("follow");
 
@@ -1376,6 +1492,58 @@ mod tests {
         assert_eq!(numbers, vec![2, 3]);
         assert_eq!(page.count, 1);
         assert_eq!(row_count(&storage.conn), 4, "the concurrent row did commit");
+    }
+
+    /// A row another connection commits after the count must not move `scanned_to` past it. The
+    /// highest id is read in the same snapshot as the count and the lines, so the next read still
+    /// returns the row. Catches a `MAX(id)` read outside the transaction, which would advance the
+    /// cursor over a row nobody returned.
+    #[test]
+    fn a_filtered_follow_never_scans_past_a_row_committed_between_its_reads() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("logs.sqlite3");
+        let mut storage = SqliteLogStorage::open(&path).expect("open");
+        let mut hidden = line(100, "web", None, "hidden");
+        hidden.silenced = true;
+        storage
+            .push_batch(vec![line(100, "web", None, "shown"), hidden])
+            .expect("seed");
+
+        let writer = Connection::open(&path).expect("second connection");
+        storage.between_reads = Some(Box::new(move || {
+            writer
+                .execute(
+                    "INSERT INTO log_entries
+                        (timestamp_ms, process, group_name, source, output_kind, content)
+                     VALUES (100, 'web', NULL, 'process', 'combined', 'late')",
+                    (),
+                )
+                .expect("concurrent insert");
+        }));
+
+        let follow = |after| NumberedRead::Follow {
+            after,
+            limit: 10,
+            exclude_silenced: true,
+        };
+        let page = storage.read_numbered(&follow(None)).expect("follow");
+
+        let numbers: Vec<u64> = page.lines.iter().map(|l| l.number).collect();
+        assert_eq!(numbers, vec![1]);
+        assert_eq!(
+            page.scanned_to,
+            Some(2),
+            "the late row 3 stays out of the cursor"
+        );
+        assert_eq!(row_count(&storage.conn), 3, "the concurrent row did commit");
+
+        storage.between_reads = None;
+        let next = storage
+            .read_numbered(&follow(page.scanned_to))
+            .expect("next");
+        let numbers: Vec<u64> = next.lines.iter().map(|l| l.number).collect();
+        assert_eq!(numbers, vec![3]);
+        assert_eq!(next.scanned_to, None);
     }
 
     #[test]
@@ -1395,6 +1563,7 @@ mod tests {
                 after: Some(1),
                 before: None,
                 limit: 10,
+                exclude_silenced: false,
             })
             .expect("page");
 
@@ -2021,5 +2190,206 @@ mod tests {
         let meta = std::fs::metadata(&logs_dir).expect("metadata");
         let mode = meta.permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "expected 0o700, got {mode:o}");
+    }
+
+    /// The schema as the first build wrote it, with no `silenced` column. Written out here so a
+    /// change to the live DDL cannot quietly change what the migration tests start from.
+    const V1_DDL: &str = "CREATE TABLE log_entries (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             timestamp_ms INTEGER NOT NULL,
+             process TEXT NOT NULL,
+             group_name TEXT,
+             source TEXT NOT NULL,
+             output_kind TEXT NOT NULL,
+             content TEXT NOT NULL
+         );
+         CREATE INDEX log_entries_process_id_idx ON log_entries(process, id);
+         CREATE INDEX log_entries_time_id_idx ON log_entries(timestamp_ms, id);
+         CREATE INDEX log_entries_group_id_idx ON log_entries(group_name, id);
+         PRAGMA user_version = 1;";
+
+    /// Write a file the way the first build left it, holding one row.
+    fn write_v1_file(path: &Path) {
+        let conn = Connection::open(path).expect("open v1 file");
+        apply_pragmas(&conn).expect("pragmas");
+        conn.execute_batch(V1_DDL).expect("v1 schema");
+        conn.execute(
+            "INSERT INTO log_entries
+                (timestamp_ms, process, group_name, source, output_kind, content)
+             VALUES (1000, 'old', NULL, 'process', 'stdout', 'from the first build')",
+            (),
+        )
+        .expect("v1 row");
+    }
+
+    fn has_silenced(conn: &Connection) -> bool {
+        has_column(conn, "log_entries", "silenced").expect("read columns")
+    }
+
+    #[test]
+    fn a_version_1_file_gains_the_column_at_open_and_keeps_its_version_and_rows() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("logs.sqlite3");
+        write_v1_file(&path);
+
+        let storage = SqliteLogStorage::open(&path).expect("open");
+
+        assert!(has_silenced(&storage.conn));
+        assert_eq!(user_version(&storage.conn), 1);
+        let rows = storage.query(LogQuery::all()).expect("query");
+        assert_eq!(rows.logs.len(), 1);
+        assert_eq!(rows.logs[0].content, "from the first build");
+        assert!(!rows.logs[0].silenced);
+    }
+
+    #[test]
+    fn a_file_that_has_the_column_opens_again_and_a_fresh_file_gets_it() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("logs.sqlite3");
+
+        let first = SqliteLogStorage::open(&path).expect("fresh open");
+        assert!(has_silenced(&first.conn), "a fresh file gets the column");
+        assert_eq!(user_version(&first.conn), 1);
+        drop(first);
+
+        let second = SqliteLogStorage::open(&path).expect("reopen");
+        assert!(has_silenced(&second.conn));
+    }
+
+    #[test]
+    fn an_up_to_date_file_opens_while_another_connection_holds_the_write_lock() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("logs.sqlite3");
+        drop(SqliteLogStorage::open(&path).expect("first open"));
+
+        let holder = Connection::open(&path).expect("holder");
+        holder
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("hold the write lock");
+
+        let conn = Connection::open(&path).expect("second connection");
+        conn.busy_timeout(Duration::ZERO).expect("no wait");
+        migrate(&conn, &path).expect("an up-to-date file needs no write lock");
+    }
+
+    /// What an older build runs against its own columns, written as literals. Those builds name
+    /// their columns in every INSERT and SELECT, and delete by id in retention. The new table must
+    /// serve all of it, and store 0 for the column the INSERT does not name.
+    #[test]
+    fn statements_that_name_only_the_version_1_columns_still_work_on_the_new_table() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("logs.sqlite3");
+        write_v1_file(&path);
+        let storage = SqliteLogStorage::open(&path).expect("open");
+        let conn = &storage.conn;
+
+        conn.execute(
+            "INSERT INTO log_entries
+                (timestamp_ms, process, group_name, source, output_kind, content)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            (
+                2_000_i64,
+                "older",
+                Some("g"),
+                "process",
+                "stderr",
+                "written by the old build",
+            ),
+        )
+        .expect("a version 1 INSERT");
+
+        let (process, kind, content): (String, String, String) = conn
+            .query_row(
+                "SELECT timestamp_ms, process, group_name, source, output_kind, content
+                 FROM log_entries WHERE process = 'older' ORDER BY timestamp_ms ASC, id ASC",
+                (),
+                |row| Ok((row.get(1)?, row.get(4)?, row.get(5)?)),
+            )
+            .expect("a version 1 SELECT");
+        assert_eq!(
+            (process.as_str(), kind.as_str(), content.as_str()),
+            ("older", "stderr", "written by the old build")
+        );
+
+        let stored: i64 = conn
+            .query_row(
+                "SELECT silenced FROM log_entries WHERE process = 'older'",
+                (),
+                |row| row.get(0),
+            )
+            .expect("read the new column");
+        assert_eq!(stored, 0);
+
+        let deleted = conn
+            .execute(
+                "DELETE FROM log_entries
+                 WHERE id IN (SELECT id FROM log_entries WHERE process = ?1 ORDER BY id ASC LIMIT ?2)",
+                rusqlite::params!["older", 1_i64],
+            )
+            .expect("a version 1 retention delete");
+        assert_eq!(deleted, 1);
+    }
+
+    /// Two openers that both read a missing column must not both add it. The second would fail on
+    /// a duplicate column. The immediate transaction and the reread under it prevent that. The
+    /// rounds cannot prove a rarer interleaving is absent.
+    #[test]
+    fn two_openers_at_once_on_a_version_1_file_without_the_column_both_open() {
+        const OPENERS: usize = 6;
+        const ROUNDS: usize = 20;
+
+        let dir = tempdir().expect("tempdir");
+        for round in 0..ROUNDS {
+            let path = dir.path().join(format!("logs-{round}.sqlite3"));
+            write_v1_file(&path);
+
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(OPENERS));
+            let handles: Vec<_> = (0..OPENERS)
+                .map(|_| {
+                    let path = path.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        SqliteLogStorage::open(&path)
+                            .map(|s| (has_silenced(&s.conn), user_version(&s.conn)))
+                    })
+                })
+                .collect();
+
+            for handle in handles {
+                let (has, version) = handle
+                    .join()
+                    .expect("opener thread panicked")
+                    .unwrap_or_else(|e| panic!("round {round}: open failed: {e}"));
+                assert!(has, "round {round}");
+                assert_eq!(version, 1, "round {round}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_write_lock_held_past_the_timeout_fails_naming_the_database_and_what_to_do() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("logs.sqlite3");
+        write_v1_file(&path);
+
+        let holder = Connection::open(&path).expect("holder");
+        holder
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("hold the write lock");
+
+        let conn = Connection::open(&path).expect("second connection");
+        conn.busy_timeout(Duration::from_millis(50))
+            .expect("short wait");
+        let err = migrate(&conn, &path).expect_err("the lock is held");
+
+        let message = err.to_string();
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(
+            message.contains("another zaz process may hold it"),
+            "{message}"
+        );
+        let hint = crate::DaemonError::from(err).hint().expect("a hint");
+        assert!(hint.contains("wait for the other zaz process"), "{hint}");
     }
 }

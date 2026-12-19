@@ -1057,6 +1057,7 @@ async fn run_tasks(config_path: &Path) -> Result<()> {
         Ok(success) => success,
         Err(signal) => {
             tracing::info!(%signal, "received shutdown signal");
+            engine.mark_interrupted();
             task_groups.terminate();
 
             if tokio::time::timeout(TERMINATE_GRACE, engine.wait_for_tasks())

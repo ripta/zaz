@@ -323,10 +323,18 @@ request has two forms, chosen by its `form` field:
   the lines nearest `before`. Otherwise it holds the lines nearest
   `after`.
 
+Both forms take an optional `exclude_silenced`. When it is `true`, the
+reply leaves out every line that `silence` marked, and every count in the
+reply covers only the lines that stay. `limit` then returns up to `limit`
+unmarked lines. Unset, the field is not sent, and marked lines come back
+with their `silenced` mark.
+
 Each line in a reply carries a `number` beside the line's own fields. A
 number increases in the order lines are stored, so a client resumes after
 the last number it holds. A gap in the numbers of an all-process `follow`
-read marks a line the store evicted.
+read marks a line the store evicted. With `exclude_silenced`, a gap also
+marks the silenced lines the reply left out, so a gap alone does not mean
+an eviction.
 
 A reply also carries:
 
@@ -340,7 +348,13 @@ A reply also carries:
   because more than `limit` were new. They are the oldest of the new lines.
   With no `after`, it counts every row before the lines returned.
 - `rows_before`, in a `page` reply, counts the rows the same store holds
-  before the page, for the same process filter.
+  before the page, for the same process filter. With `exclude_silenced`,
+  it counts only unmarked rows.
+- `scanned_to`, in a `follow` reply to a read with `exclude_silenced`, is
+  the highest number the daemon scanned when that is past the last line
+  returned. A client moves its position there, so the next read does not
+  scan the silenced lines again. Absent, the position is the last line
+  returned.
 - `dropped` counts the lines the store dropped since the token was made,
   past the cap on lines waiting for SQLite, past the log memory limit in
   bytes, or because SQLite rejected them on their own.
