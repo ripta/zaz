@@ -94,13 +94,18 @@ impl SilencedRuns {
 
 /// Print a failed run's silenced lines under a header that names the task and its group.
 ///
-/// A closed stdout, such as `zaz task | head`, drops the output.
+/// A run that held no lines and dropped none prints nothing, since a header with no lines under it
+/// says nothing. A closed stdout, such as `zaz task | head`, drops the output.
 pub(crate) fn write_failed_run(
     out: &mut impl std::io::Write,
     group: &str,
     task: &str,
     run: &HeldRun,
 ) {
+    if run.lines.is_empty() && run.dropped == 0 {
+        return;
+    }
+
     let dropped = match run.dropped {
         0 => String::new(),
         1 => ", the oldest line was dropped".to_string(),
@@ -199,6 +204,30 @@ mod tests {
         assert_eq!(
             text,
             "--- task 't' in group 'g' failed. Its silenced output follows, the oldest 12 lines were dropped ---\n[t] kept\n"
+        );
+    }
+
+    #[test]
+    fn a_run_that_silenced_nothing_prints_no_header() {
+        let mut out = Vec::new();
+        write_failed_run(&mut out, "g", "t", &HeldRun::default());
+
+        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    }
+
+    #[test]
+    fn a_run_that_dropped_every_line_still_prints_its_header() {
+        let run = HeldRun {
+            dropped: 3,
+            ..HeldRun::default()
+        };
+
+        let mut out = Vec::new();
+        write_failed_run(&mut out, "g", "t", &run);
+
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "--- task 't' in group 'g' failed. Its silenced output follows, the oldest 3 lines were dropped ---\n"
         );
     }
 }
