@@ -30,7 +30,7 @@ written to stderr or to `--log-file`. Never redirect stdout when invoking
 |------|------|---------|
 | `zaz_status` | (none) | Daemon state, all groups and processes (pid, exit code, duration), with when each last started and finished. See [Freshness](#freshness). |
 | `zaz_list_groups` | (none) | Slim group listing: name, status, task and service counts. |
-| `zaz_logs` | `name?`, `offset?`, `limit?`, `search?` | Paginated log lines for one process, or `*` for all. |
+| `zaz_logs` | `name?`, `offset?`, `limit?`, `search?` | Paginated log lines for one process, or `*` for all. Includes silenced lines, marked by `silenced`. |
 | `zaz_env` | `project?`, `group?` | Environment variable names the running config loaded, and the source of each. Never values. |
 | `zaz_config` | (none) | Parsed config: settings, variables, groups, tasks, services. |
 | `zaz_restart_group` | `name` | Restart every process in one group. |
@@ -108,6 +108,12 @@ in-memory buffer at the moment of the request. The request shape
 identical across both modes. See
 [user-configuration.md#log_storage](user-configuration.md#log_storage)
 for backend selection and the retention contract.
+
+Each entry reports `silenced` beside `output_kind`. It is true when the
+process's `silence` setting hides the line from displays. `zaz_logs` still
+returns silenced lines, and its counts include them. A `silenced` of false can
+also mean unknown, because a daemon that predates the mark reports false for
+every line.
 
 ## Client configuration
 

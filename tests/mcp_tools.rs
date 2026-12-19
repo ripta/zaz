@@ -228,6 +228,58 @@ fn mcp_zaz_logs_returns_paginated_envelope() {
     assert_eq!(report.name, "*", "default name should resolve to wildcard");
 }
 
+/// A silenced task's stdout line is returned marked, and its unsilenced stderr line is not.
+/// The assertion reads the raw JSON, so a field missing from the output schema fails it. It
+/// cannot prove how a daemon that predates the mark answers.
+#[test]
+fn mcp_zaz_logs_reports_silenced_lines() {
+    let temp = TempDir::new().unwrap();
+    let config = temp.path().join("zaz.toml");
+    std::fs::write(
+        &config,
+        r#"
+[[group]]
+name = "g"
+patterns = []
+
+[[group.task]]
+name = "hush"
+command = "sh -c 'echo quiet-$((1+1)); echo loud-$((2+2)) >&2'"
+silence = "stdout"
+"#,
+    )
+    .unwrap();
+    let socket = unique_socket_path(&temp, "mcp-silenced");
+    let _guard = StartedDaemon::launch(temp.path(), &config, &socket);
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let entries = loop {
+        let response = call_tool(&socket, temp.path(), "zaz_logs", json!({"name": "hush"}));
+        assert_not_error(&response);
+        let entries = structured_content(&response)["entries"]
+            .as_array()
+            .unwrap_or_else(|| panic!("entries is not an array: {response}"))
+            .clone();
+        let has = |text: &str| entries.iter().any(|e| e["content"] == text);
+        if has("quiet-2") && has("loud-4") {
+            break entries;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "both lines were never stored: {entries:?}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    };
+
+    let find = |text: &str| entries.iter().find(|e| e["content"] == text).unwrap();
+    let quiet = find("quiet-2");
+    assert_eq!(quiet["output_kind"], "stdout");
+    assert_eq!(quiet["silenced"], json!(true), "{quiet}");
+    let loud = find("loud-4");
+    assert_eq!(loud["output_kind"], "stderr");
+    assert_eq!(loud["silenced"], json!(false), "{loud}");
+}
+
 #[test]
 fn mcp_zaz_config_returns_parsed_config() {
     let temp = TempDir::new().unwrap();

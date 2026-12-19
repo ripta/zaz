@@ -107,7 +107,7 @@ impl ZazMcpServer {
     #[tool(
         name = "zaz_logs",
         annotations(read_only_hint = true),
-        description = "Read captured log output for a process. `name` is the process name (e.g. \"server\"); use \"*\" or omit to query across all processes. Supports pagination (`offset`, `limit`) and case-insensitive substring search. Against a workspace supervisor, set `project` to select the member; a query is always scoped to one member."
+        description = "Read captured log output for a process. `name` is the process name (e.g. \"server\"); use \"*\" or omit to query across all processes. Supports pagination (`offset`, `limit`) and case-insensitive substring search. Lines hidden by a process's `silence` setting are included, and each entry's `silenced` field marks them. A `silenced` of false can also mean unknown, because a daemon that predates the mark reports false for every line. Against a workspace supervisor, set `project` to select the member; a query is always scoped to one member."
     )]
     async fn zaz_logs(
         &self,

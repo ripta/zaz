@@ -414,6 +414,11 @@ pub struct LogEntry {
     pub source: LogSourceReport,
     /// Stream the line came from when the source is a process.
     pub output_kind: OutputKindReport,
+    /// True when the process's `silence` setting hides this line from displays. The line is
+    /// still returned here. False can also mean unknown, because a daemon that predates the
+    /// mark reports false for every line.
+    #[serde(default)]
+    pub silenced: bool,
     /// The log content.
     pub content: String,
 }
@@ -847,6 +852,7 @@ impl From<&LogLine> for LogEntry {
             group: line.group.clone(),
             source: line.source.into(),
             output_kind: line.output_kind.into(),
+            silenced: line.silenced,
             content: line.content.clone(),
         }
     }
@@ -1395,6 +1401,15 @@ mod tests {
         assert!(matches!(entry.source, LogSourceReport::Process));
         assert!(matches!(entry.output_kind, OutputKindReport::Stderr));
         assert_eq!(entry.content, "boom");
+        assert!(!entry.silenced);
+
+        let hidden = LogEntry::from(&LogLine::stdout("server", "quiet").with_silenced(true));
+        assert!(hidden.silenced);
+        assert!(matches!(hidden.output_kind, OutputKindReport::Stdout));
+        let value = serde_json::to_value(&hidden).unwrap();
+        assert_eq!(value["silenced"], serde_json::json!(true));
+        let shown = serde_json::to_value(&entry).unwrap();
+        assert_eq!(shown["silenced"], serde_json::json!(false));
     }
 
     #[test]
