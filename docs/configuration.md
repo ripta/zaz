@@ -295,6 +295,17 @@ services start. The same holds while the daemon first starts its services. The
 reload does not poll the services of the other groups during the wait. An exit
 there is noticed once the reload returns.
 
+A rebuilt group obeys `depends_on` like a group at startup. It waits until
+every group it lists is `Ready`, and starts when the last of them is. It is
+skipped when one of them has failed or been skipped, and so is every group
+waiting behind it. A group the reload leaves alone keeps waiting through the
+reload, and starts once its dependency is `Ready`, including a dependency the
+reload rebuilt. A rebuilt group that was waiting does not restart the groups
+behind it that are already `Ready`. The exception is a group that a reload or
+an environment refresh rebuilt while a file change matching its `patterns` was
+waiting for that refresh. When it starts, it runs its `on_change_only` tasks,
+and the groups behind it that are `Ready` restart, as the file change asks.
+
 Every hook is best-effort and never blocks the lifecycle step it belongs
 to. A nonzero exit is reported and the start or stop proceeds anyway.
 
@@ -368,7 +379,8 @@ waiting behind it `Skipped`.
 
 Only a group's first transition to `Ready` is gated. A group that has
 already reached it keeps it while a crashed service respawns and checks
-again, the same way it stays `Ready` through a restart backoff.
+again, the same way it stays `Ready` through a restart backoff. A group that
+fails or is skipped loses that, so its next run is gated again.
 
 The service's own log names the check once per window, then carries either
 the pass or the give-up. The give-up line quotes the last failing probe's
@@ -602,7 +614,8 @@ For direnv, stderr is how a blocked `.envrc` is reported. The error carries dire
 
 zaz watches every `env_file` and every path in `env_watch`. A change re-evaluates the affected sources and everything
 below them, then rebuilds only the groups whose environment changed. It does not re-read `zaz.toml`. Run `zaz reload`
-for that. A group whose `patterns` also matched the same save runs once, after the new environment is applied.
+for that. A group whose `patterns` also matched the same save runs once, after the new environment is applied. A
+rebuilt group waits on its `depends_on` groups the way it does after a reload.
 
 ```toml
 [settings]
