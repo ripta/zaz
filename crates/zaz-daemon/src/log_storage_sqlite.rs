@@ -1012,8 +1012,10 @@ fn apply_pragmas(conn: &Connection) -> Result<(), LogStorageError> {
 /// daemons and older `zaz task` runs keep using a file this build opened. A later migration that
 /// rebuilds the table must carry every such column with it.
 ///
-/// A newer or up-to-date file is never written to. Otherwise each step runs in one immediate
-/// transaction that rereads what it is about to change under the write lock. Another opener may
+/// This function writes nothing to a newer or up-to-date file. The pragmas applied before it may
+/// still switch a file that is not in WAL mode.
+///
+/// Each step that does write runs in one immediate transaction that rereads what it is about to change under the write lock. Another opener may
 /// have done the work between the first read and the lock. A wait for that lock that outlasts the
 /// busy timeout fails with an error that names `path`.
 fn migrate(conn: &Connection, path: &Path) -> Result<(), LogStorageError> {

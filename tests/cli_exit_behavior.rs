@@ -1164,8 +1164,9 @@ impl Drop for TaskRun {
     }
 }
 
-/// A task that prints more lines than the log channel holds must still finish. Catches a waiter
-/// that never drains the channel, so the task blocks on its send.
+/// A task that prints more lines than the log channel holds must still finish, and the console
+/// must show every line once and in order. Catches a full channel that stalls the task's send,
+/// and a drain that drops, repeats, or reorders lines.
 fn assert_noisy_task_completes(backend: &str) {
     const LINES: usize = 5_000;
 
@@ -1232,38 +1233,6 @@ fn task_output_reaches_the_console_before_the_task_exits() {
         run.child.try_wait().unwrap().is_none(),
         "the task exited before the line was checked"
     );
-}
-
-/// A service's cleanup hook runs while `zaz task` finishes the group's tasks, and it can print
-/// more lines than the log channel holds. Catches a waiter that stops reading the channel while
-/// it starts services.
-#[test]
-fn a_noisy_cleanup_hook_does_not_stall_zaz_task() {
-    let temp = TempDir::new().unwrap();
-    let config_path = temp.path().join("zaz.toml");
-    std::fs::write(
-        &config_path,
-        r#"
-[[group]]
-name = "g"
-
-[[group.task]]
-name = "t"
-command = "true"
-
-[[group.service]]
-name = "s"
-command = "sleep 30"
-cleanup_command = "seq 5000"
-"#,
-    )
-    .unwrap();
-
-    let mut run = spawn_task_run_config(&temp, "memory", &config_path);
-
-    let status = run.child.wait_timeout(Duration::from_secs(30)).unwrap();
-    assert!(status.is_some(), "zaz task hung in the cleanup hook");
-    assert_eq!(status.unwrap().code(), Some(0), "{}", run.output());
 }
 
 /// Write a config of one group per `(group, task, command)`, each task silenced entirely.

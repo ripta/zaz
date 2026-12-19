@@ -724,8 +724,8 @@ lines. A running task keeps the value it started with.
 A task under `zaz task` that fails prints its silenced lines after it exits,
 under a header naming the task and its group. The lines are the newest ones that
 fit under [`hot_memory_limit`](user-configuration.md#log_storage), and the
-header says how many older lines were dropped. A task that passes, or one stopped because `zaz task` received a
-signal, prints none of its silenced lines.
+header says how many older lines were dropped. A task that passes, or one stopped
+because `zaz task` received a signal, prints none of its silenced lines.
 
 With `backend = "sqlite"`, the silenced lines of a passing `zaz task` run stay
 in the log store. Read them with a paginated read, one that sets `offset`,

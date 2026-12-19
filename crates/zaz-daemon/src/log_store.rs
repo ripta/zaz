@@ -954,11 +954,13 @@ impl LogStore {
 /// One process's hot buffer, with a running count of the lines that are not silenced.
 ///
 /// The buffer is still ordered by number, but `partition_point` positions no longer equal counts
-/// of unmarked lines, because marked lines sit among them. Reads that leave marked lines out need
-/// the count of unmarked lines in a range, and they must not scan the range to get it, since they
-/// run under the lock that ingest waits on. Each line therefore
-/// records how many unmarked lines the buffer has taken in up to and including it. Evicting from
-/// the front keeps the other lines' counts valid.
+/// of unmarked lines, because marked lines sit among them.
+///
+/// Reads that leave marked lines out need the count of unmarked lines in a range. They must not
+/// scan the range to get it, since they run under the lock that ingest waits on.
+///
+/// Each line therefore records how many unmarked lines the buffer has taken in up to and
+/// including it. Evicting from the front keeps the other lines' counts valid.
 #[derive(Default)]
 struct ProcessBuffer {
     lines: VecDeque<NumberedLine>,

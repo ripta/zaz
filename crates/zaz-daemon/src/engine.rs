@@ -2509,8 +2509,9 @@ impl Engine {
 
     /// Print or drop the silenced lines a task run held, now that its completion arrived.
     ///
-    /// The task sends its completion after its last line, so draining the log first brings the
-    /// run's whole output into its buffer. A failed run prints. A run that passed, or that
+    /// The task's sender puts each silenced line into the run's buffer as it sends the line. The
+    /// drain comes first so that the run's unmarked lines reach the console before the failure
+    /// block does. A failed run prints. A run that passed, or that
     /// `zaz task` stopped with a signal of its own, drops its lines.
     fn settle_silenced_run(&mut self, completion: &TaskCompletion) {
         let Some(held) = self.silenced_runs.clone() else {
@@ -2959,8 +2960,8 @@ impl Engine {
     /// A task's lines wake the waiter, which drains them to the log store as they arrive. That
     /// is how output reaches the console while the task runs. A full channel is drained by its
     /// sender, so the wait cannot stall on one. Lines from senders that do not wake the waiter,
-    /// such as a service hook, drain on the 50 ms tick, or when the channel fills while the
-    /// engine is inside a completion's processing.
+    /// such as a service hook, drain on the 50 ms tick, or sooner when their own sender finds the
+    /// channel full.
     ///
     /// Dropping the future loses no queued line, since the channel keeps them, and the wake is a
     /// stored permit. A completion already taken from the queue is lost with it when the drop
