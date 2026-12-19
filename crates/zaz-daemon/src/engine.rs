@@ -8396,22 +8396,29 @@ stop_timeout = "{timeout}"
         assert_eq!(out, b"[p] line\n");
     }
 
-    /// A stop hook that prints more than the log channel holds must not stall the
-    /// shutdown. Catches a shutdown that awaits the stop with nothing reading the channel, so the
-    /// hook blocks on its output until the stop timeout kills the service, and the tail is lost.
+    /// A stop hook that prints more than the log channel holds must not stall the shutdown.
+    /// Catches a shutdown that awaits the stop with nothing reading the channel, so the hook
+    /// blocks on its output until the stop timeout kills the service.
+    ///
+    /// The hook holds its kill until the test has seen more lines in the store than the channel
+    /// holds, so the check does not depend on how much of the hook's tail a shutdown waits for.
+    /// The test reads the store without draining it. Only a sender that drains a full channel can
+    /// push the count past the channel's size.
     #[tokio::test]
     async fn test_a_noisy_stop_command_does_not_stall_shutdown() {
         use tempfile::TempDir;
 
         let temp_dir = TempDir::new().unwrap();
         let paths = hook_paths(temp_dir.path());
+        let proceed = temp_dir.path().join("proceed");
 
         write_stop_hook_config(
             &paths,
             "20s",
             true,
             &format!(
-                r#"stop_command = "seq 5000; kill -KILL $(cat '{}')""#,
+                r#"stop_command = "seq 5000; while [ ! -e '{}' ]; do sleep 0.02; done; kill -KILL $(cat '{}')""#,
+                proceed.display(),
                 paths.pid.display()
             ),
         );
@@ -8421,10 +8428,42 @@ stop_timeout = "{timeout}"
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
 
+        let store = engine.log_handle();
+        let printed = || {
+            store
+                .get("hooked", Some(300_000))
+                .unwrap()
+                .iter()
+                .filter(|line| line.content.parse::<u32>().is_ok())
+                .count()
+        };
+
+        let watcher = async {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while printed() <= 1024 {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            std::fs::write(&proceed, "").unwrap();
+            true
+        };
+
         let started = Instant::now();
-        let result = tokio::time::timeout(Duration::from_secs(10), engine.shutdown()).await;
+        let (result, passed_the_channel) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(10), engine.shutdown()),
+            watcher
+        );
         let elapsed = started.elapsed();
 
+        assert!(
+            passed_the_channel,
+            "only {} of the hook's lines were stored while shutdown ran, and the channel holds 1024",
+            printed()
+        );
         assert!(
             result.is_ok(),
             "shutdown stalled behind the stop hook's output"
@@ -8436,18 +8475,6 @@ stop_timeout = "{timeout}"
         assert!(
             read_trace(&paths.trace).len() == 1,
             "the service never started"
-        );
-
-        engine.process_incoming_logs().unwrap();
-        let printed = engine
-            .get_logs("hooked", Some(300_000))
-            .unwrap()
-            .iter()
-            .filter(|line| line.content.parse::<u32>().is_ok())
-            .count();
-        assert!(
-            printed > 1024,
-            "only {printed} of the hook's lines were logged, and the channel holds 1024"
         );
     }
 
