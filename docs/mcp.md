@@ -99,11 +99,12 @@ When the daemon refuses an operation — unknown group name, parse error on
 reload, and so on — its error message is returned verbatim so the agent can
 surface it to the user without paraphrase.
 
-`zaz_logs` consumes persistent history when the daemon runs with the
-SQLite backend (`backend = "sqlite"` in user config), so pre-restart
-lines remain queryable after the daemon has been restarted. Under the
-default `memory` backend the same call serves whatever is in the
-in-memory buffer at the moment of the request. The request shape
+A `zaz_logs` call that sets `offset`, `limit`, or `search` reads persistent
+history when the daemon runs with the SQLite backend (`backend = "sqlite"` in
+user config), so pre-restart lines remain queryable after the daemon has been
+restarted. A call that sets none of them reads the in-memory buffer only. Under
+the default `memory` backend every call serves whatever is in the in-memory
+buffer at the moment of the request. The request shape
 (`name`, `offset`, `limit`, `search`) and the response fields are
 identical across both modes. See
 [user-configuration.md#log_storage](user-configuration.md#log_storage)
@@ -113,7 +114,8 @@ Each entry reports `silenced` beside `output_kind`. It is true when the
 process's `silence` setting hides the line from displays. `zaz_logs` still
 returns silenced lines, and its counts include them. A `silenced` of false can
 also mean unknown, because a daemon that predates the mark reports false for
-every line.
+every line. Lines stored before the upgrade, or written by an older build, also
+report false.
 
 ## Client configuration
 

@@ -103,7 +103,11 @@ ignore = ["**/*_test.go"]
 ### Multiple blocks with the same patterns
 
 modd allows several blocks to share patterns. zaz requires uniquely
-named groups, so combine them or split them with `depends_on`:
+named groups, so combine them or split them with `depends_on`. Combining
+changes the behavior. modd runs the blocks' `prep:` lines in order and stops at
+the first failure. A group's tasks run in parallel, and a failed task does not
+stop the others. Use the `depends_on` form below to keep modd's order and its
+stop on failure.
 
 ```text
 # modd
@@ -118,7 +122,7 @@ named groups, so combine them or split them with `depends_on`:
 ```
 
 ```toml
-# zaz, single group
+# zaz, single group: the two tasks run in parallel
 [[group]]
 name = "go"
 patterns = ["**/*.go"]
@@ -157,8 +161,9 @@ depends_on = ["go-test"]
 ## Tasks (`prep`)
 
 `prep:` becomes `[[group.task]]`. Multiple `prep:` lines run sequentially
-in modd; multiple `[[group.task]]` entries run sequentially in zaz, and
-fail-fast in both. Two flags need translation:
+and stop at the first failure in modd. In zaz, a group's tasks run in parallel,
+and a failure does not stop the others. Put a task that must wait for another
+in its own group, with `depends_on`. Two flags need translation:
 
 | modd flag | zaz field |
 |-----------|-----------|
@@ -189,9 +194,11 @@ patterns = ["**/*.go"]
 ```
 
 `silence` accepts a finer split than modd's binary `+silent`: `"stdout"`
-and `"stderr"` suppress one stream while letting the other through.
-Suppressed output is still captured for the API and log file; the
-filtering is at the TUI render layer.
+and `"stderr"` hide one stream and show the other. Silenced output is hidden
+from the TUI and the console. It stays in the log store, and the API returns
+it. `zaz task` prints a failing task's silenced lines after it exits. It keeps
+a passing task's only with `backend = "sqlite"`, for a paginated read from a
+daemon on the same config. See [`Silence`](../configuration.md#silence).
 
 ## Services
 
@@ -594,9 +601,10 @@ working_dir = "./ui"
    them. modd encourages anonymous blocks; zaz requires explicit names
    and benefits from descriptive ones.
 2. Convert one block at a time and run `zaz check` between conversions.
-3. When two modd blocks share a pattern, prefer combining them into one
-   zaz group. Reach for `depends_on` only when the ordering is between
-   distinct concerns.
+3. When two modd blocks share a pattern, combine them into one zaz group
+   only if their tasks may run in parallel and a failure may leave the others
+   running. Use `depends_on` between groups when one task must wait for
+   another, or must not run after another fails.
 4. After conversion, re-read [Behavioral differences](#behavioral-differences)
    with the converted config in hand. The defaults that change silently
    (`signal`, PTY, ignore list) are easy to miss.
