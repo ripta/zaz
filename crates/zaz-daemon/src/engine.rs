@@ -4823,13 +4823,7 @@ impl Engine {
                     );
 
                     // No tasks - signal services directly (without cascade, we handle it below)
-                    if let Err(e) = self.signal_group_services_no_cascade(&dependent).await {
-                        tracing::error!(
-                            group = %dependent,
-                            error = %e,
-                            "failed to cascade service restart"
-                        );
-                    }
+                    self.signal_group_services_no_cascade(&dependent).await;
 
                     // Recursively cascade to further dependents
                     Box::pin(self.cascade_service_restart(&dependent, stopping)).await?;
@@ -4882,12 +4876,10 @@ impl Engine {
 
     /// Signal all services in a group to restart (without cascading).
     ///
-    /// This is a low-level method used internally by cascade_service_restart.
-    /// For most cases, use `restart_group_services` which also triggers the cascade.
-    async fn signal_group_services_no_cascade(
-        &mut self,
-        group_name: &str,
-    ) -> Result<(), DaemonError> {
+    /// This is a low-level method used internally by cascade_service_restart. Every running
+    /// service is attempted. A signal that fails is logged with the service's name and does not
+    /// keep the later services of the group from being signalled.
+    async fn signal_group_services_no_cascade(&mut self, group_name: &str) {
         let config_dir = self
             .config_path
             .parent()
@@ -4899,22 +4891,33 @@ impl Engine {
         let expander = zaz_vars::Expander::new(&var_context);
         let log_tx = self.log_store.sender();
 
-        if let Some(group) = self.groups.get_mut(group_name) {
-            for service in &mut group.services {
-                if service.is_running() {
-                    stop_service(
-                        service,
-                        group_name,
-                        StopFallback::Restart,
-                        &expander,
-                        &log_tx,
-                    )
-                    .await
-                    .map_err(DaemonError::Process)?;
-                }
+        let Some(group) = self.groups.get_mut(group_name) else {
+            return;
+        };
+
+        for service in &mut group.services {
+            if !service.is_running() {
+                continue;
+            }
+
+            let stopped = stop_service(
+                service,
+                group_name,
+                StopFallback::Restart,
+                &expander,
+                &log_tx,
+            )
+            .await;
+
+            if let Err(e) = stopped {
+                tracing::error!(
+                    service = %service.name(),
+                    group = %group_name,
+                    error = %e,
+                    "failed to signal the service to restart"
+                );
             }
         }
-        Ok(())
     }
 
     /// Update the internal state from group states, and publish it.
@@ -14690,6 +14693,44 @@ no_pty = true
 
         assert!(engine.groups["m"].services[0].has_stop_deadline());
         assert!(!engine.groups["s"].services[0].has_stop_deadline());
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A signal that fails for one service does not stop the rest of its group from being
+    /// signalled. The first service moves itself out of its own process group, so the signal to
+    /// that group finds nothing. Catches a loop that returns on the first failed signal.
+    #[tokio::test]
+    async fn a_failed_signal_to_one_service_does_not_skip_the_rest_of_its_group() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let moved = temp_dir.path().join("moved");
+        let leave = format!(
+            "exec perl -MPOSIX -e 'setpgid(0, getpgrp(getppid())) or die; open(F, \">{}\"); close(F); sleep 5'",
+            moved.display()
+        );
+        let mut engine = create_test_engine(vec![group_of(
+            "g",
+            &[],
+            vec![svc("bad", &leave), svc("good", "sleep 30")],
+        )]);
+        engine.startup().await.unwrap();
+        for _ in 0..400 {
+            if moved.exists() {
+                break;
+            }
+
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(moved.exists(), "the first service never left its group");
+
+        engine.signal_group_services_no_cascade("g").await;
+
+        assert!(
+            engine.groups["g"].services[1].has_stop_deadline(),
+            "the second service was never signalled"
+        );
 
         engine.shutdown().await.unwrap();
     }
