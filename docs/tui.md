@@ -61,6 +61,103 @@ nothing shows `Connecting...` indefinitely, paired with the red `○`. Run
 
 Narrow or short terminals collapse the bar to the state text alone.
 
+## Log views
+
+Each log view reads the daemon's log by line number. The daemon numbers every
+line in the order it stores them (see [cli.md](cli.md#reads-by-number)), and
+the TUI finds a line by its number, never by how many lines come before it.
+A daemon that predates reads by number is the exception. See
+[Reduced mode against an older daemon](#reduced-mode-against-an-older-daemon).
+
+The title of a log view reads `Logs (a-b/N)`: the position of the first and
+last row shown, out of the rows the TUI counts. The daemon gives the TUI its
+count when the TUI first reads the log, after a gap, and with every page read
+that ends where the lines held begin. Between those reads the TUI adds the
+lines it receives. While the view follows, lines the daemon drops to stay
+within its retention leave the total higher than the daemon's, until the next
+such read. Leaving follow mode makes that read. A count that is off never
+changes which lines show.
+
+- **Follow mode** reads the newest lines after the last one received, up to
+  10,000 lines each poll, one follow read a poll. A service that prints more than
+  that between two polls leaves a gap. The all-process view then restarts at
+  the first line after the gap, and the lines before it come from pages.
+  Panes of quiet processes keep the lines they held.
+- **Scrolling** fetches pages of 200 lines by number, for the all-process view
+  and for each pane alike. A line that has not arrived yet shows as
+  `Loading...`. A pane fetches the lines a gap left out when scrolled to them.
+- **A log read that fails** keeps the lines on screen and shows the error at the
+  bottom of the log view. The error stays until a read succeeds, and the view
+  then resumes following. A page that fails, or is lost to a dropped
+  connection, shows its error in the scrolled view, and is tried again when
+  the view moves or after two seconds. This is
+  what the SQLite backend's [degraded mode](user-configuration.md#degraded-mode)
+  looks like in the TUI.
+- **Dropped lines** show in the status bar, in both styles, as `N log lines
+  dropped`. The daemon counts the lines it dropped since its log store started,
+  because SQLite refused them: lines past the cap on lines waiting for SQLite,
+  and lines SQLite rejected on their own. The TUI shows the count while it is
+  not zero, so a follow that sees no gap and no error is not read as having
+  missed nothing. A restarted daemon starts its own count.
+- **A restarted daemon** starts its numbering over. The TUI drops the lines it
+  held, its pages, its scroll position, its dropped-line count, and any clear, and follows the new
+  numbering from the newest lines.
+
+### Reduced mode against an older daemon
+
+Quitting the TUI leaves the daemon running, and autostart reuses it, so a TUI
+that was upgraded can meet a daemon that was not. Such a daemon cannot read by
+number. On each connection the TUI sends the numbered read first. A daemon that
+does not know the request answers with an unknown-request error, and the TUI
+reads in reduced mode for the rest of that connection. Any other error is shown
+as a failed read, as above, and the next poll asks by number again.
+
+In reduced mode the log views read as they did before reads by number:
+
+- **Follow mode** reads the row count and then the last 500 rows by offset, from
+  the same store, so each poll makes two reads. This differs from the one follow
+  read a poll of the numbered mode. Offset pages and the tail come from one
+  order, so they line up. The TUI shows the rows that are newer than the
+  newest timestamp it has seen.
+- **Scrolling** fetches pages of 200 lines by offset. A page that fails shows its
+  error in the scrolled view, and is tried again after two seconds. A failed
+  read of the tail shows its error at the bottom of the log view, until a read
+  succeeds.
+
+The TUI shows a notice once on each connection that reads in reduced mode, as
+an error in the status bar. A reconnect to the same older daemon shows it
+again. The notice expires after a few seconds. While reduced mode holds, the
+status bar of both styles also shows `reduced log mode: older daemon`, beside
+the dropped-line count, so a follow that shows no error is not read as one that
+missed nothing. The marker goes when the mode changes. The status bar cuts a
+long line short, so the full text of the notice is here:
+
+> The log view can miss log lines, because the running daemon is older than this
+> zaz. Run `zaz stop`, then `zaz start`, to replace it. That stops the running
+> services. See "Reduced mode against an older daemon" in docs/tui.md. The
+> reduced mode can miss a line with the same timestamp as the newest one shown,
+> a line that reaches the store after a later-stamped one, and a burst of more
+> than 500 lines between two polls. A SQLite write failure leaves the view still,
+> with no error. A cleared view shows no new lines once retention holds the
+> count flat.
+
+What reduced mode can miss:
+
+- A line stamped with the same millisecond as the newest line already shown.
+- A line that reaches the store after a line stamped later than it.
+- Lines past 500 that arrive between two polls.
+- A SQLite write failure. The older daemon never stores the line and answers
+  without an error, so the view stays still. A read that fails shows its error.
+- New lines in a cleared view, once the daemon's retention holds the row count
+  flat.
+
+`zaz stop`, then `zaz start`, replaces the daemon with this version. It stops the
+services the daemon runs.
+
+A reconnect that changes the mode, to a daemon that reads by number or to one
+that does not, drops the lines held, the pages, the scroll position, and any
+clear, as a restarted daemon does.
+
 ## Keyboard shortcuts
 
 Style-specific bindings are marked **Full** or **Multi-Pane**; rows without
@@ -96,14 +193,16 @@ Manual scrolling disables follow mode for the affected logs / pane until
 |-----|--------|
 | `r` | Restart the selected group, task, or service |
 | `R` | Restart all groups |
-| `c` | Clear the focused logs / pane (client-local view cutoff; daemon retains the full log) |
+| `c` | Clear the focused logs / pane (client-local view cutoff at the newest line received; daemon retains the full log) |
 | `F` | Toggle follow mode for the focused logs / pane |
 | `t` | Toggle between compact and full timestamps |
 
 `R` is `Shift+r`; the lowercase `r` only restarts the current selection.
 Clearing logs is a per-client view cutoff per phase 7 / phase 12 — the
 daemon's stored log is unchanged, and switching processes or relaunching
-the TUI shows previously cleared lines again.
+the TUI shows previously cleared lines again. The cutoff is a line number, so
+a cleared view stays cleared when the daemon drops old lines or a burst
+restarts the view, and it shows every line that arrives after the clear.
 
 ### Search and filter
 

@@ -120,6 +120,10 @@ pub enum LogStorageError {
     /// Retention sweep failed.
     #[error("failed to enforce log retention: {0}")]
     Retention(String),
+
+    /// Lines wait for SQLite to accept them, so a read by number would miss them.
+    #[error("{pending} log lines are waiting for SQLite to accept writes: {cause}")]
+    Backlog { pending: usize, cause: String },
 }
 
 impl DaemonError {

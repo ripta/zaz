@@ -3066,6 +3066,7 @@ dependencies = [
 name = "zaz-daemon"
 version = "2026.7.1"
 dependencies = [
+ "getrandom",
  "indexmap",
  "notify-rust",
  "rusqlite",

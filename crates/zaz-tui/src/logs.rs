@@ -8,7 +8,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::LazyLock;
 use std::time::Instant;
 
-use crate::daemon::{LogLine, LogSource};
+use crate::daemon::{LogLine, LogSource, NumberedLogLine, PageKey, ReadMode};
+use crate::numbered::{Incoming, NumberedLogs, NumberedView, RETRY_AFTER};
 
 /// Regex to match ANSI escape sequences that are NOT color/style codes.
 /// Keeps: `\x1b[...m` (SGR color/style codes)
@@ -57,6 +58,22 @@ fn sanitize_log_content(content: &str) -> String {
     // Convert tabs to spaces to avoid terminal tab expansion misalignment
     // Use 4 spaces per tab as a reasonable default for code output
     sanitized.replace('\t', "    ")
+}
+
+/// Sanitize lines read by number into the model's form.
+fn incoming(lines: Vec<NumberedLogLine>) -> Vec<Incoming> {
+    lines
+        .into_iter()
+        .map(|l| Incoming {
+            number: l.number,
+            process: l.line.process,
+            log: StoredLog {
+                timestamp: l.line.timestamp,
+                content: sanitize_log_content(&l.line.content),
+                source: l.line.source,
+            },
+        })
+        .collect()
 }
 
 /// A stored log entry with source info.
@@ -159,7 +176,7 @@ fn local_day(local: &NaiveDateTime) -> u64 {
 }
 
 /// Default maximum lines per process.
-const DEFAULT_MAX_LINES: usize = 10_000;
+pub(crate) const DEFAULT_MAX_LINES: usize = 10_000;
 
 /// Lines per page for lazy loading.
 pub const PAGE_SIZE: usize = 200;
@@ -332,7 +349,15 @@ impl SearchState {
 }
 
 /// Per-process log storage with filtering and search.
+///
+/// The TUI holds what it reads of the daemon's logs by line number. The offset-addressed model
+/// stays beside it, for a daemon that cannot read by number. The mode says which one the views
+/// read.
 pub struct LogBuffer {
+    /// Which model the views read.
+    mode: ReadMode,
+    /// Offset pages that failed and are still wanted, by view name and page number.
+    offset_failed: HashMap<(String, usize), FailedOffsetPage>,
     /// Logs keyed by process name.
     logs: HashMap<String, VecDeque<StoredLog>>,
     /// Maximum lines to keep per process.
@@ -355,6 +380,15 @@ pub struct LogBuffer {
     local_received_total: usize,
     /// Local clear cutoffs keyed by view name (`"*"` for combined view).
     clear_cutoffs: HashMap<String, ClearCutoff>,
+    /// What the TUI has read of the daemon's logs, addressed by line number.
+    numbered: NumberedLogs,
+}
+
+/// An offset page read that failed.
+#[derive(Debug, Clone)]
+struct FailedOffsetPage {
+    message: String,
+    at: Instant,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -375,6 +409,8 @@ impl LogBuffer {
     /// Create a new log buffer with default settings.
     pub fn new() -> Self {
         Self {
+            mode: ReadMode::Numbered,
+            offset_failed: HashMap::new(),
             logs: HashMap::new(),
             max_lines: DEFAULT_MAX_LINES,
             filter: None,
@@ -386,12 +422,15 @@ impl LogBuffer {
             local_received_counts: HashMap::new(),
             local_received_total: 0,
             clear_cutoffs: HashMap::new(),
+            numbered: NumberedLogs::new(DEFAULT_MAX_LINES),
         }
     }
 
     /// Create a new log buffer with custom max lines.
     pub fn with_max_lines(max_lines: usize) -> Self {
         Self {
+            mode: ReadMode::Numbered,
+            offset_failed: HashMap::new(),
             logs: HashMap::new(),
             max_lines,
             filter: None,
@@ -403,6 +442,7 @@ impl LogBuffer {
             local_received_counts: HashMap::new(),
             local_received_total: 0,
             clear_cutoffs: HashMap::new(),
+            numbered: NumberedLogs::new(max_lines),
         }
     }
 
@@ -456,6 +496,8 @@ impl LogBuffer {
         self.local_received_counts.clear();
         self.local_received_total = 0;
         self.clear_cutoffs.clear();
+        self.offset_failed.clear();
+        self.numbered.reset();
     }
 
     /// Clear logs for a specific process.
@@ -467,6 +509,8 @@ impl LogBuffer {
         self.daemon_total_counts.remove(process);
         self.local_received_counts.remove(process);
         self.clear_cutoffs.remove(process);
+        self.offset_failed.retain(|(name, _), _| name != process);
+        self.numbered.clear_process(process);
     }
 
     /// Clear a view locally for this TUI client without mutating daemon state.
@@ -686,6 +730,220 @@ impl LogBuffer {
         self.selected_process = process;
     }
 
+    // === Numbered model ===
+
+    /// Apply a follow reply: the newest lines after the last number held, and how many new
+    /// lines the reply left out.
+    pub fn apply_follow(&mut self, lines: Vec<NumberedLogLine>, skipped: usize) {
+        self.numbered.apply_follow(incoming(lines), skipped);
+    }
+
+    /// Apply a page reply.
+    pub fn apply_page(&mut self, key: &PageKey, lines: Vec<NumberedLogLine>, rows_before: usize) {
+        self.numbered.apply_page(key, incoming(lines), rows_before);
+    }
+
+    /// Record a failed page read.
+    pub fn fail_page(&mut self, key: &PageKey, message: String, now: Instant) {
+        self.numbered.fail_page(key, message, now);
+    }
+
+    /// Forget a page read that was planned but never sent.
+    pub fn unsent_page(&mut self, key: &PageKey) {
+        self.numbered.unsent(key);
+    }
+
+    /// The highest line number held.
+    pub fn last_number(&self) -> u64 {
+        self.numbered.last_number()
+    }
+
+    /// How the views read the daemon's logs.
+    pub fn mode(&self) -> ReadMode {
+        self.mode
+    }
+
+    /// Switch which model the views read. Lines and pages held from the other mode stay until
+    /// [`LogBuffer::clear_all`] drops them.
+    pub fn set_mode(&mut self, mode: ReadMode) {
+        self.mode = mode;
+    }
+
+    /// The rows of a view. With no anchor the view follows and shows the newest lines.
+    ///
+    /// By number, an anchor is the number of the first line shown, which is the first line
+    /// numbered at or above it. By offset, an anchor is the offset of the first row. Which lines
+    /// show by number depends only on line numbers. The count only places the position.
+    pub fn log_view(&self, name: &str, anchor: Option<u64>, visible: usize) -> NumberedView {
+        match self.mode {
+            ReadMode::Numbered => self
+                .numbered
+                .view(name, anchor, visible, self.filter.as_ref()),
+            ReadMode::Legacy => {
+                let total = self.total_count(name);
+                let first = self.offset_top(total, anchor, visible);
+                NumberedView {
+                    entries: self.get_display_lines(name, first, visible),
+                    first_position: first,
+                    total,
+                }
+            }
+        }
+    }
+
+    /// The number of rows in a view, as best the TUI knows.
+    pub fn log_total(&self, name: &str) -> usize {
+        match self.mode {
+            ReadMode::Numbered => self.numbered.total(name, self.filter.as_ref()),
+            ReadMode::Legacy => self.total_count(name),
+        }
+    }
+
+    /// The anchor that moves a view's top line by `delta` lines. With no `from`, it starts at
+    /// the newest window.
+    pub fn log_step(&self, name: &str, from: Option<u64>, delta: isize, visible: usize) -> u64 {
+        match self.mode {
+            ReadMode::Numbered => {
+                self.numbered
+                    .step(name, from, delta, visible, self.filter.as_ref())
+            }
+            ReadMode::Legacy => {
+                let total = self.total_count(name);
+                let top = self.offset_top(total, from, visible);
+                let max = total.saturating_sub(visible);
+                top.saturating_add_signed(delta).min(max) as u64
+            }
+        }
+    }
+
+    /// The anchor of the newest window of `visible` rows.
+    pub fn log_bottom(&self, name: &str, visible: usize) -> u64 {
+        match self.mode {
+            ReadMode::Numbered => self
+                .numbered
+                .bottom_anchor(name, visible, self.filter.as_ref()),
+            ReadMode::Legacy => self.total_count(name).saturating_sub(visible) as u64,
+        }
+    }
+
+    /// The offset of the first row of an offset-addressed window, kept inside the rows there are.
+    fn offset_top(&self, total: usize, anchor: Option<u64>, visible: usize) -> usize {
+        let max = total.saturating_sub(visible);
+        match anchor {
+            None => max,
+            Some(anchor) => usize::try_from(anchor).unwrap_or(usize::MAX).min(max),
+        }
+    }
+
+    /// The page reads a view needs, marked as pending. Send each one, and call
+    /// `unsent_page` for any that cannot be sent.
+    ///
+    /// Only for reads by number.
+    pub fn plan_page_fetches(
+        &mut self,
+        name: &str,
+        anchor: Option<u64>,
+        visible: usize,
+        now: Instant,
+    ) -> Vec<PageKey> {
+        let filtered = self.filter.is_some();
+        self.numbered
+            .plan_fetches(name, anchor, visible, filtered, now)
+    }
+
+    /// The `(offset, limit)` page reads a scrolled view needs in legacy mode, marked as pending.
+    /// A following view reads none. Send each one, and call `unsent_offset_page` for any that
+    /// cannot be sent.
+    ///
+    /// A page that failed is asked again after a wait.
+    pub fn plan_offset_fetches(
+        &mut self,
+        name: &str,
+        anchor: Option<u64>,
+        visible: usize,
+        now: Instant,
+    ) -> Vec<(usize, usize)> {
+        let Some(anchor) = anchor else {
+            self.offset_failed.retain(|(failed, _), _| failed != name);
+            return Vec::new();
+        };
+
+        let total = self.total_count(name);
+        let scroll = self.offset_top(total, Some(anchor), visible);
+        let start = scroll.saturating_sub(PAGE_SIZE);
+        let end = (scroll + visible + PAGE_SIZE).min(total);
+
+        // A failure the view has moved away from is not wanted any more.
+        let wanted = start / PAGE_SIZE..=end.saturating_sub(1) / PAGE_SIZE;
+        self.offset_failed
+            .retain(|(failed, page), _| failed != name || wanted.contains(page));
+
+        let mut reads = Vec::new();
+        for (offset, limit) in self.needs_fetch(name, start, end) {
+            let page = offset / PAGE_SIZE;
+            let key = (name.to_string(), page);
+            if let Some(failed) = self.offset_failed.get(&key) {
+                if now.saturating_duration_since(failed.at) < RETRY_AFTER {
+                    continue;
+                }
+            }
+            self.mark_pending(name, page);
+            reads.push((offset, limit));
+        }
+        reads
+    }
+
+    /// Forget an offset page read that was planned but never sent.
+    pub fn unsent_offset_page(&mut self, name: &str, offset: usize) {
+        self.clear_pending(name, offset / PAGE_SIZE);
+    }
+
+    /// Record an offset page read that failed. The view shows the error until the page arrives.
+    pub fn fail_offset_page(&mut self, name: &str, offset: usize, message: String, now: Instant) {
+        let page = offset / PAGE_SIZE;
+        self.clear_pending(name, page);
+        self.offset_failed.insert(
+            (name.to_string(), page),
+            FailedOffsetPage { message, at: now },
+        );
+    }
+
+    /// Whether a page read for a view is in flight.
+    pub fn has_pending_pages(&self, name: &str) -> bool {
+        match self.mode {
+            ReadMode::Numbered => self.numbered.has_pending(name),
+            ReadMode::Legacy => self
+                .page_caches
+                .get(name)
+                .is_some_and(|cache| !cache.pending.is_empty()),
+        }
+    }
+
+    /// The error of a page read that failed for a view and is still wanted.
+    pub fn page_error(&self, name: &str) -> Option<&str> {
+        match self.mode {
+            ReadMode::Numbered => self.numbered.page_error(name),
+            ReadMode::Legacy => self
+                .offset_failed
+                .iter()
+                .filter(|((failed, _), _)| failed == name)
+                .min_by_key(|((_, page), _)| *page)
+                .map(|(_, failed)| failed.message.as_str()),
+        }
+    }
+
+    /// Clear a view for this TUI client, without changing daemon state.
+    ///
+    /// By number, the view shows only lines numbered above the highest read so far, even after
+    /// the tail restarts or retention holds the count flat. By offset, it hides the rows the
+    /// daemon holds now, and shows no new line once retention holds the count flat.
+    pub fn clear_log_view(&mut self, name: &str) {
+        match self.mode {
+            ReadMode::Numbered => self.numbered.clear_view(name),
+            ReadMode::Legacy => self.clear_view(name),
+        }
+    }
+
     // === Page cache methods ===
 
     /// Update the total log count from the daemon for a given name.
@@ -895,6 +1153,7 @@ impl LogBuffer {
             .insert(name.to_string(), total_count);
 
         let page_num = offset / PAGE_SIZE;
+        self.offset_failed.remove(&(name.to_string(), page_num));
         let cached_lines: Vec<(String, StoredLog)> = lines
             .into_iter()
             .map(|l| {
@@ -2042,5 +2301,187 @@ mod tests {
         assert_eq!(compact, UNKNOWN_TIME);
         assert_eq!(compact.len(), "05:00:00".len());
         assert_eq!(timestamp_to_day(u64::MAX, &FakeDst), 0);
+    }
+
+    // === Legacy mode: reading by offset ===
+
+    /// The rows an older daemon holds: row `i` is stamped `i * 10`, so no two share a time.
+    fn legacy_rows(count: usize) -> Vec<LogLine> {
+        (0..count)
+            .map(|i| LogLine {
+                timestamp: i as u64 * 10,
+                process: "web".to_string(),
+                group: None,
+                content: format!("row {i}"),
+                source: LogSource::Process,
+            })
+            .collect()
+    }
+
+    /// A buffer that read the last `tail` of `rows` as the legacy follow does.
+    fn legacy_buffer(rows: &[LogLine], tail: usize) -> LogBuffer {
+        let mut buffer = LogBuffer::new();
+        buffer.set_mode(ReadMode::Legacy);
+        for row in &rows[rows.len() - tail..] {
+            buffer.push(row.clone());
+        }
+        buffer.set_total_count("*", rows.len());
+        buffer
+    }
+
+    /// Answer every offset page the view wants from `rows`, as the daemon would.
+    fn answer_offset_pages(
+        buffer: &mut LogBuffer,
+        rows: &[LogLine],
+        anchor: Option<u64>,
+        visible: usize,
+    ) {
+        for (offset, limit) in buffer.plan_offset_fetches("*", anchor, visible, Instant::now()) {
+            let end = (offset + limit).min(rows.len());
+            buffer.insert_page("*", offset, rows[offset..end].to_vec(), rows.len());
+        }
+    }
+
+    #[test]
+    fn a_following_legacy_view_shows_the_end_of_the_tail() {
+        let rows = legacy_rows(1000);
+        let buffer = legacy_buffer(&rows, 500);
+
+        let view = buffer.log_view("*", None, 20);
+
+        assert_eq!(view.first_position, 980);
+        assert_eq!(view.total, 1000);
+        let shown: Vec<_> = view
+            .entries
+            .iter()
+            .map(|e| e.as_ref().unwrap().log.content.clone())
+            .collect();
+        assert_eq!(shown.first().unwrap(), "row 980");
+        assert_eq!(shown.last().unwrap(), "row 999");
+    }
+
+    #[test]
+    fn legacy_offset_pages_line_up_with_the_tail_paged_from_the_end() {
+        let rows = legacy_rows(1000);
+        // The tail holds rows 500 to 999. Pages by offset fill what lies below it.
+        let mut buffer = legacy_buffer(&rows, 500);
+
+        let mut anchor = 0u64;
+        loop {
+            answer_offset_pages(&mut buffer, &rows, Some(anchor), 20);
+            let view = buffer.log_view("*", Some(anchor), 20);
+            assert_eq!(view.total, 1000);
+            for (i, entry) in view.entries.iter().enumerate() {
+                let position = view.first_position + i;
+                let entry = entry
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("row {position} not loaded"));
+                assert_eq!(entry.log.content, format!("row {position}"));
+            }
+            let next = buffer.log_step("*", Some(anchor), 10, 20);
+            if next == anchor {
+                break;
+            }
+            anchor = next;
+        }
+
+        // The walk crossed the seam at row 500 and ended at the newest window.
+        assert_eq!(anchor, buffer.log_bottom("*", 20));
+        assert_eq!(anchor, 980);
+    }
+
+    #[test]
+    fn a_legacy_view_steps_by_rows_and_stops_at_both_ends() {
+        let rows = legacy_rows(100);
+        let buffer = legacy_buffer(&rows, 100);
+
+        assert_eq!(buffer.log_bottom("*", 20), 80);
+        assert_eq!(buffer.log_step("*", None, -5, 20), 75);
+        assert_eq!(buffer.log_step("*", Some(10), -50, 20), 0);
+        assert_eq!(buffer.log_step("*", Some(70), 50, 20), 80);
+        assert_eq!(buffer.log_total("*"), 100);
+    }
+
+    #[test]
+    fn a_following_legacy_view_reads_no_pages() {
+        let rows = legacy_rows(1000);
+        let mut buffer = legacy_buffer(&rows, 500);
+
+        assert!(buffer
+            .plan_offset_fetches("*", None, 20, Instant::now())
+            .is_empty());
+    }
+
+    #[test]
+    fn a_legacy_page_that_fails_shows_its_error_and_is_asked_again_after_a_wait() {
+        let rows = legacy_rows(1000);
+        let mut buffer = legacy_buffer(&rows, 500);
+        let start = Instant::now();
+
+        let reads = buffer.plan_offset_fetches("*", Some(0), 20, start);
+        assert!(!reads.is_empty());
+        assert!(buffer.has_pending_pages("*"));
+        for (offset, _) in &reads {
+            buffer.fail_offset_page("*", *offset, "log query failed: busy".to_string(), start);
+        }
+
+        assert!(!buffer.has_pending_pages("*"));
+        assert_eq!(buffer.page_error("*"), Some("log query failed: busy"));
+        let soon = start + std::time::Duration::from_millis(500);
+        assert!(buffer
+            .plan_offset_fetches("*", Some(0), 20, soon)
+            .is_empty());
+
+        let later = start + RETRY_AFTER;
+        let again = buffer.plan_offset_fetches("*", Some(0), 20, later);
+        assert_eq!(again, reads);
+
+        // The page arrives, and the error goes.
+        for (offset, limit) in again {
+            let lines = rows[offset..offset + limit].to_vec();
+            buffer.insert_page("*", offset, lines, rows.len());
+        }
+        assert_eq!(buffer.page_error("*"), None);
+        assert!(!buffer.has_pending_pages("*"));
+    }
+
+    #[test]
+    fn a_legacy_page_error_is_dropped_when_the_view_moves_away() {
+        let rows = legacy_rows(2000);
+        let mut buffer = legacy_buffer(&rows, 500);
+        let start = Instant::now();
+        let reads = buffer.plan_offset_fetches("*", Some(0), 20, start);
+        for (offset, _) in &reads {
+            buffer.fail_offset_page("*", *offset, "busy".to_string(), start);
+        }
+        assert!(buffer.page_error("*").is_some());
+
+        // The view moved to the newest window, which the tail serves.
+        buffer.plan_offset_fetches("*", Some(1500), 20, start);
+
+        assert_eq!(buffer.page_error("*"), None);
+    }
+
+    #[test]
+    fn clearing_everything_drops_the_legacy_model_and_keeps_the_mode() {
+        let rows = legacy_rows(1000);
+        let mut buffer = legacy_buffer(&rows, 500);
+        answer_offset_pages(&mut buffer, &rows, Some(0), 20);
+        buffer.clear_log_view("*");
+        buffer.plan_offset_fetches("*", Some(0), 20, Instant::now());
+        buffer.fail_offset_page("*", 0, "busy".to_string(), Instant::now());
+
+        buffer.clear_all();
+
+        assert_eq!(buffer.mode(), ReadMode::Legacy);
+        assert_eq!(buffer.log_total("*"), 0);
+        assert!(buffer.log_view("*", Some(0), 20).entries.is_empty());
+        assert_eq!(buffer.page_error("*"), None);
+        assert!(!buffer.has_pending_pages("*"));
+
+        // A fresh read shows whole, with no cutoff left from before.
+        buffer.push(rows[0].clone());
+        buffer.set_total_count("*", 1);
+        assert_eq!(buffer.log_view("*", None, 20).entries.len(), 1);
     }
 }

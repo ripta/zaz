@@ -110,6 +110,30 @@ impl LogLine {
     }
 }
 
+/// A log line with the number the store gave it.
+///
+/// Numbers increase in the order the store accepts lines. With SQLite attached the number is the
+/// row's `id`. With the memory backend it comes from a counter that starts at 1 each run. The
+/// line's own fields sit beside `number` on the wire.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NumberedLine {
+    /// The store's number for this line.
+    pub number: u64,
+    /// The line itself.
+    #[serde(flatten)]
+    pub line: LogLine,
+}
+
+/// Which read a `get_logs_by_number` request asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NumberedForm {
+    /// The newest lines after a number, for `*` only, with the count of new lines it skipped.
+    Follow,
+    /// Up to `limit` lines after one number, before another, or both.
+    Page,
+}
+
 fn now_ms() -> u64 {
     crate::time::EpochMillis::now().as_millis()
 }
@@ -146,6 +170,27 @@ pub enum ApiRequest {
         /// Text search pattern (case-insensitive substring match).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         search: Option<String>,
+    },
+
+    /// Read logs by line number, to follow a process's output or page through it.
+    ///
+    /// The follow form takes `after` and no `before`, and reads `*` only. The page form takes
+    /// `after`, `before`, or both, and reads `*` or one process. `limit` caps the lines returned.
+    /// With only `before`, a page holds the lines nearest it. Otherwise it holds the lines nearest
+    /// `after`.
+    GetLogsByNumber {
+        /// Which read to do.
+        form: NumberedForm,
+        /// Process name ("*" for all processes).
+        name: String,
+        /// Return only lines numbered above this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<u64>,
+        /// Return only lines numbered below this. The follow form takes none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<u64>,
+        /// Maximum number of lines to return.
+        limit: usize,
     },
 
     /// Restart a specific group.
@@ -241,6 +286,28 @@ pub enum ApiResponse {
         /// The offset used for this query.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         offset: Option<usize>,
+    },
+
+    /// Log lines read by number.
+    NumberedLogs {
+        /// The lines, oldest number first, each with its number.
+        lines: Vec<NumberedLine>,
+        /// Names this run of the log store. A new token means numbering started over, so numbers
+        /// held from before match nothing. No token means the daemon has no store yet, which
+        /// resets nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        store_token: Option<String>,
+        /// The follow form: how many new lines the reply left out, because more than `limit`
+        /// were new. The skipped lines are the oldest of the new ones.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skipped: Option<usize>,
+        /// The page form: how many rows the same store holds before the page, for the same
+        /// process filter.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rows_before: Option<usize>,
+        /// How many lines the store dropped while SQLite refused them, since the token was made.
+        #[serde(default)]
+        dropped: u64,
     },
 
     /// The key names the running config loaded, with their sources.
@@ -523,6 +590,106 @@ mod tests {
     }
 
     #[test]
+    fn a_read_by_number_has_a_wire_name_and_two_forms() {
+        let follow = ApiRequest::GetLogsByNumber {
+            form: NumberedForm::Follow,
+            name: "*".to_string(),
+            after: Some(40),
+            before: None,
+            limit: 500,
+        };
+        assert_eq!(
+            serde_json::to_string(&follow).unwrap(),
+            r#"{"type":"get_logs_by_number","form":"follow","name":"*","after":40,"limit":500}"#
+        );
+
+        let page: ApiRequest = serde_json::from_str(
+            r#"{"type":"get_logs_by_number","form":"page","name":"web","before":9,"limit":3}"#,
+        )
+        .unwrap();
+        match page {
+            ApiRequest::GetLogsByNumber {
+                form,
+                name,
+                after,
+                before,
+                limit,
+            } => {
+                assert_eq!(form, NumberedForm::Page);
+                assert_eq!(name, "web");
+                assert_eq!(after, None);
+                assert_eq!(before, Some(9));
+                assert_eq!(limit, 3);
+            }
+            _ => panic!("expected GetLogsByNumber"),
+        }
+
+        // A read with no limit is not a read with an unbounded one.
+        assert!(serde_json::from_str::<ApiRequest>(
+            r#"{"type":"get_logs_by_number","form":"follow","name":"*"}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_numbered_reply_carries_each_number_beside_the_lines_own_fields() {
+        let reply = ApiResponse::NumberedLogs {
+            lines: vec![NumberedLine {
+                number: 7,
+                line: LogLine::process("web", "hello").with_group("app"),
+            }],
+            store_token: Some("abc".to_string()),
+            skipped: Some(2),
+            rows_before: None,
+            dropped: 4,
+        };
+
+        let json = serde_json::to_string(&reply).unwrap();
+        assert!(json.contains(r#""type":"numbered_logs""#), "{json}");
+        assert!(json.contains(r#""number":7,"#), "{json}");
+        assert!(json.contains(r#""process":"web""#), "{json}");
+        assert!(json.contains(r#""store_token":"abc""#), "{json}");
+        assert!(json.contains(r#""skipped":2"#), "{json}");
+        assert!(!json.contains("rows_before"), "{json}");
+        assert!(json.contains(r#""dropped":4"#), "{json}");
+
+        match serde_json::from_str::<ApiResponse>(&json).unwrap() {
+            ApiResponse::NumberedLogs {
+                lines,
+                store_token,
+                skipped,
+                rows_before,
+                dropped,
+            } => {
+                assert_eq!(lines.len(), 1);
+                assert_eq!(lines[0].number, 7);
+                assert_eq!(lines[0].line.content, "hello");
+                assert_eq!(lines[0].line.group.as_deref(), Some("app"));
+                assert_eq!(store_token.as_deref(), Some("abc"));
+                assert_eq!(skipped, Some(2));
+                assert_eq!(rows_before, None);
+                assert_eq!(dropped, 4);
+            }
+            _ => panic!("expected NumberedLogs"),
+        }
+    }
+
+    #[test]
+    fn a_reply_with_no_store_has_no_token_on_the_wire() {
+        let reply = ApiResponse::NumberedLogs {
+            lines: Vec::new(),
+            store_token: None,
+            skipped: Some(0),
+            rows_before: None,
+            dropped: 0,
+        };
+
+        let json = serde_json::to_string(&reply).unwrap();
+
+        assert!(!json.contains("store_token"), "{json}");
+    }
+
+    #[test]
     fn test_all_request_variants() {
         // Ensure all variants can be serialized and deserialized
         let requests = vec![
@@ -535,6 +702,13 @@ mod tests {
                 offset: None,
                 limit: None,
                 search: None,
+            },
+            ApiRequest::GetLogsByNumber {
+                form: NumberedForm::Page,
+                name: "test".to_string(),
+                after: Some(1),
+                before: Some(9),
+                limit: 5,
             },
             ApiRequest::RestartGroup {
                 name: "test".to_string(),

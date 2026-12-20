@@ -6,6 +6,7 @@ license.workspace = true
 description = "Background daemon and API server for zaz"
 
 [dependencies]
+getrandom.workspace = true
 indexmap.workspace = true
 notify-rust.workspace = true
 rusqlite.workspace = true

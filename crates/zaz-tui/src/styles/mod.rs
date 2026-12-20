@@ -85,8 +85,8 @@ pub enum KeyResult {
 /// Styles should use `App` fields for state:
 /// - `selected_item`: Selection index for Full style's groups tree
 /// - `selected_pane`: Selection index for Multi Pane style's panes
-/// - `pane_scroll`: Per-pane scroll positions for Multi Pane style
-/// - `log_scroll`: Global log scroll for Full style
+/// - `pane_anchor`: Per-pane number of the top line for Multi Pane style
+/// - `log_anchor`: Number of the top line of the combined log for Full style
 /// - `focus`: Which element is focused
 pub trait StyleRenderer: Send + Sync {
     /// Draw the complete UI for this style.
@@ -136,8 +136,7 @@ pub trait StyleRenderer: Send + Sync {
     ///
     /// Used for calculating scroll limits. Returns (visible_height, total_lines).
     fn log_dimensions(&self, app: &App) -> (usize, usize) {
-        let combined = app.logs.all_logs_combined();
-        (20, combined.len()) // Default: 20 visible lines
+        (20, app.logs.log_total("*")) // Default: 20 visible lines
     }
 }
 

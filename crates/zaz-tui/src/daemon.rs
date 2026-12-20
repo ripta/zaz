@@ -6,10 +6,35 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
-use zaz_daemon::{ApiRequest, ApiResponse, Client, DaemonState};
+use tokio::time::MissedTickBehavior;
+use zaz_daemon::{ApiRequest, ApiResponse, Client, DaemonError, DaemonState, NumberedForm};
 
 use crate::TuiError;
+
+/// How often the background task polls the daemon.
+pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How many lines a follow read asks for. It matches what the TUI keeps for each process, so
+/// a read never fetches lines the local buffer would drop.
+const FOLLOW_LIMIT: usize = crate::logs::DEFAULT_MAX_LINES;
+
+/// How many lines the legacy follow reads from the end each poll.
+const LEGACY_FOLLOW_LIMIT: usize = 500;
+
+/// The request an older daemon answers with an unknown-request error.
+const NUMBERED_REQUEST: &str = "get_logs_by_number";
+
+/// How a connection reads the daemon's logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadMode {
+    /// By line number. The daemon answers the numbered request.
+    Numbered,
+    /// By offset, with the poll that pages from the end. The daemon is older than the TUI and
+    /// answers the numbered request with an unknown-request error.
+    Legacy,
+}
 
 /// Commands that can be sent to the daemon.
 #[derive(Debug, Clone)]
@@ -22,25 +47,118 @@ pub enum ClientCommand {
     RestartAll,
     /// Request current status.
     RefreshStatus,
-    /// Fetch a page of historical logs.
-    FetchPage {
+    /// Fetch a page of log lines by number.
+    ///
+    /// `epoch` is the count of resets the sender has seen. A page for an older epoch asks about
+    /// numbers the daemon no longer holds, so the background task drops it.
+    FetchPage { key: PageKey, epoch: u64 },
+    /// Fetch a page of log lines by offset, from a daemon that cannot read by number.
+    ///
+    /// `epoch` works as it does for `FetchPage`.
+    FetchOffsetPage {
         name: String,
         offset: usize,
         limit: usize,
+        epoch: u64,
     },
 }
 
-/// Result of a page fetch from the daemon.
-#[derive(Debug)]
-pub struct PageFetchResult {
+/// The read a page of log lines asks for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PageKey {
     /// Process name (or "*" for combined).
     pub name: String,
-    /// Offset of the first line in this result.
-    pub offset: usize,
-    /// The fetched log lines.
-    pub lines: Vec<LogLine>,
-    /// Total number of logs available in the daemon.
-    pub total_count: usize,
+    /// Return only lines numbered above this.
+    pub after: Option<u64>,
+    /// Return only lines numbered below this.
+    pub before: Option<u64>,
+    /// Most lines to return.
+    pub limit: usize,
+}
+
+/// A log line with the number the daemon gave it.
+#[derive(Debug, Clone)]
+pub struct NumberedLogLine {
+    /// The daemon's number for the line.
+    pub number: u64,
+    /// The line, as the daemon stored it.
+    pub line: LogLine,
+}
+
+/// What the background task reports about the daemon's logs.
+///
+/// One channel carries every event, so a reset always arrives before the replies that follow it.
+#[derive(Debug)]
+pub enum LogEvent {
+    /// The newest lines after the cursor.
+    Follow {
+        /// The lines, oldest number first.
+        lines: Vec<NumberedLogLine>,
+        /// How many new lines the daemon left out because more than the limit were new.
+        skipped: usize,
+        /// How many lines the daemon dropped while SQLite refused them. The status bar shows it while it is not zero.
+        dropped: u64,
+    },
+    /// The daemon has no log store yet. Nothing is held or reset.
+    NoStore,
+    /// The daemon's numbering started over. Everything held from before matches nothing.
+    Reset,
+    /// A follow read failed. The cursor stays, and the next tick reads again.
+    FollowError(String),
+    /// A page of lines.
+    Page {
+        /// The read this answers.
+        key: PageKey,
+        /// The lines, oldest number first.
+        lines: Vec<NumberedLogLine>,
+        /// How many rows the daemon holds below the first line, for the same process filter.
+        rows_before: usize,
+    },
+    /// A page read failed.
+    PageError {
+        /// The read that failed.
+        key: PageKey,
+        /// The daemon's error, or what went wrong in reaching it. It shows in the view.
+        message: String,
+    },
+    /// The connection settled how it reads the logs.
+    ///
+    /// It comes once for each connection that reads in legacy mode, and whenever a connection
+    /// changes the mode the app holds.
+    ReadMode {
+        /// The mode the connection reads in.
+        mode: ReadMode,
+        /// Whether the mode differs from the one before it. Everything read in the other mode
+        /// matches nothing, and the app drops it.
+        reset: bool,
+    },
+    /// What the legacy follow read: the newest lines of the daemon's order, from the end.
+    LegacyFollow {
+        /// The lines newer than any sent before, oldest first.
+        lines: Vec<LogLine>,
+        /// How many rows the daemon holds.
+        total_count: usize,
+    },
+    /// A page of lines read by offset.
+    OffsetPage {
+        /// Process name, or "*" for every process.
+        name: String,
+        /// The offset the page starts at.
+        offset: usize,
+        /// The lines, oldest first.
+        lines: Vec<LogLine>,
+        /// How many rows the daemon holds for the name.
+        total_count: usize,
+    },
+    /// A page read by offset failed.
+    OffsetPageError {
+        /// Process name, or "*" for every process.
+        name: String,
+        /// The offset the page starts at.
+        offset: usize,
+        /// The daemon's error, or what went wrong in reaching it. It shows in the view.
+        message: String,
+    },
 }
 
 /// Source of a log line.
@@ -91,10 +209,8 @@ pub struct DaemonConnection {
     command_tx: mpsc::Sender<ClientCommand>,
     /// Receive state updates from the background task.
     state_rx: mpsc::Receiver<DaemonState>,
-    /// Receive log lines from the background task.
-    logs_rx: mpsc::Receiver<LogLine>,
-    /// Receive page fetch results from the background task.
-    page_rx: mpsc::Receiver<PageFetchResult>,
+    /// Receive log events from the background task.
+    logs_rx: mpsc::Receiver<LogEvent>,
     /// Whether we're currently connected.
     connected: Arc<AtomicBool>,
     /// Socket path for reconnection.
@@ -109,7 +225,8 @@ fn command_name(cmd: &ClientCommand) -> &'static str {
         ClientCommand::RestartProcess { .. } => "RestartProcess",
         ClientCommand::RestartAll => "RestartAll",
         ClientCommand::RefreshStatus => "Status",
-        ClientCommand::FetchPage { .. } => "GetLogs",
+        ClientCommand::FetchPage { .. } => "GetLogsByNumber",
+        ClientCommand::FetchOffsetPage { .. } => "GetLogs",
     }
 }
 
@@ -121,14 +238,18 @@ impl DaemonConnection {
     /// connection attempt behind its retry loop, and reports the outcome through
     /// the shared `connected` flag.
     pub async fn connect(socket_path: &Path) -> Self {
+        Self::connect_with_interval(socket_path, POLL_INTERVAL).await
+    }
+
+    /// Connect, polling the daemon every `poll_interval` instead of every [`POLL_INTERVAL`].
+    pub async fn connect_with_interval(socket_path: &Path, poll_interval: Duration) -> Self {
         tracing::debug!(
             socket = %socket_path.display(),
             "creating TUI daemon connection"
         );
         let (command_tx, command_rx) = mpsc::channel::<ClientCommand>(32);
         let (state_tx, state_rx) = mpsc::channel::<DaemonState>(32);
-        let (logs_tx, logs_rx) = mpsc::channel::<LogLine>(256);
-        let (page_tx, page_rx) = mpsc::channel::<PageFetchResult>(32);
+        let (logs_tx, logs_rx) = mpsc::channel::<LogEvent>(256);
         let connected = Arc::new(AtomicBool::new(false));
 
         let socket_path_owned = socket_path.to_path_buf();
@@ -138,10 +259,10 @@ impl DaemonConnection {
         let task_handle = tokio::spawn(async move {
             background_task(
                 socket_path_owned,
+                poll_interval,
                 command_rx,
                 state_tx,
                 logs_tx,
-                page_tx,
                 connected_clone,
             )
             .await;
@@ -151,7 +272,6 @@ impl DaemonConnection {
             command_tx,
             state_rx,
             logs_rx,
-            page_rx,
             connected,
             socket_path: socket_path.to_path_buf(),
             _task_handle: task_handle,
@@ -175,10 +295,10 @@ impl DaemonConnection {
         self.state_rx.try_recv().ok()
     }
 
-    /// Try to receive a log line without blocking.
+    /// Try to receive a log event without blocking.
     ///
-    /// Returns `Some(log)` if a log is available, `None` otherwise.
-    pub fn try_recv_log(&mut self) -> Option<LogLine> {
+    /// Events arrive in the order the background task produced them.
+    pub fn try_recv_log_event(&mut self) -> Option<LogEvent> {
         self.logs_rx.try_recv().ok()
     }
 
@@ -211,36 +331,431 @@ impl DaemonConnection {
         self.send_command(ClientCommand::RestartAll)
     }
 
-    /// Try to receive a page fetch result without blocking.
-    pub fn try_recv_page(&mut self) -> Option<PageFetchResult> {
-        self.page_rx.try_recv().ok()
+    /// Request a page of log lines from the daemon.
+    ///
+    /// `epoch` is the count of [`LogEvent::Reset`] events the caller has seen.
+    pub fn fetch_page(&self, key: PageKey, epoch: u64) -> Result<(), TuiError> {
+        self.send_command(ClientCommand::FetchPage { key, epoch })
     }
 
-    /// Request a page of historical logs from the daemon.
-    pub fn fetch_page(&self, name: &str, offset: usize, limit: usize) -> Result<(), TuiError> {
-        self.send_command(ClientCommand::FetchPage {
+    /// Request a page of log lines by offset, in legacy mode.
+    pub fn fetch_offset_page(
+        &self,
+        name: &str,
+        offset: usize,
+        limit: usize,
+        epoch: u64,
+    ) -> Result<(), TuiError> {
+        self.send_command(ClientCommand::FetchOffsetPage {
             name: name.to_string(),
             offset,
             limit,
+            epoch,
         })
     }
+}
+
+/// What the background task holds between reads of the daemon's logs.
+///
+/// It survives a reconnect, so a daemon that restarted behind the socket shows as a new token,
+/// and a daemon replaced by another version shows as a new mode.
+#[derive(Debug)]
+struct LogCursor {
+    /// The store token the last accepted reply carried.
+    token: Option<String>,
+    /// The highest number sent on, which the next follow read asks after.
+    cursor: Option<u64>,
+    /// How many resets this task has sent.
+    epoch: u64,
+    /// The mode the app holds, which is the mode of the last connection that settled one.
+    held_mode: ReadMode,
+    /// The mode this connection settled on. A connection settles once, since a daemon cannot
+    /// change version without dropping the socket.
+    mode: Option<ReadMode>,
+    /// The newest timestamp the legacy follow sent on. It survives a reconnect to the same old
+    /// daemon, as it always has.
+    legacy_ts: u64,
+}
+
+impl Default for LogCursor {
+    fn default() -> Self {
+        Self {
+            token: None,
+            cursor: None,
+            epoch: 0,
+            held_mode: ReadMode::Numbered,
+            mode: None,
+            legacy_ts: 0,
+        }
+    }
+}
+
+/// What a reply's store token says about the numbers held.
+#[derive(Debug, PartialEq, Eq)]
+enum Token {
+    /// Same store, or the first token seen. The reply's lines apply.
+    Same,
+    /// No token, so the daemon has no store yet. It says nothing about the numbers held.
+    NoStore,
+    /// A new token. Numbering started over.
+    Changed,
+}
+
+impl LogCursor {
+    fn observe(&mut self, token: Option<String>) -> Token {
+        let Some(token) = token else {
+            return Token::NoStore;
+        };
+        match &self.token {
+            Some(held) if *held != token => {
+                self.token = Some(token);
+                self.cursor = None;
+                self.epoch += 1;
+                Token::Changed
+            }
+            _ => {
+                self.token = Some(token);
+                Token::Same
+            }
+        }
+    }
+
+    /// Settle the connection's mode. It happens once, on the first reply that decides it.
+    ///
+    /// A mode other than the one the app holds drops what the app read in the other mode, as a
+    /// new token does.
+    fn settle(&mut self, mode: ReadMode) -> Option<LogEvent> {
+        if self.mode.is_some() {
+            return None;
+        }
+        self.mode = Some(mode);
+        let reset = mode != self.held_mode;
+        if reset {
+            self.held_mode = mode;
+            self.token = None;
+            self.cursor = None;
+            self.legacy_ts = 0;
+            self.epoch += 1;
+        }
+        // The app starts in numbered mode, so a numbered connection that changes nothing is
+        // silent, as it was before the fallback.
+        (mode == ReadMode::Legacy || reset).then_some(LogEvent::ReadMode { mode, reset })
+    }
+
+    fn is_legacy(&self) -> bool {
+        self.mode == Some(ReadMode::Legacy)
+    }
+}
+
+/// Latch legacy mode on an unknown-request error for the numbered request.
+///
+/// Any other error is for the caller to show. So is any error after the connection settled.
+fn latch_event(state: &mut LogCursor, response: &ApiResponse) -> Option<LogEvent> {
+    match response {
+        ApiResponse::Error { message }
+            if zaz_daemon::is_unknown_request_error(message, NUMBERED_REQUEST) =>
+        {
+            state.settle(ReadMode::Legacy)
+        }
+        _ => None,
+    }
+}
+
+fn connection_error(e: DaemonError) -> TuiError {
+    TuiError::Connection(e.to_string())
+}
+
+fn numbered(lines: Vec<zaz_daemon::NumberedLine>) -> Vec<NumberedLogLine> {
+    lines
+        .into_iter()
+        .map(|l| NumberedLogLine {
+            number: l.number,
+            line: l.line.into(),
+        })
+        .collect()
+}
+
+/// The event a follow reply makes, moving the cursor on when its lines apply.
+fn follow_event(state: &mut LogCursor, response: ApiResponse) -> Option<LogEvent> {
+    match response {
+        ApiResponse::NumberedLogs {
+            lines,
+            store_token,
+            skipped,
+            dropped,
+            ..
+        } => match state.observe(store_token) {
+            Token::NoStore => Some(LogEvent::NoStore),
+            Token::Changed => Some(LogEvent::Reset),
+            Token::Same => {
+                if let Some(last) = lines.last() {
+                    state.cursor = Some(last.number);
+                }
+                Some(LogEvent::Follow {
+                    lines: numbered(lines),
+                    skipped: skipped.unwrap_or(0),
+                    dropped,
+                })
+            }
+        },
+        ApiResponse::Error { message } => Some(LogEvent::FollowError(message)),
+        _ => None,
+    }
+}
+
+/// The event a page reply makes. A page asked for before a reset is dropped without an event.
+fn page_event(
+    state: &mut LogCursor,
+    key: PageKey,
+    epoch: u64,
+    response: ApiResponse,
+) -> Option<LogEvent> {
+    if epoch != state.epoch {
+        return None;
+    }
+    match response {
+        ApiResponse::NumberedLogs {
+            lines,
+            store_token,
+            rows_before,
+            ..
+        } => match state.observe(store_token) {
+            Token::NoStore => Some(LogEvent::PageError {
+                key,
+                message: "the daemon has no log store yet".to_string(),
+            }),
+            Token::Changed => Some(LogEvent::Reset),
+            Token::Same => match rows_before {
+                Some(rows_before) => Some(LogEvent::Page {
+                    key,
+                    lines: numbered(lines),
+                    rows_before,
+                }),
+                None => Some(LogEvent::PageError {
+                    key,
+                    message: "the daemon's reply carried no row count".to_string(),
+                }),
+            },
+        },
+        ApiResponse::Error { message } => Some(LogEvent::PageError { key, message }),
+        // A page read always ends in a page or an error. Answering with neither would leave the
+        // read pending with no retry.
+        other => Some(LogEvent::PageError {
+            key,
+            message: format!("unexpected reply to a log page read: {other:?}"),
+        }),
+    }
+}
+
+/// The event for a page read that never got a reply, because the connection failed. It is
+/// dropped like a reply is when a reset came after the request.
+fn page_lost_event(
+    state: &LogCursor,
+    key: PageKey,
+    epoch: u64,
+    error: &TuiError,
+) -> Option<LogEvent> {
+    (epoch == state.epoch).then(|| LogEvent::PageError {
+        key,
+        message: format!("the log page read was lost: {error}"),
+    })
+}
+
+/// The legacy follow's first read: the count of rows the daemon holds.
+///
+/// Nothing is fetched. The count comes from the same query the pages use.
+fn legacy_count_request() -> ApiRequest {
+    ApiRequest::GetLogs {
+        name: "*".to_string(),
+        project: None,
+        lines: None,
+        offset: None,
+        limit: Some(0),
+        search: None,
+    }
+}
+
+/// The legacy follow's second read: the last lines, by offset, of the store the count came from.
+fn legacy_tail_request(count: usize) -> ApiRequest {
+    ApiRequest::GetLogs {
+        name: "*".to_string(),
+        project: None,
+        lines: None,
+        offset: Some(count.saturating_sub(LEGACY_FOLLOW_LIMIT)),
+        limit: Some(LEGACY_FOLLOW_LIMIT),
+        search: None,
+    }
+}
+
+/// The row count in the legacy follow's first reply, or the event that shows why there is none.
+fn legacy_count(response: ApiResponse) -> Result<usize, LogEvent> {
+    match response {
+        ApiResponse::Logs {
+            total_count: Some(count),
+            ..
+        } => Ok(count),
+        ApiResponse::Error { message } => Err(LogEvent::FollowError(message)),
+        other => Err(LogEvent::FollowError(format!(
+            "unexpected reply to a log count read: {other:?}"
+        ))),
+    }
+}
+
+/// The event the legacy follow's tail reply makes.
+///
+/// It sends the lines newer than the newest timestamp sent before, as the poll did before reads by
+/// number.
+///
+/// `count` is the first read's row count, which sized the tail read. The event carries it, not the
+/// tail reply's own count. A store that grew between the two reads would otherwise place the lines
+/// by a total they were not sized from.
+fn legacy_follow_event(state: &mut LogCursor, count: usize, response: ApiResponse) -> LogEvent {
+    match response {
+        ApiResponse::Logs { lines, .. } => {
+            let newest = lines
+                .iter()
+                .map(|l| l.timestamp)
+                .max()
+                .unwrap_or(state.legacy_ts);
+            let fresh: Vec<LogLine> = lines
+                .into_iter()
+                .filter(|l| l.timestamp > state.legacy_ts)
+                .map(Into::into)
+                .collect();
+            state.legacy_ts = state.legacy_ts.max(newest);
+            LogEvent::LegacyFollow {
+                lines: fresh,
+                total_count: count,
+            }
+        }
+        ApiResponse::Error { message } => LogEvent::FollowError(message),
+        other => LogEvent::FollowError(format!("unexpected reply to a log tail read: {other:?}")),
+    }
+}
+
+/// The event an offset page reply makes. A page asked for before a reset is dropped.
+fn offset_page_event(
+    state: &LogCursor,
+    name: String,
+    offset: usize,
+    epoch: u64,
+    response: ApiResponse,
+) -> Option<LogEvent> {
+    if epoch != state.epoch {
+        return None;
+    }
+    Some(match response {
+        ApiResponse::Logs {
+            lines,
+            total_count: Some(total_count),
+            ..
+        } => LogEvent::OffsetPage {
+            name,
+            offset,
+            lines: lines.into_iter().map(Into::into).collect(),
+            total_count,
+        },
+        ApiResponse::Error { message } => LogEvent::OffsetPageError {
+            name,
+            offset,
+            message,
+        },
+        other => LogEvent::OffsetPageError {
+            name,
+            offset,
+            message: format!("unexpected reply to a log page read: {other:?}"),
+        },
+    })
+}
+
+/// The event for an offset page read that never got a reply.
+fn offset_page_lost_event(
+    state: &LogCursor,
+    name: String,
+    offset: usize,
+    epoch: u64,
+    error: &TuiError,
+) -> Option<LogEvent> {
+    (epoch == state.epoch).then(|| LogEvent::OffsetPageError {
+        name,
+        offset,
+        message: format!("the log page read was lost: {error}"),
+    })
+}
+
+/// One tick's log read.
+///
+/// The first read of a connection asks for the numbered follow. It settles the connection's mode.
+/// A daemon that cannot read by number moves the connection to the legacy follow.
+async fn poll_logs(
+    client: &mut Client,
+    cursor: &mut LogCursor,
+    logs_tx: &mpsc::Sender<LogEvent>,
+) -> Result<(), DaemonError> {
+    if !cursor.is_legacy() {
+        let request = ApiRequest::GetLogsByNumber {
+            form: NumberedForm::Follow,
+            name: "*".to_string(),
+            after: cursor.cursor,
+            before: None,
+            limit: FOLLOW_LIMIT,
+        };
+        let response = client.request(&request).await?;
+
+        let settled = match &response {
+            ApiResponse::NumberedLogs { .. } => cursor.settle(ReadMode::Numbered),
+            _ => latch_event(cursor, &response),
+        };
+        let changed_mode = settled.is_some();
+        if let Some(event) = settled {
+            let _ = logs_tx.send(event).await;
+        }
+        if !cursor.is_legacy() {
+            // A reply that changed the mode is dropped, as a reply with a new token is. The
+            // next read starts with no cursor.
+            if !changed_mode {
+                if let Some(event) = follow_event(cursor, response) {
+                    let _ = logs_tx.send(event).await;
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    // Read the count, then the last lines by offset. Both come from the store's one order, so
+    // the lines sit where offset pages put them.
+    let count = match legacy_count(client.request(&legacy_count_request()).await?) {
+        Ok(count) => count,
+        Err(event) => {
+            let _ = logs_tx.send(event).await;
+            return Ok(());
+        }
+    };
+    let response = client.request(&legacy_tail_request(count)).await?;
+    let event = legacy_follow_event(cursor, count, response);
+    let _ = logs_tx.send(event).await;
+    Ok(())
 }
 
 /// Background task that handles async daemon communication.
 async fn background_task(
     socket_path: PathBuf,
+    poll_interval: Duration,
     mut command_rx: mpsc::Receiver<ClientCommand>,
     state_tx: mpsc::Sender<DaemonState>,
-    logs_tx: mpsc::Sender<LogLine>,
-    page_tx: mpsc::Sender<PageFetchResult>,
+    logs_tx: mpsc::Sender<LogEvent>,
     connected: Arc<AtomicBool>,
 ) {
     let mut client: Option<Client> = None;
-    let mut reconnect_delay = std::time::Duration::from_millis(100);
-    const MAX_RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+    let mut reconnect_delay = Duration::from_millis(100);
+    const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
-    // Track last log timestamp to avoid duplicates
-    let mut last_log_timestamp: u64 = 0;
+    let mut cursor = LogCursor::default();
+
+    // A command never waits for a poll that has not started. A tick missed while a poll or a
+    // command ran is not made up, so a slow daemon sees no burst of reads.
+    let mut ticker = tokio::time::interval(poll_interval);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     loop {
         // Try to connect if not connected
@@ -255,7 +770,10 @@ async fn background_task(
                     tracing::debug!(socket = %socket_path.display(), "connected to daemon");
                     client = Some(c);
                     connected.store(true, Ordering::Relaxed);
-                    reconnect_delay = std::time::Duration::from_millis(100);
+                    reconnect_delay = Duration::from_millis(100);
+                    // The daemon behind the socket may be another version. Each connection
+                    // settles how it reads the logs.
+                    cursor.mode = None;
 
                     // Request initial status
                     if let Some(ref mut c) = client {
@@ -288,10 +806,16 @@ async fn background_task(
         // Handle commands or poll for status
         tokio::select! {
             // Handle incoming commands
-            Some(cmd) = command_rx.recv() => {
+            command = command_rx.recv() => {
+                // The connection was dropped, so nothing is left to serve.
+                let Some(cmd) = command else {
+                    return;
+                };
                 if let Some(ref mut c) = client {
                     let request = command_name(&cmd);
-                    let result = handle_command(c, cmd, &state_tx, &page_tx, &socket_path).await;
+                    let result =
+                        handle_command(c, cmd, &mut cursor, &state_tx, &logs_tx, &socket_path)
+                            .await;
                     if result.is_err() {
                         // Connection lost, will reconnect
                         tracing::debug!(
@@ -305,8 +829,8 @@ async fn background_task(
                 }
             }
 
-            // Periodic status and logs poll (every 500ms)
-            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
+            // Periodic status and logs poll
+            _ = ticker.tick() => {
                 if let Some(ref mut c) = client {
                     // Poll status
                     tracing::trace!(socket = %socket_path.display(), request = "Status", "polling daemon status");
@@ -328,62 +852,28 @@ async fn background_task(
                         }
                     }
 
-                    // Poll logs (get all logs, filter by timestamp)
+                    // One follow read a tick in numbered mode: the newest lines after the
+                    // cursor. A service that prints faster than this reads costs one request a
+                    // tick. Legacy mode reads the count and then the tail, two requests.
                     tracing::trace!(
                         socket = %socket_path.display(),
-                        request = "GetLogs",
+                        request = "GetLogsByNumber",
                         name = "*",
-                        limit = 500,
+                        after = cursor.cursor,
+                        limit = FOLLOW_LIMIT,
+                        legacy = cursor.is_legacy(),
                         "polling daemon logs"
                     );
-                    match c.request(&ApiRequest::GetLogs {
-                        name: "*".to_string(),
-                        project: None,
-                        lines: None, // Deprecated, use limit instead
-                        offset: None,
-                        limit: Some(500),
-                        search: None,
-                    }).await {
-                        Ok(ApiResponse::Logs { lines, total_count, .. }) => {
-                            // Find max timestamp first, then send all new logs
-                            // This avoids dropping logs with the same timestamp
-                            let mut max_ts = last_log_timestamp;
-                            for line in &lines {
-                                if line.timestamp > max_ts {
-                                    max_ts = line.timestamp;
-                                }
-                            }
-                            // Send all logs newer than what we've previously seen
-                            for line in lines {
-                                if line.timestamp > last_log_timestamp {
-                                    let _ = logs_tx.send(line.into()).await;
-                                }
-                            }
-                            // Update after processing all
-                            last_log_timestamp = max_ts;
-
-                            // Send total count update via page channel
-                            if let Some(tc) = total_count {
-                                let _ = page_tx.send(PageFetchResult {
-                                    name: "*".to_string(),
-                                    offset: 0,
-                                    lines: vec![],
-                                    total_count: tc,
-                                }).await;
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(_) => {
-                            // Connection lost
-                            tracing::debug!(
-                                socket = %socket_path.display(),
-                                request = "GetLogs",
-                                name = "*",
-                                "connection lost during log poll, will reconnect"
-                            );
-                            client = None;
-                            connected.store(false, Ordering::Relaxed);
-                        }
+                    if poll_logs(c, &mut cursor, &logs_tx).await.is_err() {
+                        // Connection lost
+                        tracing::debug!(
+                            socket = %socket_path.display(),
+                            request = "GetLogsByNumber",
+                            name = "*",
+                            "connection lost during log poll, will reconnect"
+                        );
+                        client = None;
+                        connected.store(false, Ordering::Relaxed);
                     }
                 }
             }
@@ -395,15 +885,63 @@ async fn background_task(
 async fn handle_command(
     client: &mut Client,
     cmd: ClientCommand,
+    cursor: &mut LogCursor,
     state_tx: &mpsc::Sender<DaemonState>,
-    page_tx: &mpsc::Sender<PageFetchResult>,
+    logs_tx: &mpsc::Sender<LogEvent>,
     socket_path: &Path,
 ) -> Result<(), TuiError> {
-    // Handle FetchPage separately since it routes through page_tx
-    if let ClientCommand::FetchPage {
+    // A page read answers on the log channel
+    if let ClientCommand::FetchPage { key, epoch } = cmd {
+        tracing::debug!(
+            socket = %socket_path.display(),
+            request = "GetLogsByNumber",
+            name = %key.name,
+            after = key.after,
+            before = key.before,
+            limit = key.limit,
+            "requesting log page from daemon"
+        );
+        let response = client
+            .request(&ApiRequest::GetLogsByNumber {
+                form: NumberedForm::Page,
+                name: key.name.clone(),
+                after: key.after,
+                before: key.before,
+                limit: key.limit,
+            })
+            .await
+            .map_err(connection_error);
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                // The view waits on this read. Tell it, so it asks again once connected.
+                if let Some(event) = page_lost_event(cursor, key, epoch, &error) {
+                    let _ = logs_tx.send(event).await;
+                }
+                return Err(error);
+            }
+        };
+
+        // A page can reach a connection before its first poll. An older daemon latches legacy
+        // mode here too, and the page is dropped, since the app asks again by offset.
+        if let Some(event) = latch_event(cursor, &response) {
+            let _ = logs_tx.send(event).await;
+            return Ok(());
+        }
+
+        if let Some(event) = page_event(cursor, key, epoch, response) {
+            let _ = logs_tx.send(event).await;
+        }
+
+        return Ok(());
+    }
+
+    // An offset page answers on the log channel too
+    if let ClientCommand::FetchOffsetPage {
         name,
         offset,
         limit,
+        epoch,
     } = cmd
     {
         tracing::debug!(
@@ -412,7 +950,7 @@ async fn handle_command(
             name = %name,
             offset,
             limit,
-            "requesting historical logs from daemon"
+            "requesting log page by offset from daemon"
         );
         let response = client
             .request(&ApiRequest::GetLogs {
@@ -424,32 +962,19 @@ async fn handle_command(
                 search: None,
             })
             .await
-            .map_err(|e| TuiError::Connection(e.to_string()))?;
-
-        if let ApiResponse::Logs {
-            lines, total_count, ..
-        } = response
-        {
-            tracing::debug!(
-                socket = %socket_path.display(),
-                request = "GetLogs",
-                name = %name,
-                offset,
-                limit,
-                returned_lines = lines.len(),
-                total_count = total_count.unwrap_or(0),
-                "received historical log page from daemon"
-            );
-            let _ = page_tx
-                .send(PageFetchResult {
-                    name,
-                    offset,
-                    lines: lines.into_iter().map(|l| l.into()).collect(),
-                    total_count: total_count.unwrap_or(0),
-                })
-                .await;
+            .map_err(connection_error);
+        let event = match response {
+            Ok(response) => offset_page_event(cursor, name, offset, epoch, response),
+            Err(error) => {
+                if let Some(event) = offset_page_lost_event(cursor, name, offset, epoch, &error) {
+                    let _ = logs_tx.send(event).await;
+                }
+                return Err(error);
+            }
+        };
+        if let Some(event) = event {
+            let _ = logs_tx.send(event).await;
         }
-
         return Ok(());
     }
 
@@ -466,7 +991,9 @@ async fn handle_command(
         },
         ClientCommand::RestartAll => ApiRequest::RestartAll,
         ClientCommand::RefreshStatus => ApiRequest::Status,
-        ClientCommand::FetchPage { .. } => unreachable!(),
+        ClientCommand::FetchPage { .. } | ClientCommand::FetchOffsetPage { .. } => {
+            unreachable!()
+        }
     };
 
     tracing::debug!(
@@ -475,10 +1002,7 @@ async fn handle_command(
         "sending daemon request"
     );
 
-    let response = client
-        .request(&request)
-        .await
-        .map_err(|e| TuiError::Connection(e.to_string()))?;
+    let response = client.request(&request).await.map_err(connection_error)?;
 
     // Handle response
     match response {
@@ -565,12 +1089,625 @@ mod tests {
     fn test_command_name_labels_requests() {
         assert_eq!(command_name(&ClientCommand::RefreshStatus), "Status");
         assert_eq!(
-            command_name(&ClientCommand::FetchPage {
+            command_name(&ClientCommand::FetchOffsetPage {
                 name: "*".to_string(),
                 offset: 0,
-                limit: 10,
+                limit: 1,
+                epoch: 0,
             }),
             "GetLogs"
+        );
+        assert_eq!(
+            command_name(&ClientCommand::FetchPage {
+                key: key("*"),
+                epoch: 0,
+            }),
+            "GetLogsByNumber"
+        );
+    }
+
+    fn key(name: &str) -> PageKey {
+        PageKey {
+            name: name.to_string(),
+            after: None,
+            before: Some(10),
+            limit: 5,
+        }
+    }
+
+    fn reply(token: Option<&str>, numbers: &[u64]) -> ApiResponse {
+        ApiResponse::NumberedLogs {
+            lines: numbers
+                .iter()
+                .map(|&number| zaz_daemon::NumberedLine {
+                    number,
+                    line: zaz_daemon::LogLine::process("web", format!("line {number}")),
+                })
+                .collect(),
+            store_token: token.map(str::to_string),
+            skipped: Some(0),
+            rows_before: Some(0),
+            dropped: 0,
+        }
+    }
+
+    #[test]
+    fn a_follow_reply_moves_the_cursor_to_its_last_number() {
+        let mut state = LogCursor::default();
+
+        let event = follow_event(&mut state, reply(Some("a"), &[4, 5, 6]));
+
+        assert!(matches!(event, Some(LogEvent::Follow { ref lines, .. }) if lines.len() == 3));
+        assert_eq!(state.cursor, Some(6));
+        assert_eq!(state.token.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn a_follow_reply_carries_its_skipped_and_dropped_counts() {
+        let mut state = LogCursor::default();
+        let mut response = reply(Some("a"), &[4, 5, 6]);
+        if let ApiResponse::NumberedLogs {
+            skipped, dropped, ..
+        } = &mut response
+        {
+            *skipped = Some(7);
+            *dropped = 3;
+        }
+
+        let event = follow_event(&mut state, response);
+
+        assert!(matches!(
+            event,
+            Some(LogEvent::Follow {
+                skipped: 7,
+                dropped: 3,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_reply_with_no_token_resets_nothing() {
+        let mut state = LogCursor::default();
+        follow_event(&mut state, reply(Some("a"), &[4, 5, 6]));
+
+        let event = follow_event(&mut state, reply(None, &[]));
+
+        assert!(matches!(event, Some(LogEvent::NoStore)));
+        assert_eq!(state.cursor, Some(6));
+        assert_eq!(state.token.as_deref(), Some("a"));
+        assert_eq!(state.epoch, 0);
+    }
+
+    #[test]
+    fn a_new_token_drops_the_reply_and_the_cursor() {
+        let mut state = LogCursor::default();
+        follow_event(&mut state, reply(Some("a"), &[4, 5, 6]));
+
+        let event = follow_event(&mut state, reply(Some("b"), &[1, 2]));
+
+        assert!(matches!(event, Some(LogEvent::Reset)));
+        assert_eq!(state.cursor, None, "the next read starts with no cursor");
+        assert_eq!(state.token.as_deref(), Some("b"));
+        assert_eq!(state.epoch, 1);
+
+        // The read after it starts over from the newest lines, and is taken.
+        let event = follow_event(&mut state, reply(Some("b"), &[1, 2]));
+        assert!(matches!(event, Some(LogEvent::Follow { ref lines, .. }) if lines.len() == 2));
+        assert_eq!(state.cursor, Some(2));
+    }
+
+    #[test]
+    fn a_follow_error_keeps_the_cursor() {
+        let mut state = LogCursor::default();
+        follow_event(&mut state, reply(Some("a"), &[4, 5, 6]));
+
+        let event = follow_event(&mut state, ApiResponse::error("log read failed: busy"));
+
+        assert!(matches!(event, Some(LogEvent::FollowError(ref m)) if m.contains("busy")));
+        assert_eq!(state.cursor, Some(6));
+    }
+
+    #[test]
+    fn a_page_asked_before_a_reset_is_dropped() {
+        let mut state = LogCursor::default();
+        follow_event(&mut state, reply(Some("a"), &[4]));
+        follow_event(&mut state, reply(Some("b"), &[]));
+        assert_eq!(state.epoch, 1);
+
+        // Sent when the sender had seen no reset, and answered by the new store.
+        let stale = page_event(&mut state, key("*"), 0, reply(Some("b"), &[1, 2]));
+        assert!(stale.is_none());
+
+        let current = page_event(&mut state, key("*"), 1, reply(Some("b"), &[1, 2]));
+        assert!(matches!(current, Some(LogEvent::Page { ref lines, .. }) if lines.len() == 2));
+    }
+
+    #[test]
+    fn a_page_with_a_new_token_resets_and_is_not_applied() {
+        let mut state = LogCursor::default();
+        follow_event(&mut state, reply(Some("a"), &[4]));
+
+        let event = page_event(&mut state, key("*"), 0, reply(Some("b"), &[1, 2]));
+
+        assert!(matches!(event, Some(LogEvent::Reset)));
+        assert_eq!(state.cursor, None);
+    }
+
+    #[test]
+    fn a_page_from_a_daemon_with_no_store_is_an_error_not_an_empty_page() {
+        let mut state = LogCursor::default();
+
+        let event = page_event(&mut state, key("*"), 0, reply(None, &[]));
+
+        assert!(matches!(event, Some(LogEvent::PageError { .. })));
+        assert_eq!(state.token, None);
+    }
+
+    #[test]
+    fn a_failed_page_read_names_its_key() {
+        let mut state = LogCursor::default();
+
+        let event = page_event(
+            &mut state,
+            key("web"),
+            0,
+            ApiResponse::error("log read failed: database is locked"),
+        );
+
+        match event {
+            Some(LogEvent::PageError { key, message }) => {
+                assert_eq!(key.name, "web");
+                assert!(message.contains("locked"));
+            }
+            other => panic!("expected a page error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unexpected_reply_to_a_page_read_is_an_error_not_silence() {
+        let mut state = LogCursor::default();
+
+        let event = page_event(&mut state, key("*"), 0, status_response());
+
+        assert!(
+            matches!(event, Some(LogEvent::PageError { ref message, .. }) if message.contains("unexpected")),
+            "{event:?}"
+        );
+    }
+
+    fn status_response() -> ApiResponse {
+        ApiResponse::Status {
+            state: DaemonState::default(),
+        }
+    }
+
+    #[test]
+    fn a_lost_page_read_is_an_error_unless_a_reset_came_after_it() {
+        let mut state = LogCursor::default();
+        let error = TuiError::Connection("broken pipe".to_string());
+
+        let event = page_lost_event(&state, key("web"), 0, &error);
+        assert!(
+            matches!(event, Some(LogEvent::PageError { ref key, ref message }) if key.name == "web" && message.contains("broken pipe")),
+            "{event:?}"
+        );
+
+        state.epoch = 1;
+        assert!(page_lost_event(&state, key("web"), 0, &error).is_none());
+    }
+
+    /// A socket that takes one request and hangs up.
+    async fn hanging_up_client() -> (Client, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("zaz-tui-hangup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hangup.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            let _ = tokio::io::BufReader::new(stream).read_line(&mut line).await;
+        });
+        let client = Client::connect(&path).await.unwrap();
+        (client, dir)
+    }
+
+    #[tokio::test]
+    async fn a_page_read_lost_to_a_dropped_connection_reports_an_error() {
+        let (mut client, dir) = hanging_up_client().await;
+        let mut cursor = LogCursor::default();
+        let (state_tx, _state_rx) = mpsc::channel(4);
+        let (logs_tx, mut logs_rx) = mpsc::channel(4);
+
+        let result = handle_command(
+            &mut client,
+            ClientCommand::FetchPage {
+                key: key("web"),
+                epoch: 0,
+            },
+            &mut cursor,
+            &state_tx,
+            &logs_tx,
+            Path::new("/unused"),
+        )
+        .await;
+
+        assert!(result.is_err(), "the connection is lost");
+        match logs_rx.try_recv() {
+            Ok(LogEvent::PageError { key, .. }) => assert_eq!(key.name, "web"),
+            other => panic!("expected a page error, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // === Falling back against an older daemon ===
+
+    /// What a daemon that predates the numbered request answers, from the server's own text.
+    fn unknown_numbered_request() -> ApiResponse {
+        ApiResponse::error(
+            "invalid request: unknown variant `get_logs_by_number`, expected one of `status`, \
+             `get_logs`",
+        )
+    }
+
+    fn legacy_line(ts: u64, content: &str) -> zaz_daemon::LogLine {
+        let mut line = zaz_daemon::LogLine::process("web", content);
+        line.timestamp = ts;
+        line
+    }
+
+    fn tail_reply(lines: Vec<zaz_daemon::LogLine>, total_count: usize) -> ApiResponse {
+        ApiResponse::Logs {
+            name: "*".to_string(),
+            lines,
+            total_count: Some(total_count),
+            has_more: Some(false),
+            offset: Some(0),
+        }
+    }
+
+    #[test]
+    fn the_unknown_variant_error_for_the_numbered_request_latches_legacy_mode() {
+        let mut state = LogCursor::default();
+
+        let event = latch_event(&mut state, &unknown_numbered_request());
+
+        assert!(matches!(
+            event,
+            Some(LogEvent::ReadMode {
+                mode: ReadMode::Legacy,
+                reset: true
+            })
+        ));
+        assert!(state.is_legacy());
+    }
+
+    #[test]
+    fn a_connection_latches_once() {
+        let mut state = LogCursor::default();
+        assert!(latch_event(&mut state, &unknown_numbered_request()).is_some());
+
+        // Another unknown-request error on the same connection latches nothing more.
+        assert!(latch_event(&mut state, &unknown_numbered_request()).is_none());
+    }
+
+    #[test]
+    fn a_reconnect_to_the_same_old_daemon_latches_again_without_a_reset() {
+        let mut state = LogCursor::default();
+        latch_event(&mut state, &unknown_numbered_request());
+        state.legacy_ts = 500;
+        let epoch = state.epoch;
+
+        // The connection dropped. The next one settles again.
+        state.mode = None;
+        let event = latch_event(&mut state, &unknown_numbered_request());
+
+        assert!(matches!(
+            event,
+            Some(LogEvent::ReadMode {
+                mode: ReadMode::Legacy,
+                reset: false
+            })
+        ));
+        assert_eq!(state.epoch, epoch, "nothing reset");
+        assert_eq!(state.legacy_ts, 500);
+    }
+
+    #[test]
+    fn no_other_error_latches_legacy_mode() {
+        let other_errors = [
+            "log read failed: database is locked",
+            "invalid request: unknown variant `get_env`, expected one of `status`",
+            "invalid request: EOF while parsing a value",
+            "unknown project 'api'",
+            "not supported in workspace mode yet",
+        ];
+        for message in other_errors {
+            let mut state = LogCursor::default();
+            let response = ApiResponse::error(message);
+
+            assert!(latch_event(&mut state, &response).is_none(), "{message}");
+            assert_eq!(state.mode, None, "{message}");
+
+            // The follow read shows the error, and the next tick reads by number again.
+            let event = follow_event(&mut state, response);
+            assert!(
+                matches!(event, Some(LogEvent::FollowError(ref m)) if m == message),
+                "{message}: {event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_variant_error_after_the_connection_settled_is_shown() {
+        let mut state = LogCursor::default();
+        state.settle(ReadMode::Numbered);
+
+        assert!(latch_event(&mut state, &unknown_numbered_request()).is_none());
+        let event = follow_event(&mut state, unknown_numbered_request());
+
+        assert!(matches!(event, Some(LogEvent::FollowError(_))), "{event:?}");
+        assert!(!state.is_legacy());
+    }
+
+    #[test]
+    fn a_numbered_connection_that_changes_nothing_sends_no_mode_event() {
+        let mut state = LogCursor::default();
+
+        assert!(state.settle(ReadMode::Numbered).is_none());
+        assert_eq!(state.mode, Some(ReadMode::Numbered));
+        assert_eq!(state.epoch, 0);
+    }
+
+    #[test]
+    fn a_change_of_mode_resets_the_cursor_the_token_and_the_epoch() {
+        let mut state = LogCursor::default();
+        follow_event(&mut state, reply(Some("a"), &[4, 5, 6]));
+        state.settle(ReadMode::Numbered);
+        state.mode = None;
+
+        let event = state.settle(ReadMode::Legacy);
+
+        assert!(matches!(
+            event,
+            Some(LogEvent::ReadMode {
+                mode: ReadMode::Legacy,
+                reset: true
+            })
+        ));
+        assert_eq!(state.cursor, None);
+        assert_eq!(state.token, None);
+        assert_eq!(state.epoch, 1);
+
+        // The daemon was replaced by a newer one.
+        state.legacy_ts = 900;
+        state.mode = None;
+        let event = state.settle(ReadMode::Numbered);
+
+        assert!(matches!(
+            event,
+            Some(LogEvent::ReadMode {
+                mode: ReadMode::Numbered,
+                reset: true
+            })
+        ));
+        assert_eq!(state.legacy_ts, 0);
+        assert_eq!(state.epoch, 2);
+    }
+
+    #[test]
+    fn an_offset_page_asked_before_a_mode_change_is_dropped() {
+        let mut state = LogCursor::default();
+        state.settle(ReadMode::Legacy);
+        let page = || tail_reply(vec![legacy_line(1, "a")], 1);
+
+        // Asked at epoch 0. The settle above reset, so epoch 1 is current.
+        assert!(offset_page_event(&state, "web".to_string(), 0, 0, page()).is_none());
+        let event = offset_page_event(&state, "web".to_string(), 0, 1, page());
+        assert!(matches!(event, Some(LogEvent::OffsetPage { .. })));
+    }
+
+    #[test]
+    fn the_legacy_follow_reads_the_count_and_then_the_last_500_by_offset() {
+        let count = serde_json::to_value(legacy_count_request()).unwrap();
+        assert_eq!(count["type"], "get_logs");
+        assert_eq!(count["limit"], 0);
+        assert!(count.get("offset").is_none());
+
+        let tail = serde_json::to_value(legacy_tail_request(2600)).unwrap();
+        assert_eq!(tail["offset"], 2100);
+        assert_eq!(tail["limit"], 500);
+
+        let short = serde_json::to_value(legacy_tail_request(40)).unwrap();
+        assert_eq!(short["offset"], 0);
+    }
+
+    #[test]
+    fn the_legacy_count_comes_from_the_reply_or_shows_the_error() {
+        assert_eq!(legacy_count(tail_reply(Vec::new(), 12)).unwrap(), 12);
+
+        let error = legacy_count(ApiResponse::error("log query failed: busy")).unwrap_err();
+        assert!(matches!(error, LogEvent::FollowError(ref m) if m.contains("busy")));
+
+        let unexpected = legacy_count(status_response()).unwrap_err();
+        assert!(matches!(unexpected, LogEvent::FollowError(_)));
+    }
+
+    #[test]
+    fn the_legacy_follow_sends_only_lines_newer_than_the_newest_timestamp_before() {
+        let mut state = LogCursor::default();
+        let first = tail_reply(vec![legacy_line(10, "a"), legacy_line(20, "b")], 2);
+        let event = legacy_follow_event(&mut state, 2, first);
+        assert!(matches!(
+            event,
+            LogEvent::LegacyFollow { ref lines, total_count: 2 } if lines.len() == 2
+        ));
+        assert_eq!(state.legacy_ts, 20);
+
+        // A line stamped like the newest one is dropped. That is a loss legacy mode names.
+        let second = tail_reply(
+            vec![
+                legacy_line(10, "a"),
+                legacy_line(20, "b"),
+                legacy_line(20, "same millisecond"),
+                legacy_line(30, "c"),
+            ],
+            4,
+        );
+        let event = legacy_follow_event(&mut state, 4, second);
+        match event {
+            LogEvent::LegacyFollow { lines, total_count } => {
+                assert_eq!(total_count, 4);
+                assert_eq!(
+                    lines.iter().map(|l| l.content.as_str()).collect::<Vec<_>>(),
+                    ["c"]
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(state.legacy_ts, 30);
+    }
+
+    #[test]
+    fn the_legacy_total_is_the_first_reads_count_even_when_the_store_grew_since() {
+        let mut state = LogCursor::default();
+        // The tail was sized from a count of 1000. Three rows arrived before it was read.
+        let tail = tail_reply(vec![legacy_line(10, "a")], 1003);
+
+        let event = legacy_follow_event(&mut state, 1000, tail);
+
+        assert!(matches!(
+            event,
+            LogEvent::LegacyFollow {
+                total_count: 1000,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_legacy_tail_error_is_shown_and_keeps_the_timestamp() {
+        let mut state = LogCursor {
+            legacy_ts: 20,
+            ..LogCursor::default()
+        };
+
+        let event =
+            legacy_follow_event(&mut state, 9, ApiResponse::error("log query failed: busy"));
+
+        assert!(matches!(event, LogEvent::FollowError(ref m) if m.contains("busy")));
+        assert_eq!(state.legacy_ts, 20);
+    }
+
+    /// A socket that answers its first request with `response`.
+    async fn answering_client(label: &str, response: ApiResponse) -> (Client, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("zaz-tui-answer-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("answer.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut line = String::new();
+            let _ = tokio::io::BufReader::new(read).read_line(&mut line).await;
+            let mut bytes = serde_json::to_vec(&response).unwrap();
+            bytes.push(b'\n');
+            write.write_all(&bytes).await.unwrap();
+            // Keep the connection open until the test ends.
+            std::future::pending::<()>().await;
+        });
+        let client = Client::connect(&path).await.unwrap();
+        (client, dir)
+    }
+
+    #[tokio::test]
+    async fn an_unknown_variant_answer_to_a_page_read_latches_legacy_mode_and_drops_the_page() {
+        let (mut client, dir) = answering_client("latch", unknown_numbered_request()).await;
+        let mut cursor = LogCursor::default();
+        let (state_tx, _state_rx) = mpsc::channel(4);
+        let (logs_tx, mut logs_rx) = mpsc::channel(4);
+
+        let result = handle_command(
+            &mut client,
+            ClientCommand::FetchPage {
+                key: key("web"),
+                epoch: 0,
+            },
+            &mut cursor,
+            &state_tx,
+            &logs_tx,
+            Path::new("/unused"),
+        )
+        .await;
+
+        assert!(result.is_ok());
+        assert!(cursor.is_legacy());
+        match logs_rx.try_recv() {
+            Ok(LogEvent::ReadMode {
+                mode: ReadMode::Legacy,
+                ..
+            }) => {}
+            other => panic!("expected the legacy latch, got {other:?}"),
+        }
+        assert!(logs_rx.try_recv().is_err(), "the page is dropped");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_offset_page_read_answers_with_the_page_or_the_error() {
+        let page = tail_reply(vec![legacy_line(1, "a")], 7);
+        let (mut client, dir) = answering_client("offset", page).await;
+        let mut cursor = LogCursor::default();
+        let (state_tx, _state_rx) = mpsc::channel(4);
+        let (logs_tx, mut logs_rx) = mpsc::channel(4);
+
+        let command = || ClientCommand::FetchOffsetPage {
+            name: "web".to_string(),
+            offset: 400,
+            limit: 200,
+            epoch: 0,
+        };
+        handle_command(
+            &mut client,
+            command(),
+            &mut cursor,
+            &state_tx,
+            &logs_tx,
+            Path::new("/unused"),
+        )
+        .await
+        .unwrap();
+
+        match logs_rx.try_recv() {
+            Ok(LogEvent::OffsetPage {
+                name,
+                offset,
+                lines,
+                total_count,
+            }) => {
+                assert_eq!(
+                    (name.as_str(), offset, lines.len(), total_count),
+                    ("web", 400, 1, 7)
+                );
+            }
+            other => panic!("expected an offset page, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(dir);
+
+        let event = offset_page_event(
+            &cursor,
+            "web".to_string(),
+            400,
+            0,
+            ApiResponse::error("log query failed: busy"),
+        );
+        assert!(
+            matches!(event, Some(LogEvent::OffsetPageError { offset: 400, ref message, .. }) if message.contains("busy"))
         );
     }
 }

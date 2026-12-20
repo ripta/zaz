@@ -705,7 +705,7 @@ impl Supervisor {
                 false,
             ),
             ApiRequest::GetEnv { project } => (self.route_env(project).await, false),
-            ApiRequest::Identify => (
+            ApiRequest::Identify | ApiRequest::GetLogsByNumber { .. } => (
                 ApiResponse::error("not supported in workspace mode yet"),
                 false,
             ),
@@ -1671,6 +1671,34 @@ mod tests {
         match response {
             ApiResponse::Error { message } => assert!(message.contains("requires a project")),
             other => panic!("expected Error, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_by_number_is_not_supported_in_workspace_mode_yet() {
+        let mut sup = test_supervisor();
+        sup.members.push(member("api", "/repo/api/zaz.toml"));
+
+        for form in [
+            zaz_daemon::NumberedForm::Follow,
+            zaz_daemon::NumberedForm::Page,
+        ] {
+            let (response, is_shutdown) = sup
+                .handle_request(ApiRequest::GetLogsByNumber {
+                    form,
+                    name: "*".to_string(),
+                    after: None,
+                    before: None,
+                    limit: 10,
+                })
+                .await;
+            assert!(!is_shutdown);
+            match response {
+                ApiResponse::Error { message } => {
+                    assert_eq!(message, "not supported in workspace mode yet")
+                }
+                other => panic!("expected Error, got {:?}", other),
+            }
         }
     }
 

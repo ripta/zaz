@@ -608,7 +608,7 @@ impl DaemonHost {
             ApiRequest::GetEnv { .. } => ApiResponse::Env {
                 report: snapshot.env.clone(),
             },
-            request @ ApiRequest::GetLogs { .. } => {
+            request @ (ApiRequest::GetLogs { .. } | ApiRequest::GetLogsByNumber { .. }) => {
                 if let Err(e) = logs.drain() {
                     tracing::error!(error = %e, "log drain error");
                 }
@@ -725,6 +725,9 @@ fn answer_unloaded(
             has_more: None,
             offset: None,
         },
+        request @ ApiRequest::GetLogsByNumber { .. } => {
+            crate::engine::numbered_answer_without_store(&request)
+        }
         ApiRequest::GetEnv { .. } => ApiResponse::Env {
             report: EnvReport {
                 status: DaemonStatus::Starting,
@@ -761,6 +764,7 @@ fn answer_unloaded(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::NumberedForm;
     use crate::time::testing::ManualClock;
     use std::time::Duration;
 
@@ -982,6 +986,87 @@ mod tests {
         }
 
         fixture.host.shutdown().await.unwrap();
+    }
+
+    fn numbered(form: NumberedForm) -> ApiRequest {
+        ApiRequest::GetLogsByNumber {
+            form,
+            name: "*".to_string(),
+            after: Some(10),
+            before: None,
+            limit: 50,
+        }
+    }
+
+    /// A numbered reply with no lines and no token: the daemon has no store yet.
+    fn assert_no_store(response: &ApiResponse) {
+        let ApiResponse::NumberedLogs {
+            lines,
+            store_token,
+            dropped,
+            ..
+        } = response
+        else {
+            panic!("expected a numbered reply, got {response:?}");
+        };
+        assert!(lines.is_empty(), "{response:?}");
+        assert_eq!(store_token, &None, "{response:?}");
+        assert_eq!(*dropped, 0);
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_is_starting_answers_both_numbered_forms_with_no_lines_and_no_token() {
+        let mut fixture = Fixture::with_fifo();
+        fixture.host.begin_first_load();
+
+        let follow = fixture.request(numbered(NumberedForm::Follow)).await;
+        assert_no_store(&follow);
+        assert!(matches!(
+            follow,
+            ApiResponse::NumberedLogs {
+                skipped: Some(0),
+                rows_before: None,
+                ..
+            }
+        ));
+
+        let page = fixture.request(numbered(NumberedForm::Page)).await;
+        assert_no_store(&page);
+        assert!(matches!(
+            page,
+            ApiResponse::NumberedLogs {
+                skipped: None,
+                rows_before: Some(0),
+                ..
+            }
+        ));
+
+        // A malformed read is refused whether or not a store exists.
+        let malformed = fixture
+            .request(ApiRequest::GetLogsByNumber {
+                form: NumberedForm::Follow,
+                name: "web".to_string(),
+                after: None,
+                before: None,
+                limit: 5,
+            })
+            .await;
+        assert!(message(&malformed).contains("follow form"), "{malformed:?}");
+
+        fixture.feed("A=1\n");
+        fixture.host.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_daemon_in_load_error_answers_numbered_reads_with_no_lines_and_no_token() {
+        let mut fixture = Fixture::with_fifo();
+        std::fs::remove_file(fixture.dir.path().join("slow.env")).unwrap();
+        fixture.host.begin_first_load();
+        fixture.next_outcome().await;
+        assert!(fixture.host.state().load_error.is_some());
+
+        assert_no_store(&fixture.request(numbered(NumberedForm::Follow)).await);
+        assert_no_store(&fixture.request(numbered(NumberedForm::Page)).await);
     }
 
     #[tokio::test]
@@ -1834,6 +1919,55 @@ mod tests {
         assert!(
             seen,
             "the task's output should be readable during the apply"
+        );
+
+        fixture.host.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn numbered_reads_answer_in_full_while_the_first_startup_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("zaz.toml"), LOGGING_CONFIG).unwrap();
+        let mut fixture = Fixture::at(dir);
+        fixture.host.begin_first_load();
+        let outcome = fixture.outcomes.recv().await.unwrap();
+
+        let (commands_tx, mut commands) = mpsc::channel(8);
+        let poll = async {
+            for _ in 0..20 {
+                let (_, reply) = probe(
+                    &commands_tx,
+                    Duration::from_millis(100),
+                    ApiRequest::GetLogsByNumber {
+                        form: NumberedForm::Follow,
+                        name: "*".to_string(),
+                        after: None,
+                        before: None,
+                        limit: 100,
+                    },
+                )
+                .await;
+
+                if let ApiResponse::NumberedLogs {
+                    lines, store_token, ..
+                } = reply
+                {
+                    if lines
+                        .iter()
+                        .any(|l| l.line.content.contains("hello-from-task"))
+                    {
+                        return store_token;
+                    }
+                }
+            }
+
+            None
+        };
+        let ((), token) = tokio::join!(fixture.host.finish_run(outcome, &mut commands), poll);
+
+        assert!(
+            token.is_some(),
+            "the task's output should be readable by number during the apply, with a token"
         );
 
         fixture.host.shutdown().await.unwrap();

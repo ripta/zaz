@@ -106,49 +106,17 @@ impl StyleRenderer for MultiPaneStyle {
         // Handle Ctrl+key combinations first
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
-                KeyCode::Char('d') => {
-                    // Half page down in focused pane
+                KeyCode::Char('d') | KeyCode::Char('u') => {
+                    // Half page in the focused pane
                     if let Some(process) = self.get_process_at_index(app, app.selected_pane) {
                         let pane = app.selected_pane;
-                        let total = app.logs.total_count(&process.name);
-                        let visible_height =
-                            app.pane_visible_height.get(&pane).copied().unwrap_or(20);
-                        let half_page = visible_height / 2;
-                        let max_scroll = total.saturating_sub(visible_height);
-
-                        // Sync scroll position from follow mode before disabling
-                        let is_following = app.pane_follow.get(&pane).copied().unwrap_or(true);
-                        let current = if is_following {
-                            max_scroll
+                        let half_page = (app.pane_height(pane) / 2) as isize;
+                        let delta = if key.code == KeyCode::Char('d') {
+                            half_page
                         } else {
-                            app.get_pane_scroll(pane)
+                            -half_page
                         };
-                        app.pane_follow.insert(pane, false);
-
-                        app.set_pane_scroll(pane, (current + half_page).min(max_scroll));
-                    }
-                    return KeyResult::Handled;
-                }
-                KeyCode::Char('u') => {
-                    // Half page up in focused pane
-                    if let Some(process) = self.get_process_at_index(app, app.selected_pane) {
-                        let pane = app.selected_pane;
-                        let total = app.logs.total_count(&process.name);
-                        let visible_height =
-                            app.pane_visible_height.get(&pane).copied().unwrap_or(20);
-                        let half_page = visible_height / 2;
-                        let max_scroll = total.saturating_sub(visible_height);
-
-                        // Sync scroll position from follow mode before disabling
-                        let is_following = app.pane_follow.get(&pane).copied().unwrap_or(true);
-                        let current = if is_following {
-                            max_scroll
-                        } else {
-                            app.get_pane_scroll(pane)
-                        };
-                        app.pane_follow.insert(pane, false);
-
-                        app.set_pane_scroll(pane, current.saturating_sub(half_page));
+                        app.scroll_pane(pane, &process.name, delta, false);
                     }
                     return KeyResult::Handled;
                 }
@@ -249,62 +217,26 @@ impl StyleRenderer for MultiPaneStyle {
 
             // Per-pane scrolling
             KeyCode::Char('g') => {
-                app.set_pane_scroll(app.selected_pane, 0);
-                app.pane_follow.insert(app.selected_pane, false);
+                app.scroll_pane_to_top(app.selected_pane);
                 KeyResult::Handled
             }
             KeyCode::Char('G') => {
                 // Scroll to bottom of focused pane
                 if let Some(process) = self.get_process_at_index(app, app.selected_pane) {
-                    let total = app.logs.total_count(&process.name);
-                    let visible_height = app
-                        .pane_visible_height
-                        .get(&app.selected_pane)
-                        .copied()
-                        .unwrap_or(20);
-                    let max_scroll = total.saturating_sub(visible_height);
-                    app.set_pane_scroll(app.selected_pane, max_scroll);
-                    app.pane_follow.insert(app.selected_pane, true);
+                    app.scroll_pane_to_bottom(app.selected_pane, &process.name);
                 }
                 KeyResult::Handled
             }
-            KeyCode::PageUp => {
+            KeyCode::PageUp | KeyCode::PageDown => {
                 if let Some(process) = self.get_process_at_index(app, app.selected_pane) {
                     let pane = app.selected_pane;
-                    let total = app.logs.total_count(&process.name);
-                    let visible_height = app.pane_visible_height.get(&pane).copied().unwrap_or(20);
-                    let max_scroll = total.saturating_sub(visible_height);
-
-                    // Sync scroll position from follow mode before disabling
-                    let is_following = app.pane_follow.get(&pane).copied().unwrap_or(true);
-                    let current = if is_following {
-                        max_scroll
+                    let page = app.pane_height(pane) as isize;
+                    let delta = if key.code == KeyCode::PageDown {
+                        page
                     } else {
-                        app.get_pane_scroll(pane)
+                        -page
                     };
-                    app.pane_follow.insert(pane, false);
-
-                    app.set_pane_scroll(pane, current.saturating_sub(visible_height));
-                }
-                KeyResult::Handled
-            }
-            KeyCode::PageDown => {
-                if let Some(process) = self.get_process_at_index(app, app.selected_pane) {
-                    let pane = app.selected_pane;
-                    let total = app.logs.total_count(&process.name);
-                    let visible_height = app.pane_visible_height.get(&pane).copied().unwrap_or(20);
-                    let max_scroll = total.saturating_sub(visible_height);
-
-                    // Sync scroll position from follow mode before disabling
-                    let is_following = app.pane_follow.get(&pane).copied().unwrap_or(true);
-                    let current = if is_following {
-                        max_scroll
-                    } else {
-                        app.get_pane_scroll(pane)
-                    };
-                    app.pane_follow.insert(pane, false);
-
-                    app.set_pane_scroll(pane, (current + visible_height).min(max_scroll));
+                    app.scroll_pane(pane, &process.name, delta, false);
                 }
                 KeyResult::Handled
             }
@@ -320,9 +252,9 @@ impl StyleRenderer for MultiPaneStyle {
             KeyCode::Char('R') => KeyResult::RestartAll,
             KeyCode::Char('c') => {
                 if let Some(process) = self.get_process_at_index(app, app.selected_pane) {
-                    app.logs.clear_view(&process.name);
+                    app.logs.clear_log_view(&process.name);
                 }
-                app.set_pane_scroll(app.selected_pane, 0);
+                app.pane_anchor.insert(app.selected_pane, 0);
                 app.pane_loading.insert(app.selected_pane, false);
                 KeyResult::SetStatus("Logs cleared".to_string())
             }
@@ -330,9 +262,13 @@ impl StyleRenderer for MultiPaneStyle {
             // Follow mode (per-pane)
             KeyCode::Char('F') => {
                 let pane = app.selected_pane;
-                let current = app.pane_follow.get(&pane).copied().unwrap_or(true);
-                app.pane_follow.insert(pane, !current);
-                let status = if !current {
+                if let Some(process) = self.get_process_at_index(app, pane) {
+                    app.toggle_pane_follow(pane, &process.name);
+                } else {
+                    let current = app.is_pane_following(pane);
+                    app.pane_follow.insert(pane, !current);
+                }
+                let status = if app.is_pane_following(pane) {
                     "Follow mode ON (this pane)"
                 } else {
                     "Follow mode OFF (this pane)"
@@ -410,13 +346,8 @@ impl StyleRenderer for MultiPaneStyle {
 
     fn log_dimensions(&self, app: &App) -> (usize, usize) {
         if let Some(process) = self.get_process_at_index(app, app.selected_pane) {
-            let total = app.logs.total_count(&process.name);
-            let visible_height = app
-                .pane_visible_height
-                .get(&app.selected_pane)
-                .copied()
-                .unwrap_or(20);
-            (visible_height, total)
+            let total = app.logs.log_total(&process.name);
+            (app.pane_height(app.selected_pane), total)
         } else {
             (20, 0)
         }
@@ -499,35 +430,13 @@ impl MultiPaneStyle {
     }
 
     /// Scroll the focused pane by the given amount (positive = down, negative = up).
+    ///
+    /// A pane that follows keeps following when the scroll ends at the newest window.
     fn scroll_pane(&self, app: &mut App, direction: i32) {
         let pane = app.selected_pane;
 
-        // Get the process for this pane to calculate log count
         if let Some(process) = self.get_process_at_index(app, pane) {
-            let total = app.logs.total_count(&process.name);
-            let visible_height = app.pane_visible_height.get(&pane).copied().unwrap_or(20);
-            let max_scroll = total.saturating_sub(visible_height);
-
-            // Sync scroll position from follow mode before disabling
-            let is_following = app.pane_follow.get(&pane).copied().unwrap_or(true);
-            let current = if is_following {
-                max_scroll
-            } else {
-                app.get_pane_scroll(pane)
-            };
-
-            let new_scroll = if direction > 0 {
-                (current + 1).min(max_scroll)
-            } else {
-                current.saturating_sub(1)
-            };
-
-            app.set_pane_scroll(pane, new_scroll);
-
-            // Disable follow mode when manually scrolling
-            if new_scroll < max_scroll {
-                app.pane_follow.insert(pane, false);
-            }
+            app.scroll_pane(pane, &process.name, direction.signum() as isize, true);
         }
     }
 
@@ -776,21 +685,17 @@ impl MultiPaneStyle {
 
         use crate::logs::timestamp_to_day;
 
-        let total_lines = app.logs.total_count(&process.name);
         let visible_height = area.height.saturating_sub(2) as usize;
 
         // Per-pane scroll handling
-        let is_following = app.pane_follow.get(&pane_index).copied().unwrap_or(true);
-        let scroll_offset = if is_following {
-            total_lines.saturating_sub(visible_height)
-        } else {
-            let stored = app.get_pane_scroll(pane_index);
-            stored.min(total_lines.saturating_sub(visible_height))
-        };
-
-        let display_lines =
-            app.logs
-                .get_display_lines(&process.name, scroll_offset, visible_height);
+        let view = app.logs.log_view(
+            &process.name,
+            app.pane_view_anchor(pane_index),
+            visible_height,
+        );
+        let total_lines = view.total;
+        let scroll_offset = view.first_position;
+        let display_lines = view.entries;
 
         // Format title with process info
         let info = match process.kind {
@@ -813,7 +718,7 @@ impl MultiPaneStyle {
 
         let line_range = if total_lines > 0 {
             let start = scroll_offset + 1;
-            let end = (scroll_offset + visible_height).min(total_lines);
+            let end = (scroll_offset + display_lines.len()).min(total_lines);
             format!(" ({}-{}/{}{})", start, end, total_lines, loading_indicator)
         } else {
             " (empty)".to_string()
@@ -893,12 +798,17 @@ impl MultiPaneStyle {
             })
             .collect();
 
-        let list = List::new(items).block(
-            Block::default()
-                .title(Span::styled(title, Style::default().fg(status_color)))
-                .borders(Borders::ALL)
-                .border_style(border_style),
-        );
+        let mut block = Block::default()
+            .title(Span::styled(title, Style::default().fg(status_color)))
+            .borders(Borders::ALL)
+            .border_style(border_style);
+        if let Some(error) = app.log_view_error(&process.name) {
+            block = block.title_bottom(Line::from(Span::styled(
+                format!(" {error} "),
+                Style::default().fg(Color::Red),
+            )));
+        }
+        let list = List::new(items).block(block);
 
         frame.render_widget(list, area);
     }
@@ -971,7 +881,7 @@ impl MultiPaneStyle {
             ),
         };
 
-        let mut lines = vec![Line::from(vec![
+        let mut status_spans = vec![
             Span::raw(" "),
             connection_status,
             Span::raw(" "),
@@ -981,8 +891,18 @@ impl MultiPaneStyle {
             Span::raw(" Follow "),
             Span::styled(follow_icon, follow_style),
             Span::raw(&filter_status),
-            Span::raw(" │ [q]uit [r]estart [?]help"),
-        ])];
+        ];
+        let notices = app
+            .reduced_mode_notice()
+            .map(str::to_string)
+            .into_iter()
+            .chain(app.dropped_notice());
+        for notice in notices {
+            status_spans.push(Span::raw(" │ "));
+            status_spans.push(Span::styled(notice, Style::default().fg(Color::Yellow)));
+        }
+        status_spans.push(Span::raw(" │ [q]uit [r]estart [?]help"));
+        let mut lines = vec![Line::from(status_spans)];
 
         if let Some(msg) = app.active_transient_message() {
             let style = if msg.is_error {
