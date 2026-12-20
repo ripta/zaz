@@ -261,12 +261,14 @@ The hook runs in the background, so a slow one never holds the daemon. The
 service spawns when the hook ends. The hook has no timeout. A hook that hangs
 holds its service, and every service chained after it in the same apply, until
 the hook ends. The service's own log says what a held start waits on, for
-example `waiting to start: 'db' in group 'app' is running its cleanup command`.
-A hung hook ends when its start is replaced. `zaz restart <group>` replaces the starts of every
-service in the group, which kills the hung hook and runs it again. If the hook is still hung, the
-chain waits behind it again. The `zaz_restart_process` MCP tool, and `r` on the selected process in the
-TUI, restart one service. That kills only that service's hook and frees the starts chained behind it.
-A stop, a reload that rebuilds the group, and a daemon shutdown also kill the hook.
+example `waiting to start: 'db' in group 'app' is running its cleanup
+command`. A hung hook ends when its start is replaced. `zaz restart <group>`
+replaces the starts of every service in the group, which kills the hung hook
+and runs it again. If the hook is still hung, the chain waits behind it again.
+The `zaz_restart_process` MCP tool, and `r` on the selected process in the
+TUI, restart one service. That kills only that service's hook and frees the
+starts chained behind it. A stop, a reload that rebuilds the group, and a
+daemon shutdown also kill the hook.
 
 `stop_command` replaces the signal everywhere a service is stopped: on
 restart, on daemon shutdown, and on config reload. That is why setting
@@ -315,12 +317,12 @@ there restarts as usual. A file change is acted on once the reload returns.
 The reply comes once the stops are done. It does not wait for a service's
 `delay` or `cleanup_command`. A rebuilt group reads `Running`, and a service
 that has not spawned yet reads `Pending`, until its start falls due. A restart
-request is accepted meanwhile, and it replaces the pending start. A manual restart of a service
-that crashed waits out its `delay` like any other start. The same holds when the daemon first
-starts its services.
+request is accepted meanwhile, and it replaces the pending start. A manual
+restart of a service that crashed waits out its `delay` like any other start.
+The same holds when the daemon first starts its services.
 
-A save that arrives sooner than a `delay` after the last one keeps postponing that start, because
-each new trigger restarts the delay.
+A save that arrives sooner than a `delay` after the last one keeps postponing
+that start, because each new trigger restarts the delay.
 
 A rebuilt group obeys `depends_on` like a group at startup. It waits until
 every group it lists is `Ready`, and starts when the last of them is. It is
@@ -396,17 +398,20 @@ A check whose variables do not expand, or whose shell will not spawn, fails
 the service immediately rather than polling to the timeout. Neither gets
 better inside the window.
 
-A group holds at `Running` until every service in it that declares a `ready_check` has answered.
-Only then does it become `Ready`. Groups listing it in `depends_on` wait on that, which is the point
-of the feature: a dependent starts once the thing it depends on can actually take work. A check that
-runs out its window makes its group `Failed` and every group waiting behind it `Skipped`.
+A group holds at `Running` until every service in it that declares a
+`ready_check` has answered. Only then does it become `Ready`. Groups listing
+it in `depends_on` wait on that, which is the point of the feature: a
+dependent starts once the thing it depends on can actually take work. A check
+that runs out its window makes its group `Failed` and every group waiting
+behind it `Skipped`.
 
-Other things hold a group's first `Ready` too. A pending start does, including a service that waits
-out its `delay` or runs its `cleanup_command`. So does a service that a restart signalled and has
-not respawned. A service that crash-restarts before the group's first `Ready` holds it only when it
-has a `ready_check`. One without a check counts as ready the instant it spawns, so its backoff does
-not hold the group. A service that cannot start, because its command does not expand or will not
-spawn, fails its group.
+Other things hold a group's first `Ready` too. A pending start does, including
+a service that waits out its `delay` or runs its `cleanup_command`. So does a
+service that a restart signalled and has not respawned. A service that
+crash-restarts before the group's first `Ready` holds it only when it has a
+`ready_check`. One without a check counts as ready the instant it spawns, so
+its backoff does not hold the group. A service that cannot start, because its
+command does not expand or will not spawn, fails its group.
 
 Only a group's first transition to `Ready` is gated. A group that has
 already reached it keeps it while a crashed service respawns and checks

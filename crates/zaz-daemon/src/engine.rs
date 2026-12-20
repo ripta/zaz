@@ -8979,21 +8979,37 @@ stop_timeout = "{timeout}"
         let temp_dir = TempDir::new().unwrap();
         let paths = hook_paths(temp_dir.path());
 
-        write_stop_hook_config(&paths, "5s", true, r#"cleanup_command = "seq 5000""#);
+        // The hook prints its flood and then waits on a gate file, so it is still running when the
+        // start returns however slow the machine is.
+        let gate = temp_dir.path().join("gate");
+        write_stop_hook_config(
+            &paths,
+            "5s",
+            true,
+            &format!(
+                "cleanup_command = \"seq 5000; while [ ! -f '{gate}' ]; do sleep 0.05; done\"",
+                gate = gate.display(),
+            ),
+        );
 
         let mut engine = stubborn_engine(&paths.config);
-        let began = Instant::now();
-        let started = tokio::time::timeout(Duration::from_secs(10), engine.startup()).await;
+        let started = tokio::time::timeout(Duration::from_secs(60), engine.startup()).await;
 
         assert!(started.is_ok(), "start stalled behind the cleanup hook");
         started.unwrap().unwrap();
         assert!(
-            began.elapsed() < Duration::from_secs(2),
-            "the start returns before the hook ends"
+            engine.cleanups_running(None),
+            "the start returns while the hook still runs"
+        );
+        assert!(
+            read_trace(&paths.trace).is_empty(),
+            "the service waits for its hook"
         );
 
+        std::fs::write(&gate, "").unwrap();
+
         let mut last = false;
-        for _ in 0..400 {
+        for _ in 0..1200 {
             engine.check_services().await.unwrap();
             engine.process_incoming_logs().unwrap();
             last = engine
@@ -10733,7 +10749,8 @@ command = "true"
     #[tokio::test]
     async fn status_shows_the_first_service_running_while_the_next_waits_out_its_delay() {
         let mut waits = ServiceCommand::new("waits", "sleep 30");
-        waits.delay = Some(zaz_config::HumanDuration::from_millis(600));
+        // Nothing advances the clock, so the delay never passes while the test observes.
+        waits.delay = Some(zaz_config::HumanDuration::from_millis(3_600_000));
         let mut group = test_service_group("g", "sleep 30");
         group.services.push(waits);
         let mut engine = create_test_engine(vec![group]);
@@ -12396,9 +12413,23 @@ no_pty = true
         );
 
         engine.restart_group("g").await.unwrap();
-        let started = Instant::now();
-        while started.elapsed() < Duration::from_millis(1500) {
+
+        let mut cleanups = read_trace(&trace);
+        for _ in 0..1500 {
             engine.check_services().await.unwrap();
+            cleanups = read_trace(&trace);
+            if cleanups.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(cleanups.len(), 2, "both cleanups ran: {cleanups:?}");
+
+        // A stale crash restart that survived would fall due, and run a third cleanup, once the
+        // clock passes its backoff. Jump the clock far past it and give the hook time to write.
+        let later = Instant::now() + Duration::from_secs(3_600);
+        for _ in 0..100 {
+            engine.check_services_at(later).await.unwrap();
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let cleanups = read_trace(&trace);
@@ -12500,6 +12531,9 @@ no_pty = true
 
     /// A drain cut short during a delayed start loses nothing. Catches the delay sleeping inside
     /// the drain, where a dropped future takes the start with it.
+    ///
+    /// Every drain is cut at its first await, and the delay is an hour that only the injected
+    /// clock passes, so the outcome never depends on how fast the machine is.
     #[tokio::test]
     async fn a_drain_cut_short_during_a_delayed_start_still_starts_the_service() {
         use tempfile::TempDir;
@@ -12512,7 +12546,7 @@ no_pty = true
             &config_path,
             "[[group.task]]\nname = \"t\"\ncommand = \"true\"\n",
             &format!(
-                "[[group.service]]\nname = \"s\"\nno_pty = true\ndelay = \"600ms\"\n\
+                "[[group.service]]\nname = \"s\"\nno_pty = true\ndelay = \"1h\"\n\
                  command = \"echo start >> '{trace}'; sleep 30\"\n",
                 trace = trace.display(),
             ),
@@ -12520,21 +12554,19 @@ no_pty = true
 
         let mut engine = stubborn_engine(&config_path);
         engine.startup().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
 
-        let _ = tokio::time::timeout(
-            Duration::from_millis(200),
-            engine.process_task_completions(),
-        )
-        .await;
+        let later = Instant::now() + Duration::from_secs(7_200);
+        let mut ran = Vec::new();
+        for _ in 0..1500 {
+            let _ = tokio::time::timeout(Duration::ZERO, engine.process_task_completions()).await;
+            engine.advance_starts(later);
 
-        let started = Instant::now();
-        while started.elapsed() < Duration::from_millis(2500) && read_trace(&trace).is_empty() {
-            engine.check_services().await.unwrap();
-            let _ = engine.process_task_completions().await;
+            ran = read_trace(&trace);
+            if !ran.is_empty() {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let ran = read_trace(&trace);
         engine.shutdown().await.unwrap();
 
         assert_eq!(ran, ["start"]);
