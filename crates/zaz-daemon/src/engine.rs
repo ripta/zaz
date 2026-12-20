@@ -2534,6 +2534,8 @@ impl Engine {
             "spawning group tasks"
         );
 
+        self.drop_owed_actions(group_name);
+
         // Get group configuration
         let (tasks, executors) = {
             let Some(group) = self.groups.get_mut(group_name) else {
@@ -3141,7 +3143,7 @@ impl Engine {
 
             self.settle_or_hold(&owed.group, phase, owed.cascade, stopping)
                 .await;
-            self.owed_service_actions.remove(at);
+            self.drop_owed_actions(&owed.group);
         }
 
         self.update_state();
@@ -4310,6 +4312,7 @@ impl Engine {
     /// Mark a group as waiting for its dependencies.
     fn mark_waiting(&mut self, group_name: &str) {
         self.cancel_starts(group_name, true);
+        self.drop_owed_actions(group_name);
 
         if let Some(group) = self.groups.get_mut(group_name) {
             group.state.status = GroupStatus::Waiting;
@@ -4317,6 +4320,15 @@ impl Engine {
             group.waiting_trigger = None;
             group.left_to_batch = false;
         }
+    }
+
+    /// Forget the service actions a cut-short drain still owes a group.
+    ///
+    /// A new run of the group, or parking it, supersedes them. A replay would otherwise signal the
+    /// services again, or mark the group `Ready` past its dependency gate.
+    pub(super) fn drop_owed_actions(&mut self, group_name: &str) {
+        self.owed_service_actions
+            .retain(|owed| owed.group != group_name);
     }
 
     /// Keep the trigger that sent a rebuilt group to wait, for its release.
@@ -4432,8 +4444,6 @@ impl Engine {
                 .and_then(|group| group.waiting_trigger.clone());
 
             self.mark_waiting(&group_name);
-            self.owed_service_actions
-                .retain(|owed| owed.group != group_name);
 
             if let Some(group) = self.groups.get_mut(&group_name) {
                 group.waiting_trigger = trigger;
@@ -4839,6 +4849,8 @@ impl Engine {
     /// The group keeps the record, so the drain acts only while this instance of the group
     /// still holds it.
     fn queue_service_action(&mut self, group_name: &str, should_start: bool, cascade: bool) {
+        self.drop_owed_actions(group_name);
+
         let Some(group) = self.groups.get_mut(group_name) else {
             return;
         };
@@ -5905,22 +5917,12 @@ mod tests {
         };
         engine.task_completion_tx.send(completion).await.unwrap();
 
-        // Process - this should queue service action
+        // The group holds no queued action, so the drain drops the completion and acts on nothing.
         engine.process_task_completions().await;
 
-        // The service action is processed and queues to handle_service_action.
-        // For groups without services, handle_service_action sets status to Ready
-        // and triggers dependents. Check that the signal was processed
-        // (running_tasks unchanged since __service_start__ isn't added to running_tasks).
-        // The actual status depends on whether handle_service_action ran.
         let group = engine.groups.get("mygroup").unwrap();
-        // Group either stays Pending (service action queued but not fully processed)
-        // or becomes Ready (if handle_service_action completed)
-        assert!(
-            group.state.status == GroupStatus::Pending || group.state.status == GroupStatus::Ready,
-            "Expected Pending or Ready for service start signal, got {:?}",
-            group.state.status
-        );
+        assert_eq!(group.state.status, GroupStatus::Pending);
+        assert!(engine.owed_service_actions.is_empty());
     }
 
     #[tokio::test]
@@ -6998,11 +7000,11 @@ mod tests {
     }
 
     // =========================================================================
-    // trigger_dependents() and cascade tests
+    // reach_ready() and cascade tests
     // =========================================================================
 
     #[tokio::test]
-    async fn test_trigger_dependents_starts_waiting_group() {
+    async fn test_reach_ready_starts_waiting_group() {
         // b depends on a
         let groups = vec![
             test_group("a", &["task1"]),
@@ -7029,7 +7031,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_trigger_dependents_multiple_dependents() {
+    async fn test_reach_ready_multiple_dependents() {
         // b and c both depend on a
         let groups = vec![
             test_group("a", &["task1"]),
@@ -7053,7 +7055,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_trigger_dependents_partial_deps_satisfied() {
+    async fn test_reach_ready_partial_deps_satisfied() {
         // a depends on both b and c
         let groups = vec![
             test_group("b", &["task1"]),
@@ -9596,9 +9598,9 @@ command = "true"
     }
 
     #[tokio::test]
-    async fn test_trigger_dependents_on_restart_does_nothing_for_ready_groups() {
-        // This test documents the current behavior: trigger_dependents only affects
-        // groups that are in waiting state. For restart cascading, use cascade_service_restart.
+    async fn test_reach_ready_on_restart_does_nothing_for_ready_groups() {
+        // This test documents the current behavior: reach_ready only releases groups that are
+        // waiting. For restart cascading, use cascade_service_restart.
         let groups = vec![
             test_group("a", &["task1"]),
             test_group_with_deps("b", &["task1"], &["a"]),
@@ -9609,7 +9611,7 @@ command = "true"
         engine.groups.get_mut("a").unwrap().state.status = GroupStatus::Ready;
         engine.groups.get_mut("b").unwrap().state.status = GroupStatus::Ready;
 
-        // Call trigger_dependents (simulating what happens after a restart)
+        // Reach ready, as a group does after a restart
         engine.reach_ready("a", Stopping::NONE);
 
         // b should still be Ready (not Running) because it wasn't waiting
@@ -12846,6 +12848,46 @@ no_pty = true
         engine.shutdown().await.unwrap();
     }
 
+    /// A manual `restart_all` that parks a group takes back the action a cut-short drain owed it.
+    /// Catches a replay of the old action, which signals the services of a group that waits on a
+    /// dependency and marks it `Ready` past its gate.
+    #[tokio::test]
+    async fn restart_all_parking_a_group_drops_the_action_owed_to_it() {
+        let mut dep = test_group_with_command("dep", &["t"], "sleep 30");
+        dep.depends_on = vec![];
+        let mut engine = create_test_engine(vec![
+            dep,
+            group_of("s", &["dep"], vec![svc("s", "sleep 30")]),
+        ]);
+
+        push_owed(&mut engine, "s", true, false, false);
+        engine.restart_all().await.unwrap();
+
+        assert_eq!(group_status(&engine, "s"), GroupStatus::Waiting);
+        assert!(engine.owed_service_actions.is_empty());
+
+        engine.process_task_completions().await;
+
+        assert_eq!(group_status(&engine, "s"), GroupStatus::Waiting);
+        assert_eq!(running_services(&engine, "s"), [false]);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A manual restart of a group takes back the action a cut-short drain owed it, since the
+    /// restart queues its own. Catches a stale action that replays beside the new one.
+    #[tokio::test]
+    async fn restarting_a_group_drops_the_action_owed_to_its_earlier_run() {
+        let mut engine = create_test_engine(vec![test_service_group("g", "sleep 30")]);
+
+        push_owed(&mut engine, "g", true, false, true);
+        engine.restart_group("g").await.unwrap();
+
+        assert!(engine.owed_service_actions.is_empty());
+
+        engine.shutdown().await.unwrap();
+    }
+
     /// A service without a `ready_check` that crashes before its group's first `Ready` does not
     /// hold that `Ready`, since it counts as ready the instant it spawns.
     #[tokio::test]
@@ -14707,7 +14749,7 @@ no_pty = true
         let temp_dir = TempDir::new().unwrap();
         let moved = temp_dir.path().join("moved");
         let leave = format!(
-            "exec perl -MPOSIX -e 'setpgid(0, getpgrp(getppid())) or die; open(F, \">{}\"); close(F); sleep 5'",
+            "exec perl -MPOSIX -e 'setpgid(0, getpgrp(getppid())) or die; open(F, \">{}\"); close(F); sleep 1'",
             moved.display()
         );
         let mut engine = create_test_engine(vec![group_of(

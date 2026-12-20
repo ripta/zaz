@@ -862,6 +862,8 @@ impl Engine {
         should_start: bool,
         chain: &mut StartChain,
     ) {
+        self.drop_owed_actions(group_name);
+
         let (plan, to_signal) = self.plan_service_starts(group_name, should_start, chain);
 
         for idx in to_signal {
