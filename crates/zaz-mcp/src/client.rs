@@ -53,6 +53,7 @@ pub async fn fetch_logs(socket_path: &Path, req: &LogsRequest) -> Result<LogsPag
             offset: req.offset,
             limit: req.limit,
             search: req.search.clone(),
+            exclude_silenced: None,
         })
         .await?;
     match response {

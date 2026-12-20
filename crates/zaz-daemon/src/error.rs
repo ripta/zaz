@@ -113,9 +113,12 @@ pub enum LogStorageError {
     #[error("failed to query logs: {0}")]
     Query(String),
 
-    /// Acquiring an exclusive write lock timed out.
-    #[error("log storage lock timed out")]
-    LockTimeout,
+    /// Acquiring the write lock on the log database timed out. Another zaz process may hold it.
+    #[error(
+        "timed out waiting for the write lock on the log database {}: another zaz process may hold it",
+        path.display()
+    )]
+    LockTimeout { path: PathBuf },
 
     /// Retention sweep failed.
     #[error("failed to enforce log retention: {0}")]
@@ -166,6 +169,11 @@ impl DaemonError {
             ),
             Self::WorkspaceSocketResolution { .. } => Some(
                 "create a .zaz/ workspace root above your configs or pass --socket <PATH>"
+                    .to_string(),
+            ),
+            Self::LogStorage(LogStorageError::LockTimeout { .. }) => Some(
+                "wait for the other zaz process on this config to finish, or stop it, then run \
+                 this command again"
                     .to_string(),
             ),
             _ => None,

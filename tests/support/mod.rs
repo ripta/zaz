@@ -203,6 +203,19 @@ pub fn get_logs_response(
     limit: Option<usize>,
     search: Option<&str>,
 ) -> ApiResponse {
+    get_logs_response_with(socket, project, name, offset, limit, search, None)
+}
+
+/// Like [`get_logs_response`], with the field that leaves silenced lines out.
+pub fn get_logs_response_with(
+    socket: &Path,
+    project: Option<&str>,
+    name: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    search: Option<&str>,
+    exclude_silenced: Option<bool>,
+) -> ApiResponse {
     let request = ApiRequest::GetLogs {
         name: name.to_string(),
         project: project.map(str::to_string),
@@ -210,6 +223,7 @@ pub fn get_logs_response(
         offset,
         limit,
         search: search.map(str::to_string),
+        exclude_silenced,
     };
     let payload = serde_json::to_string(&request).expect("serialize ApiRequest");
     send_raw_lines(socket, &[&payload])
@@ -224,6 +238,7 @@ pub struct NumberedReply {
     pub skipped: Option<usize>,
     pub rows_before: Option<usize>,
     pub dropped: u64,
+    pub scanned_to: Option<u64>,
 }
 
 impl NumberedReply {
@@ -245,12 +260,26 @@ pub fn get_logs_by_number_response(
     before: Option<u64>,
     limit: usize,
 ) -> ApiResponse {
+    get_logs_by_number_response_with(socket, form, name, after, before, limit, None)
+}
+
+/// Like [`get_logs_by_number_response`], with the field that leaves silenced lines out.
+pub fn get_logs_by_number_response_with(
+    socket: &Path,
+    form: NumberedForm,
+    name: &str,
+    after: Option<u64>,
+    before: Option<u64>,
+    limit: usize,
+    exclude_silenced: Option<bool>,
+) -> ApiResponse {
     let request = ApiRequest::GetLogsByNumber {
         form,
         name: name.to_string(),
         after,
         before,
         limit,
+        exclude_silenced,
     };
     let payload = serde_json::to_string(&request).expect("serialize ApiRequest");
     send_raw_lines(socket, &[&payload])
@@ -267,19 +296,42 @@ pub fn get_logs_by_number(
     before: Option<u64>,
     limit: usize,
 ) -> NumberedReply {
-    match get_logs_by_number_response(socket, form, name, after, before, limit) {
+    get_logs_by_number_with(socket, form, name, after, before, limit, None)
+}
+
+/// Like [`get_logs_by_number`], with the field that leaves silenced lines out.
+pub fn get_logs_by_number_with(
+    socket: &Path,
+    form: NumberedForm,
+    name: &str,
+    after: Option<u64>,
+    before: Option<u64>,
+    limit: usize,
+    exclude_silenced: Option<bool>,
+) -> NumberedReply {
+    match get_logs_by_number_response_with(
+        socket,
+        form,
+        name,
+        after,
+        before,
+        limit,
+        exclude_silenced,
+    ) {
         ApiResponse::NumberedLogs {
             lines,
             store_token,
             skipped,
             rows_before,
             dropped,
+            scanned_to,
         } => NumberedReply {
             lines,
             store_token,
             skipped,
             rows_before,
             dropped,
+            scanned_to,
         },
         other => panic!("expected ApiResponse::NumberedLogs, got {other:?}"),
     }
@@ -389,7 +441,28 @@ pub fn get_logs(
     limit: Option<usize>,
     search: Option<&str>,
 ) -> DaemonLogs {
-    match get_logs_response(socket, project, name, offset, limit, search) {
+    get_logs_with(socket, project, name, offset, limit, search, None)
+}
+
+/// Like [`get_logs`], with the field that leaves silenced lines out.
+pub fn get_logs_with(
+    socket: &Path,
+    project: Option<&str>,
+    name: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    search: Option<&str>,
+    exclude_silenced: Option<bool>,
+) -> DaemonLogs {
+    match get_logs_response_with(
+        socket,
+        project,
+        name,
+        offset,
+        limit,
+        search,
+        exclude_silenced,
+    ) {
         ApiResponse::Logs {
             lines,
             total_count,

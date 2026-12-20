@@ -8,7 +8,10 @@ mod support;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use support::{follow_until, get_logs_by_number, run_zaz_with_envs, StartedDaemon};
+use support::{
+    follow_until, get_logs_by_number, get_logs_by_number_with, get_logs_with, run_zaz_with_envs,
+    StartedDaemon,
+};
 use tempfile::TempDir;
 use zaz_daemon::NumberedForm;
 
@@ -235,4 +238,150 @@ fn a_daemon_and_a_zaz_task_writing_one_database_lose_no_batch() {
         all_numbers.windows(2).all(|w| w[0] < w[1]),
         "numbers rise across both writers: {all_numbers:?}"
     );
+}
+
+/// A silenced task and a service that prints three lines of its own, one of them silenced.
+const SILENCED_LINES: &str = r#"
+[[group]]
+name = "g"
+patterns = []
+
+[[group.task]]
+name = "hush"
+command = "sh -c 'echo hushed-1; echo hushed-2 >&2; echo hushed-3'"
+silence = "all"
+
+[[group.task]]
+name = "plain"
+command = "sh -c 'echo plain-1'"
+
+[[group.service]]
+name = "emitter"
+command = "sh -c 'echo shown-1; echo shown-2 >&2; sleep 600'"
+no_pty = true
+silence = "stderr"
+"#;
+
+/// Over the real socket, every read returns silenced lines with their mark unless it asks to
+/// leave them out. Counts and offsets then describe the lines that stay.
+fn assert_silenced_lines_are_kept_marked_and_hidden_on_request(backend: &str) {
+    let env = Env::new(backend);
+    let config = env.write_config(SILENCED_LINES);
+    let _daemon = env.launch(&config);
+
+    // The two streams of the service have separate readers, so either can land first. Wait for
+    // every line before reading the counts.
+    let mut seen = Vec::new();
+    for needle in [
+        "shown-1", "shown-2", "plain-1", "hushed-1", "hushed-2", "hushed-3",
+    ] {
+        let after = seen.last().map(|l: &zaz_daemon::NumberedLine| l.number);
+        if !seen.iter().any(|l| l.line.content.contains(needle)) {
+            seen.extend(follow_until(&env.socket, after, needle, WAIT));
+        }
+    }
+    let marked = |content: &str| {
+        seen.iter()
+            .find(|l| l.line.content == content)
+            .unwrap_or_else(|| panic!("{backend}: {content:?} was not stored"))
+            .line
+            .silenced
+    };
+    for content in ["hushed-1", "hushed-2", "hushed-3", "shown-2"] {
+        assert!(marked(content), "{backend}: {content} should be marked");
+    }
+    for content in ["plain-1", "shown-1"] {
+        assert!(
+            !marked(content),
+            "{backend}: {content} should not be marked"
+        );
+    }
+    let shown = seen.iter().filter(|l| !l.line.silenced).count();
+    assert!(shown >= 2, "{backend}: lifecycle and plain lines show");
+
+    let all = get_logs_with(&env.socket, None, "*", Some(0), Some(1000), None, None);
+    let filtered = get_logs_with(
+        &env.socket,
+        None,
+        "*",
+        Some(0),
+        Some(1000),
+        None,
+        Some(true),
+    );
+    assert_eq!(all.total_count, Some(seen.len()), "{backend}");
+    assert_eq!(filtered.total_count, Some(shown), "{backend}");
+    assert_eq!(filtered.has_more, Some(false), "{backend}");
+    assert!(filtered.lines.iter().all(|l| !l.silenced), "{backend}");
+    assert!(all.lines.iter().any(|l| l.silenced), "{backend}");
+
+    let paged = get_logs_with(&env.socket, None, "*", Some(1), Some(1), None, Some(true));
+    assert_eq!(paged.total_count, Some(shown), "{backend}");
+    assert_eq!(paged.has_more, Some(shown > 2), "{backend}");
+    assert_eq!(paged.lines.len(), 1, "{backend}");
+
+    let follow = get_logs_by_number_with(
+        &env.socket,
+        NumberedForm::Follow,
+        "*",
+        None,
+        None,
+        1000,
+        Some(true),
+    );
+    assert_eq!(follow.lines.len(), shown, "{backend}");
+    assert!(follow.lines.iter().all(|l| !l.line.silenced), "{backend}");
+
+    let last = seen.last().unwrap().number;
+    let beyond = get_logs_by_number_with(
+        &env.socket,
+        NumberedForm::Follow,
+        "*",
+        follow.lines.last().map(|l| l.number),
+        None,
+        1000,
+        Some(true),
+    );
+    assert!(beyond.lines.is_empty(), "{backend}");
+    assert!(beyond.skipped == Some(0), "{backend}");
+    assert!(
+        beyond.scanned_to.map_or(true, |n| n <= last),
+        "{backend}: scanned_to went past the store"
+    );
+
+    let page = get_logs_by_number_with(
+        &env.socket,
+        NumberedForm::Page,
+        "*",
+        None,
+        Some(last + 1),
+        2,
+        Some(true),
+    );
+    assert_eq!(page.lines.len(), 2, "{backend}");
+    assert_eq!(page.rows_before, Some(shown - 2), "{backend}");
+
+    let page_unfiltered = get_logs_by_number(
+        &env.socket,
+        NumberedForm::Page,
+        "*",
+        None,
+        Some(last + 1),
+        2,
+    );
+    assert_eq!(
+        page_unfiltered.rows_before,
+        Some(seen.len() - 2),
+        "{backend}"
+    );
+}
+
+#[test]
+fn over_the_socket_silenced_lines_are_marked_and_hidden_on_request_with_memory_logs() {
+    assert_silenced_lines_are_kept_marked_and_hidden_on_request("memory");
+}
+
+#[test]
+fn over_the_socket_silenced_lines_are_marked_and_hidden_on_request_with_sqlite_logs() {
+    assert_silenced_lines_are_kept_marked_and_hidden_on_request("sqlite");
 }

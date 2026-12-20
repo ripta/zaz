@@ -10,6 +10,39 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use zaz_config::{ServiceCommand, Silence};
 
+/// A service's `silence`, shared by everything that reads it.
+///
+/// A service's readers and its hook drivers outlive the `Service` that started them. A descendant
+/// can hold a pipe open past a restart, and a service can survive its force kill. A reload that
+/// changes only `silence` rebuilds the service, so the old readers need the new value too. Every
+/// build of a service in one group therefore shares one cell, which a reload updates when it
+/// commits. A task keeps the value it started with and has no cell.
+#[derive(Debug, Clone)]
+pub struct LiveSilence(Arc<Mutex<Silence>>);
+
+impl LiveSilence {
+    /// A cell holding `silence`.
+    pub fn new(silence: Silence) -> Self {
+        Self(Arc::new(Mutex::new(silence)))
+    }
+
+    /// The value now.
+    pub fn get(&self) -> Silence {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Replace the value for every holder of the cell.
+    pub fn set(&self, silence: Silence) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = silence;
+    }
+}
+
 /// Minimum restart delay.
 const MIN_RESTART_DELAY: Duration = Duration::from_millis(500);
 
@@ -338,11 +371,14 @@ pub struct Service {
     hook: Option<TrackedHook>,
     outliving_hooks: Vec<OutlivingHook>,
     ready: Option<ReadyState>,
+    silence: LiveSilence,
 }
 
 impl Service {
     /// Create a new service manager.
     pub fn new(config: ServiceCommand, executor: Executor) -> Self {
+        let silence = LiveSilence::new(config.silence);
+
         Self {
             config,
             executor,
@@ -355,6 +391,7 @@ impl Service {
             hook: None,
             outliving_hooks: Vec::new(),
             ready: None,
+            silence,
         }
     }
 
@@ -412,9 +449,23 @@ impl Service {
             .unwrap_or(DEFAULT_READY_TIMEOUT)
     }
 
-    /// Get the log suppression level configured for this service.
+    /// Get the log suppression level in force for this service.
     pub fn silence(&self) -> Silence {
-        self.config.silence
+        self.silence.get()
+    }
+
+    /// The cell the service's `silence` lives in. Readers hold a clone and read it per line.
+    pub fn live_silence(&self) -> LiveSilence {
+        self.silence.clone()
+    }
+
+    /// Take over `earlier`'s cell, which carries on with this service's configured `silence`.
+    ///
+    /// A rebuilt service calls this with the cell of the build it replaces, so readers still
+    /// attached to the old build mark by the new value.
+    pub fn adopt_silence(&mut self, earlier: LiveSilence) {
+        earlier.set(self.config.silence);
+        self.silence = earlier;
     }
 
     /// Get the current state.
@@ -2178,5 +2229,36 @@ mod tests {
             !service.awaiting_readiness(),
             "a service on its way down owes no readiness"
         );
+    }
+
+    /// A rebuilt service takes the cell of the build it replaces. A reader still holding the old
+    /// build's cell then sees the new value, and a later rebuild passes it on again.
+    #[test]
+    fn a_rebuilt_service_adopts_the_cell_so_old_readers_see_the_new_silence() {
+        let build = |silence| {
+            let mut config = ServiceCommand::new("svc", "unused");
+            config.silence = silence;
+            Service::new(config, Executor::new(Some("/bin/sh".to_string())))
+        };
+
+        let first = build(zaz_config::Silence::None);
+        let old_reader = first.live_silence();
+        assert_eq!(old_reader.get(), zaz_config::Silence::None);
+
+        let mut second = build(zaz_config::Silence::All);
+        assert_eq!(second.silence(), zaz_config::Silence::All);
+        assert_eq!(
+            old_reader.get(),
+            zaz_config::Silence::None,
+            "not adopted yet"
+        );
+        second.adopt_silence(first.live_silence());
+
+        assert_eq!(old_reader.get(), zaz_config::Silence::All);
+        assert_eq!(second.silence(), zaz_config::Silence::All);
+
+        let mut third = build(zaz_config::Silence::Stderr);
+        third.adopt_silence(second.live_silence());
+        assert_eq!(old_reader.get(), zaz_config::Silence::Stderr);
     }
 }

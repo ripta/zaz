@@ -216,21 +216,26 @@ pub enum LogFormat {
     Json,
 }
 
-/// Log suppression level for tasks and services.
+/// Which output streams of a task or service are hidden from displays.
 ///
-/// Controls which output streams are suppressed in the TUI.
-/// Suppressed output is still captured for API/debugging purposes.
+/// A silenced line is still kept in the log store, marked, and the API returns it. The TUI and the
+/// console leave it out.
+///
+/// `zaz task` prints a failing task's silenced lines after it exits.
+///
+/// A passing task's are kept only under the `sqlite` backend. A paginated read from a daemon on
+/// the same config returns them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Silence {
-    /// No suppression - show all output (default).
+    /// Hide nothing (default).
     #[default]
     None,
-    /// Suppress stdout only.
+    /// Hide stdout only.
     Stdout,
-    /// Suppress stderr only.
+    /// Hide stderr only.
     Stderr,
-    /// Suppress all output.
+    /// Hide all output. Only this hides a PTY service's output, since a PTY merges the streams.
     All,
 }
 
@@ -300,7 +305,7 @@ pub struct TaskCommand {
     #[serde(default)]
     pub on_change_only: bool,
 
-    /// Log suppression level.
+    /// Which output streams to hide from displays.
     #[serde(default)]
     pub silence: Silence,
 
@@ -446,7 +451,7 @@ pub struct ServiceCommand {
     #[serde(default)]
     pub no_pty: bool,
 
-    /// Log suppression level.
+    /// Which output streams to hide from displays.
     #[serde(default)]
     pub silence: Silence,
 

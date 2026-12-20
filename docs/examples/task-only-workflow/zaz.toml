@@ -1,8 +1,10 @@
 # Task-only loop: lint, typecheck, test. No services.
 #
 # Useful for pre-commit-style local feedback or CI dry-runs via `zaz check`.
-# `silence = "stdout"` keeps the noisy passing output out of the TUI while
-# still capturing it on disk for later inspection.
+# `silence = "stdout"` hides stdout from the TUI and the console. The lines stay
+# in the log store, readable through the API. `zaz task` prints them if the task
+# fails. It keeps a passing task's only with `backend = "sqlite"`, for a
+# paginated read from a daemon on the same config.
 
 [[group]]
 name = "checks"

@@ -183,7 +183,7 @@ Tasks run to completion. Each task lives inside a group.
 | `name` | string | derived | Display name. Derived from `command` when unset; see below. |
 | `command` | string | required | Shell command to run; non-empty. |
 | `on_change_only` | bool | `false` | When `true`, the task does not run on initial startup, only on file changes. |
-| `silence` | enum | `none` | TUI suppression level. See [`Silence`](#silence). |
+| `silence` | enum | `none` | Which output streams to hide from displays. Hidden lines stay in the log store, and the API returns them. `zaz task` prints them if the task fails. See [`Silence`](#silence). |
 | `working_dir` | string | inherits | Overrides the group's `working_dir` for this task. A relative path resolves against the config directory. |
 | `env` | table | empty | Per-task variables; merged on top of the group's `env`. |
 | `env_file` | string | unset | `KEY=VALUE` file loaded into this task. |
@@ -220,7 +220,7 @@ deprecated aliases for backwards compatibility. New configs should use
 | `ready_poll_interval` | duration | `100ms` | How long to wait between `ready_check` runs. Requires `ready_check`; must be non-zero. |
 | `ready_timeout` | duration | `30s` | How long `ready_check` may keep failing before the service is treated as failed to start. Requires `ready_check`. |
 | `no_pty` | bool | `false` | Disable PTY allocation. PTY is on by default so tools like `tailwind --watch` work. Without a PTY, the service's stdout and stderr are logged as separate streams. |
-| `silence` | enum | `none` | TUI suppression level. See [`Silence`](#silence). |
+| `silence` | enum | `none` | Which output streams to hide from displays, for the service and its hooks. Hidden lines stay in the log store, and the API returns them. See [`Silence`](#silence). |
 | `delay` | duration | unset | Wait this long after preceding tasks before starting. Alias: `delay_ms`. |
 | `working_dir` | string | inherits | Overrides the group's `working_dir` for this service. A relative path resolves against the config directory. |
 | `env` | table | empty | Per-service variables; merged on top of the group's `env`. |
@@ -301,8 +301,8 @@ cannot leave a service with nothing asking it to go down.
 
 Each hook run reports itself in the service's own log as a header naming the
 expanded command, the hook's own output, and a footer with its duration and
-exit code. `silence` suppresses the output but not the header and footer, so
-a suppressed hook's failure stays visible.
+exit code. `silence` marks the output but not the header and footer, so a
+silenced hook's failure stays visible.
 
 zaz observes only the local process it spawned. It knows whether that
 process exited within `stop_timeout`; it cannot know whether a container or
@@ -697,15 +697,40 @@ While the daemon is `Starting`, a restart request answers `daemon_starting`. Aft
 
 ### `Silence`
 
-Controls which output streams the TUI suppresses. Suppressed output is
-still captured for the API and for log files.
+Controls which output streams a process hides from displays. A silenced line is
+still kept in the log store with a `silenced` mark, and the API returns it. The
+TUI and a foreground daemon's console leave it out. So does `zaz task`, unless
+the task fails. See [Silenced lines](cli.md#silenced-lines) for how API readers
+see the mark.
 
 | Value | Effect |
 |-------|--------|
-| `none` | No suppression; show all output (default). |
-| `stdout` | Suppress stdout in the TUI. |
-| `stderr` | Suppress stderr in the TUI. |
-| `all` | Suppress both streams in the TUI. |
+| `none` | Nothing is silenced (default). |
+| `stdout` | Silence stdout. |
+| `stderr` | Silence stderr. |
+| `all` | Silence both streams. |
+
+`silence` covers a task's own output, a service's own output, and the output
+of a service's hooks. A service that set `silence` only to quiet its hooks now
+hides its own output too.
+
+A service that runs under a PTY logs one combined stream, so only `all`
+silences its output. Set `no_pty = true` to silence one stream. The header and
+footer of a hook, and every line the daemon writes itself, are never silenced.
+
+A reload that changes only `silence` applies to a running service's later
+lines. A running task keeps the value it started with.
+
+A task under `zaz task` that fails prints its silenced lines after it exits,
+under a header naming the task and its group. The lines are the newest ones that
+fit under [`hot_memory_limit`](user-configuration.md#log_storage), and the
+header says how many older lines were dropped. A task that passes, or one stopped
+because `zaz task` received a signal, prints none of its silenced lines.
+
+With `backend = "sqlite"`, the silenced lines of a passing `zaz task` run stay
+in the log store. Read them with a paginated read, one that sets `offset`,
+`limit`, or `search`, from a daemon on the same config. With the default
+`memory` backend they are gone when `zaz task` exits.
 
 ### `Signal`
 
@@ -807,11 +832,10 @@ from name derivation rather than an explicit `name = "..."`.
 ## Log storage
 
 Log storage is configured per operator, not per project. The daemon's
-API-visible log stream — what `zaz_logs`, the TUI, and `zaz status` read
-back — is bounded by an in-memory hot buffer in every mode and can
-optionally be persisted to a SQLite database under
-`$XDG_STATE_HOME/zaz/logs/`. Backend selection and retention limits live
-in the user config: see
+API-visible log stream — what `zaz_logs` and the TUI read back — is
+bounded by an in-memory hot buffer in every mode and can optionally be
+persisted to a SQLite database under `$XDG_STATE_HOME/zaz/logs/`. Backend
+selection and retention limits live in the user config: see
 [user-configuration.md#log_storage](user-configuration.md#log_storage)
 for the backend selector, hot-buffer bounds, the SQLite retention
 fields, and the persistence contract (database location, group rename

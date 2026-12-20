@@ -483,13 +483,17 @@ fn follow_event(state: &mut LogCursor, response: ApiResponse) -> Option<LogEvent
             store_token,
             skipped,
             dropped,
+            scanned_to,
             ..
         } => match state.observe(store_token) {
             Token::NoStore => Some(LogEvent::NoStore),
             Token::Changed => Some(LogEvent::Reset),
             Token::Same => {
-                if let Some(last) = lines.last() {
-                    state.cursor = Some(last.number);
+                // The daemon scanned past silenced lines it did not return. Moving the cursor
+                // there, even with no line to show, keeps the next read from scanning them again.
+                let reached = lines.last().map(|last| last.number).max(scanned_to);
+                if reached.is_some() {
+                    state.cursor = reached.max(state.cursor);
                 }
                 Some(LogEvent::Follow {
                     lines: numbered(lines),
@@ -572,6 +576,7 @@ fn legacy_count_request() -> ApiRequest {
         offset: None,
         limit: Some(0),
         search: None,
+        exclude_silenced: Some(true),
     }
 }
 
@@ -584,6 +589,7 @@ fn legacy_tail_request(count: usize) -> ApiRequest {
         offset: Some(count.saturating_sub(LEGACY_FOLLOW_LIMIT)),
         limit: Some(LEGACY_FOLLOW_LIMIT),
         search: None,
+        exclude_silenced: Some(true),
     }
 }
 
@@ -699,6 +705,7 @@ async fn poll_logs(
             after: cursor.cursor,
             before: None,
             limit: FOLLOW_LIMIT,
+            exclude_silenced: Some(true),
         };
         let response = client.request(&request).await?;
 
@@ -908,6 +915,7 @@ async fn handle_command(
                 after: key.after,
                 before: key.before,
                 limit: key.limit,
+                exclude_silenced: Some(true),
             })
             .await
             .map_err(connection_error);
@@ -960,6 +968,7 @@ async fn handle_command(
                 offset: Some(offset),
                 limit: Some(limit),
                 search: None,
+                exclude_silenced: Some(true),
             })
             .await
             .map_err(connection_error);
@@ -1128,6 +1137,7 @@ mod tests {
             skipped: Some(0),
             rows_before: Some(0),
             dropped: 0,
+            scanned_to: None,
         }
     }
 
@@ -1140,6 +1150,37 @@ mod tests {
         assert!(matches!(event, Some(LogEvent::Follow { ref lines, .. }) if lines.len() == 3));
         assert_eq!(state.cursor, Some(6));
         assert_eq!(state.token.as_deref(), Some("a"));
+    }
+
+    /// A reply with no line to show can still say the daemon scanned past silenced lines. The
+    /// cursor moves there, so the next read does not scan them again.
+    #[test]
+    fn a_follow_reply_with_no_lines_moves_the_cursor_to_the_number_it_scanned_to() {
+        let mut state = LogCursor::default();
+        follow_event(&mut state, reply(Some("a"), &[4, 5, 6]));
+
+        let mut response = reply(Some("a"), &[]);
+        if let ApiResponse::NumberedLogs { scanned_to, .. } = &mut response {
+            *scanned_to = Some(40);
+        }
+        let event = follow_event(&mut state, response);
+
+        assert!(matches!(event, Some(LogEvent::Follow { ref lines, .. }) if lines.is_empty()));
+        assert_eq!(state.cursor, Some(40));
+    }
+
+    #[test]
+    fn a_scanned_number_behind_the_cursor_does_not_move_it_back() {
+        let mut state = LogCursor::default();
+        follow_event(&mut state, reply(Some("a"), &[4, 5, 6]));
+
+        let mut response = reply(Some("a"), &[]);
+        if let ApiResponse::NumberedLogs { scanned_to, .. } = &mut response {
+            *scanned_to = Some(2);
+        }
+        follow_event(&mut state, response);
+
+        assert_eq!(state.cursor, Some(6));
     }
 
     #[test]

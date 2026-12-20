@@ -26,6 +26,18 @@ pub struct CommandOutput {
 
     /// Exit code (if process exited normally).
     pub exit_code: Option<i32>,
+
+    /// Signal that killed the process, when it died by one. Such a process has no exit code.
+    pub signal: Option<i32>,
+}
+
+/// Names a signal number for a message, such as `9 (SIGKILL)`. A number nix does not know stays
+/// bare.
+pub fn describe_signal(signal: i32) -> String {
+    match nix::sys::signal::Signal::try_from(signal) {
+        Ok(known) => format!("{signal} ({})", known.as_str()),
+        Err(_) => signal.to_string(),
+    }
 }
 
 /// Told about every command an executor spawns: its process group, then the command line.
@@ -359,6 +371,7 @@ impl StreamingRun {
                         stdout: stdout_lines,
                         stderr: stderr_lines,
                         exit_code: status.code(),
+                        signal: std::os::unix::process::ExitStatusExt::signal(&status),
                     });
                 }
             }

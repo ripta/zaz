@@ -699,9 +699,18 @@ impl Supervisor {
                 offset,
                 limit,
                 search,
+                exclude_silenced,
             } => (
-                self.route_logs(project, name, lines, offset, limit, search)
-                    .await,
+                self.route_logs(
+                    project,
+                    name,
+                    lines,
+                    offset,
+                    limit,
+                    search,
+                    exclude_silenced,
+                )
+                .await,
                 false,
             ),
             ApiRequest::GetEnv { project } => (self.route_env(project).await, false),
@@ -935,6 +944,7 @@ impl Supervisor {
         offset: Option<usize>,
         limit: Option<usize>,
         search: Option<String>,
+        exclude_silenced: Option<bool>,
     ) -> ApiResponse {
         let (project, name) =
             match resolve_target(project, name) {
@@ -955,6 +965,7 @@ impl Supervisor {
             offset,
             limit,
             search,
+            exclude_silenced,
         };
         match forward(&member.socket_path, &forwarded).await {
             Ok(ApiResponse::Logs {
@@ -1665,6 +1676,7 @@ mod tests {
                 offset: None,
                 limit: None,
                 search: None,
+                exclude_silenced: None,
             })
             .await;
         assert!(!is_shutdown);
@@ -1672,6 +1684,76 @@ mod tests {
             ApiResponse::Error { message } => assert!(message.contains("requires a project")),
             other => panic!("expected Error, got {:?}", other),
         }
+    }
+
+    /// The member gets the field the reader set, and the reply it sends keeps each line's mark.
+    /// Catches a router that rebuilds the request without the field, or a reply that loses the
+    /// mark on the way back.
+    #[tokio::test]
+    async fn a_log_read_forwards_the_silenced_filter_and_keeps_each_lines_mark() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("api.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let reply = serde_json::to_string(&ApiResponse::Logs {
+            name: "*".to_string(),
+            lines: vec![
+                zaz_daemon::LogLine::process("t", "kept"),
+                zaz_daemon::LogLine::process("t", "hidden").with_silenced(true),
+            ],
+            total_count: Some(2),
+            has_more: Some(false),
+            offset: Some(0),
+        })
+        .unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                if BufReader::new(read).read_line(&mut line).await.is_ok() {
+                    let _ = seen_tx.send(line);
+                    let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+                }
+            }
+        });
+
+        let mut sup = test_supervisor();
+        let mut api = member("api", "/repo/api/zaz.toml");
+        api.socket_path = socket;
+        sup.members.push(api);
+
+        for (field, expected) in [(Some(true), Some(true)), (None, None)] {
+            let (response, _) = sup
+                .handle_request(ApiRequest::GetLogs {
+                    name: "*".to_string(),
+                    project: Some("api".to_string()),
+                    lines: None,
+                    offset: None,
+                    limit: None,
+                    search: None,
+                    exclude_silenced: field,
+                })
+                .await;
+
+            let sent: serde_json::Value =
+                serde_json::from_str(&seen_rx.recv().await.unwrap()).unwrap();
+            assert_eq!(
+                sent.get("exclude_silenced").and_then(|v| v.as_bool()),
+                expected
+            );
+
+            match response {
+                ApiResponse::Logs { lines, .. } => {
+                    let marks: Vec<bool> = lines.iter().map(|l| l.silenced).collect();
+                    assert_eq!(marks, [false, true]);
+                }
+                other => panic!("expected Logs, got {other:?}"),
+            }
+        }
+
+        server.abort();
     }
 
     #[tokio::test]
@@ -1690,6 +1772,7 @@ mod tests {
                     after: None,
                     before: None,
                     limit: 10,
+                    exclude_silenced: None,
                 })
                 .await;
             assert!(!is_shutdown);

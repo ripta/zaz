@@ -7,6 +7,7 @@ use crate::dependency::DependencyResolver;
 use crate::env::{self, GroupEnv, ProcessRef};
 use crate::evaluate::{self, EvaluatedEnv, Prepared};
 use crate::log_storage::{LogQuery, LogQueryResult, NumberedRead};
+use crate::log_store::LogSender;
 use crate::run_record::SpawnLedger;
 use crate::sources::{self, SourceIndex};
 use crate::state::{
@@ -19,13 +20,14 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use zaz_config::{Config, Group, LogStorageBackend};
 use zaz_process::{
-    CancelHandle, CommandOutput, Executor, ExpiredDeadline, GroupRegistry, HookRun, KillAction,
-    OutputLine, OutputPipes, ProcessError, ReadyPoll, Service, StopEscalation, TaskRunner,
-    TERMINATE_GRACE,
+    describe_signal, CancelHandle, CommandOutput, Executor, ExpiredDeadline, GroupRegistry,
+    HookRun, KillAction, LiveSilence, OutputLine, OutputPipes, ProcessError, ReadyPoll, Service,
+    StopEscalation, TaskRunner, TERMINATE_GRACE,
 };
 use zaz_vars::Context;
 use zaz_watch::{FileEvent, PatternSet, Watcher, WatcherConfig};
@@ -111,6 +113,10 @@ struct ServiceOutput {
     process: String,
     group: String,
     source: OutputSource,
+
+    /// The service's live `silence`, read once per line. A reload that changes it updates the
+    /// value for readers that outlive the service they started with.
+    silence: LiveSilence,
 }
 
 impl ServiceOutput {
@@ -128,6 +134,7 @@ impl ServiceOutput {
             process: service.name().to_string(),
             group: group_name.to_string(),
             source,
+            silence: service.live_silence(),
         })
     }
 }
@@ -142,7 +149,8 @@ async fn read_pipe(
     process: String,
     group: String,
     kind: OutputKind,
-    log_tx: mpsc::Sender<LogLine>,
+    silence: LiveSilence,
+    log_tx: LogSender,
 ) {
     use tokio::io::AsyncBufReadExt;
 
@@ -170,27 +178,100 @@ async fn read_pipe(
 
         let log_line = LogLine::process(&process, content)
             .with_output_kind(kind)
-            .with_group(group.clone());
+            .with_group(group.clone())
+            .with_silenced(is_silenced(silence.get(), kind));
         storing = log_tx.send(log_line).await.is_ok();
     }
 
     tracing::debug!(process = %process, "service pipe reader finished");
 }
 
-/// Check if output should be suppressed based on silence setting and output kind.
-fn should_suppress(silence: zaz_config::Silence, is_stderr: bool) -> bool {
+/// Whether `silence` hides a line of `kind`.
+///
+/// A line is hidden when `silence` covers every stream the line may hold. A combined line comes
+/// from a PTY, which merges stdout and stderr, so only `all` hides it.
+fn is_silenced(silence: zaz_config::Silence, kind: OutputKind) -> bool {
     use zaz_config::Silence;
+
     match silence {
         Silence::None => false,
         Silence::All => true,
-        Silence::Stdout => !is_stderr,
-        Silence::Stderr => is_stderr,
+        Silence::Stdout => kind == OutputKind::Stdout,
+        Silence::Stderr => kind == OutputKind::Stderr,
     }
+}
+
+/// The footer for a task that did not exit 0. A process killed by a signal has no exit code, so
+/// the signal is named instead of printing a made-up status.
+fn describe_task_failure(output: &CommandOutput) -> String {
+    match (output.exit_code, output.signal) {
+        (Some(code), _) => format!("failed: process exited with status {code}"),
+        (None, Some(signal)) => {
+            format!(
+                "failed: process was killed by signal {}",
+                describe_signal(signal)
+            )
+        }
+        (None, None) => "failed: process ended without an exit code".to_string(),
+    }
+}
+
+/// The log channel's sender for a running task. Each send wakes the waiter, so a task-only run
+/// drains the channel as lines arrive instead of on a timer.
+///
+/// The wake is a stored permit, so a line sent while nobody waits still wakes the next wait.
+#[derive(Clone)]
+struct TaskLogSender {
+    tx: LogSender,
+    wake: Arc<Notify>,
+    /// Where this run's silenced lines are also held, when `zaz task` prints them on failure.
+    /// A sender exists per run, so no other process can add lines to it.
+    held: Option<SharedSilencedRuns>,
+}
+
+type SharedSilencedRuns = Arc<std::sync::Mutex<crate::silenced_runs::SilencedRuns>>;
+
+impl TaskLogSender {
+    async fn send(&self, line: LogLine) -> Result<(), mpsc::error::SendError<LogLine>> {
+        if let (true, Some(held)) = (line.silenced, &self.held) {
+            held.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .hold(line.clone());
+        }
+
+        self.tx.send(line).await?;
+        self.wake.notify_one();
+
+        Ok(())
+    }
+}
+
+/// Print a line to the console echo. A closed stdout, such as `zaz task | head`, drops the line.
+/// A drain can run on a reader's thread, where a panic would end the reader and block its child.
+pub(crate) fn echo_line(out: &mut impl std::io::Write, log: &LogLine) {
+    let _ = writeln!(out, "[{}] {}", log.process, log.content);
+}
+
+/// The log line for one line of a task's output, marked by the `silence` the task started with.
+fn task_output_line(
+    task: &str,
+    group: &str,
+    silence: zaz_config::Silence,
+    line: OutputLine,
+) -> LogLine {
+    let (log_line, kind) = match line {
+        OutputLine::Stdout(content) => (LogLine::stdout(task, content), OutputKind::Stdout),
+        OutputLine::Stderr(content) => (LogLine::stderr(task, content), OutputKind::Stderr),
+    };
+
+    log_line
+        .with_group(group.to_string())
+        .with_silenced(is_silenced(silence, kind))
 }
 
 /// Execute a single task in a spawned task.
 /// Sends logs via log_tx and returns completion result.
-async fn execute_task(ctx: TaskExecutionContext, log_tx: mpsc::Sender<LogLine>) -> TaskCompletion {
+async fn execute_task(ctx: TaskExecutionContext, log_tx: TaskLogSender) -> TaskCompletion {
     let task_runner = TaskRunner::new(ctx.executor);
 
     tracing::info!(task = %ctx.task_name, "running task");
@@ -225,41 +306,15 @@ async fn execute_task(ctx: TaskExecutionContext, log_tx: mpsc::Sender<LogLine>) 
             result = &mut command_future => {
                 // Drain remaining output
                 while let Some(line) = output_rx.recv().await {
-                    let (content, is_stderr) = match line {
-                        OutputLine::Stdout(s) => (s, false),
-                        OutputLine::Stderr(s) => (s, true),
-                    };
-                    // Check silence setting before sending
-                    if !should_suppress(ctx.silence, is_stderr) {
-                        let log_line = if is_stderr {
-                            LogLine::stderr(&ctx.task_name, content)
-                        } else {
-                            LogLine::stdout(&ctx.task_name, content)
-                        };
-                        let _ = log_tx
-                            .send(log_line.with_group(ctx.group_name.clone()))
-                            .await;
-                    }
+                    let line = task_output_line(&ctx.task_name, &ctx.group_name, ctx.silence, line);
+                    let _ = log_tx.send(line).await;
                 }
                 break result;
             }
 
             Some(line) = output_rx.recv() => {
-                let (content, is_stderr) = match line {
-                    OutputLine::Stdout(s) => (s, false),
-                    OutputLine::Stderr(s) => (s, true),
-                };
-                // Check silence setting before sending
-                if !should_suppress(ctx.silence, is_stderr) {
-                    let log_line = if is_stderr {
-                        LogLine::stderr(&ctx.task_name, content)
-                    } else {
-                        LogLine::stdout(&ctx.task_name, content)
-                    };
-                    let _ = log_tx
-                        .send(log_line.with_group(ctx.group_name.clone()))
-                        .await;
-                }
+                let line = task_output_line(&ctx.task_name, &ctx.group_name, ctx.silence, line);
+                let _ = log_tx.send(line).await;
             }
         }
     };
@@ -269,7 +324,8 @@ async fn execute_task(ctx: TaskExecutionContext, log_tx: mpsc::Sender<LogLine>) 
 
     match result {
         Ok(output) => {
-            let is_success = output.exit_code.map(|c| c == 0).unwrap_or(true);
+            // A process killed by a signal has no exit code, and that is a failure.
+            let is_success = output.exit_code == Some(0);
             let status = if is_success {
                 ProcessStatus::Success
             } else {
@@ -277,21 +333,10 @@ async fn execute_task(ctx: TaskExecutionContext, log_tx: mpsc::Sender<LogLine>) 
             };
 
             // Send completion log
-            let exit_code_str = output
-                .exit_code
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "?".to_string());
             let log_msg = if is_success {
-                format!(
-                    "completed in {:.2}s (exit code: {})",
-                    duration.as_secs_f64(),
-                    exit_code_str
-                )
+                format!("completed in {:.2}s (exit code: 0)", duration.as_secs_f64())
             } else {
-                format!(
-                    "failed: process exited with status {}",
-                    output.exit_code.unwrap_or(-1)
-                )
+                describe_task_failure(&output)
             };
             let _ = log_tx
                 .send(LogLine::daemon(&ctx.task_name, log_msg).with_group(ctx.group_name.clone()))
@@ -367,7 +412,7 @@ async fn run_cleanup_hook(
     service: &Service,
     group_name: &str,
     expander: &zaz_vars::Expander<'_>,
-    log_tx: &mpsc::Sender<LogLine>,
+    log_tx: &LogSender,
 ) {
     let name = service.name();
 
@@ -401,7 +446,7 @@ async fn run_cleanup_hook(
         output_rx,
         name,
         group_name,
-        service.silence(),
+        &service.live_silence(),
         log_tx,
     )
     .await;
@@ -431,14 +476,14 @@ async fn stop_service(
     group_name: &str,
     fallback: StopFallback,
     expander: &zaz_vars::Expander<'_>,
-    log_tx: &mpsc::Sender<LogLine>,
+    log_tx: &LogSender,
 ) -> Result<(), ProcessError> {
     let Some(template) = service.stop_command_template().map(str::to_string) else {
         return signal_service(service, fallback);
     };
 
     let name = service.name().to_string();
-    let silence = service.silence();
+    let silence = service.live_silence();
 
     let command = match expander.expand(&template) {
         Ok(command) => command,
@@ -494,7 +539,7 @@ async fn kill_service(
     service: &mut Service,
     group_name: &str,
     expander: &zaz_vars::Expander<'_>,
-    log_tx: &mpsc::Sender<LogLine>,
+    log_tx: &LogSender,
 ) {
     let Some(template) = service.kill_command_template().map(str::to_string) else {
         service.force_kill();
@@ -502,7 +547,7 @@ async fn kill_service(
     };
 
     let name = service.name().to_string();
-    let silence = service.silence();
+    let silence = service.live_silence();
 
     let command = match expander.expand(&template) {
         Ok(command) => command,
@@ -557,7 +602,7 @@ async fn handle_escalation(
     group_name: &str,
     escalation: StopEscalation,
     expander: &zaz_vars::Expander<'_>,
-    log_tx: &mpsc::Sender<LogLine>,
+    log_tx: &LogSender,
 ) {
     let mut steps = Vec::new();
 
@@ -620,7 +665,7 @@ async fn wait_for_stops(
     mut stopping: HashSet<(String, String)>,
     stop_began: Instant,
     expander: &zaz_vars::Expander<'_>,
-    log_tx: &mpsc::Sender<LogLine>,
+    log_tx: &LogSender,
 ) {
     loop {
         let now = Instant::now();
@@ -701,14 +746,14 @@ fn spawn_hook_driver(
     hook: HookRun,
     name: String,
     group_name: String,
-    silence: zaz_config::Silence,
-    log_tx: mpsc::Sender<LogLine>,
+    silence: LiveSilence,
+    log_tx: LogSender,
 ) {
     tokio::spawn(async move {
         let (output_tx, output_rx) = mpsc::unbounded_channel::<OutputLine>();
         let run = hook.stream(output_tx);
 
-        drive_hook(kind, run, output_rx, &name, &group_name, silence, &log_tx).await;
+        drive_hook(kind, run, output_rx, &name, &group_name, &silence, &log_tx).await;
     });
 }
 
@@ -728,7 +773,7 @@ async fn tick_readiness(
     group_name: &str,
     now: Instant,
     expander: &zaz_vars::Expander<'_>,
-    log_tx: &mpsc::Sender<LogLine>,
+    log_tx: &LogSender,
 ) -> Option<ProcessStatus> {
     match service.poll_readiness(now) {
         ReadyPoll::Idle | ReadyPoll::Waiting => None,
@@ -792,7 +837,7 @@ async fn start_ready_probe(
     group_name: &str,
     first: bool,
     expander: &zaz_vars::Expander<'_>,
-    log_tx: &mpsc::Sender<LogLine>,
+    log_tx: &LogSender,
 ) -> Option<ProcessStatus> {
     let name = service.name().to_string();
     let template = service.ready_check_template()?.to_string();
@@ -850,8 +895,8 @@ async fn drive_hook(
     mut output_rx: mpsc::UnboundedReceiver<OutputLine>,
     name: &str,
     group_name: &str,
-    silence: zaz_config::Silence,
-    log_tx: &mpsc::Sender<LogLine>,
+    silence: &LiveSilence,
+    log_tx: &LogSender,
 ) {
     let start = std::time::Instant::now();
 
@@ -926,7 +971,7 @@ async fn log_hook_header(
     name: &str,
     group_name: &str,
     command: &str,
-    log_tx: &mpsc::Sender<LogLine>,
+    log_tx: &LogSender,
 ) {
     let _ = log_tx
         .send(
@@ -942,7 +987,7 @@ async fn log_hook_skipped(
     name: &str,
     group_name: &str,
     reason: &str,
-    log_tx: &mpsc::Sender<LogLine>,
+    log_tx: &LogSender,
 ) {
     let _ = log_tx
         .send(
@@ -952,31 +997,25 @@ async fn log_hook_skipped(
         .await;
 }
 
-/// Send one line of hook output to the log store, honoring the service's silence.
+/// Send one line of hook output to the log store, marked by the service's silence now.
 async fn forward_hook_line(
     line: OutputLine,
     name: &str,
     group_name: &str,
-    silence: zaz_config::Silence,
-    log_tx: &mpsc::Sender<LogLine>,
+    silence: &LiveSilence,
+    log_tx: &LogSender,
 ) {
-    let (content, is_stderr) = match line {
-        OutputLine::Stdout(s) => (s, false),
-        OutputLine::Stderr(s) => (s, true),
-    };
-
-    if should_suppress(silence, is_stderr) {
-        return;
-    }
-
-    let log_line = if is_stderr {
-        LogLine::stderr(name, content)
-    } else {
-        LogLine::stdout(name, content)
+    let (log_line, kind) = match line {
+        OutputLine::Stdout(content) => (LogLine::stdout(name, content), OutputKind::Stdout),
+        OutputLine::Stderr(content) => (LogLine::stderr(name, content), OutputKind::Stderr),
     };
 
     let _ = log_tx
-        .send(log_line.with_group(group_name.to_string()))
+        .send(
+            log_line
+                .with_group(group_name.to_string())
+                .with_silenced(is_silenced(silence.get(), kind)),
+        )
         .await;
 }
 
@@ -1191,6 +1230,9 @@ pub struct Engine {
     /// Sender for spawned tasks to signal task completion.
     task_completion_tx: mpsc::Sender<TaskCompletion>,
 
+    /// Woken when a spawned task logs a line or completes, so a waiter reacts without polling.
+    task_wake: Arc<Notify>,
+
     /// Groups whose next task completion should not cascade to dependents.
     suppress_task_completion_cascade: std::collections::HashSet<String>,
 
@@ -1226,6 +1268,15 @@ pub struct Engine {
     /// `commit_groups` swaps in a rebuilt instance, so two instances of one group never share a
     /// generation.
     last_generation: u64,
+
+    /// The silenced lines of the task runs in flight, held for a failed run to print. Only a
+    /// `zaz task` run holds them. A foreground daemon echoes no marked line and prints nothing on
+    /// failure.
+    silenced_runs: Option<SharedSilencedRuns>,
+
+    /// Whether `zaz task` is stopping the run because it received a signal. A task that exits
+    /// non-zero from that signal prints no silenced lines.
+    interrupted: bool,
 }
 
 /// A file-change batch whose groups wait for a refreshed environment.
@@ -1341,9 +1392,11 @@ pub(crate) fn answer_log_request(
             offset,
             limit,
             search,
+            exclude_silenced,
             ..
         } => {
             let use_pagination = offset.is_some() || limit.is_some() || search.is_some();
+            let exclude_silenced = exclude_silenced.unwrap_or(false);
 
             if use_pagination {
                 let mut query = if name == "*" {
@@ -1363,6 +1416,9 @@ pub(crate) fn answer_log_request(
                 if let Some(ref pattern) = search {
                     query = query.with_search(pattern);
                 }
+                if exclude_silenced {
+                    query = query.excluding_silenced();
+                }
 
                 match store.query(query) {
                     Ok(result) => ApiResponse::Logs {
@@ -1375,7 +1431,13 @@ pub(crate) fn answer_log_request(
                     Err(e) => ApiResponse::error(format!("log query failed: {}", e)),
                 }
             } else {
-                match store.get(&name, lines) {
+                let tail = if exclude_silenced {
+                    store.get_excluding_silenced(&name, lines)
+                } else {
+                    store.get(&name, lines)
+                };
+
+                match tail {
                     Ok(logs) => ApiResponse::Logs {
                         name,
                         lines: logs,
@@ -1406,6 +1468,7 @@ pub(crate) fn answer_log_request(
                         skipped,
                         rows_before,
                         dropped: reply.dropped,
+                        scanned_to: reply.page.scanned_to,
                     }
                 }
                 Err(e) => ApiResponse::error(format!("log read failed: {e}")),
@@ -1425,6 +1488,7 @@ pub(crate) fn numbered_read(request: &crate::ApiRequest) -> Result<NumberedRead,
         after,
         before,
         limit,
+        exclude_silenced,
     } = request
     else {
         return Err("not a read by number".to_string());
@@ -1442,6 +1506,7 @@ pub(crate) fn numbered_read(request: &crate::ApiRequest) -> Result<NumberedRead,
             Ok(NumberedRead::Follow {
                 after: *after,
                 limit: *limit,
+                exclude_silenced: exclude_silenced.unwrap_or(false),
             })
         }
         NumberedForm::Page => Ok(NumberedRead::Page {
@@ -1449,6 +1514,7 @@ pub(crate) fn numbered_read(request: &crate::ApiRequest) -> Result<NumberedRead,
             after: *after,
             before: *before,
             limit: *limit,
+            exclude_silenced: exclude_silenced.unwrap_or(false),
         }),
     }
 }
@@ -1472,6 +1538,22 @@ pub(crate) fn numbered_answer_without_store(request: &crate::ApiRequest) -> crat
         skipped,
         rows_before,
         dropped: 0,
+        scanned_to: None,
+    }
+}
+
+/// Hand each service of `rebuilt` the `silence` cell of the service it replaces, set to the new
+/// value. Readers still attached to the old build then mark by the new `silence`.
+fn adopt_service_silence(old: &ManagedGroup, rebuilt: &mut ManagedGroup) {
+    for service in &mut rebuilt.services {
+        let earlier = old
+            .services
+            .iter()
+            .find(|earlier| earlier.name() == service.name());
+
+        if let Some(earlier) = earlier {
+            service.adopt_silence(earlier.live_silence());
+        }
     }
 }
 
@@ -1633,6 +1715,15 @@ impl Engine {
             ..Default::default()
         };
 
+        // Only `zaz task` prints a failed task's silenced lines, and only while it echoes.
+        let silenced_runs = (verbose_output && task_only).then(|| {
+            Arc::new(std::sync::Mutex::new(
+                crate::silenced_runs::SilencedRuns::new(
+                    user_config.log_storage.hot_memory_limit_bytes(),
+                ),
+            ))
+        });
+
         // Create log store with user config settings
         let log_store = {
             let mut store = crate::log_store::LogStore::new()
@@ -1640,8 +1731,10 @@ impl Engine {
                 .with_max_lines_per_process(user_config.log_storage.hot_max_lines_per_process);
 
             if verbose_output {
-                store = store.with_verbose_callback(|log| {
-                    println!("[{}] {}", log.process, log.content);
+                store = store.with_verbose_callback(move |log| {
+                    if !log.silenced {
+                        echo_line(&mut std::io::stdout().lock(), log);
+                    }
                 });
             }
 
@@ -1693,6 +1786,7 @@ impl Engine {
             dependency_resolver,
             task_completion_rx,
             task_completion_tx,
+            task_wake: Arc::new(Notify::new()),
             suppress_task_completion_cascade: std::collections::HashSet::new(),
             notification_config,
             task_only,
@@ -1703,6 +1797,8 @@ impl Engine {
             owed_reload: HashSet::new(),
             clock,
             last_generation: 0,
+            silenced_runs,
+            interrupted: false,
         })
     }
 
@@ -1813,7 +1909,7 @@ impl Engine {
     }
 
     /// Get a sender for submitting logs (for spawned tasks).
-    pub fn log_sender(&self) -> mpsc::Sender<LogLine> {
+    pub fn log_sender(&self) -> LogSender {
         self.log_store.sender()
     }
 
@@ -1843,10 +1939,13 @@ impl Engine {
             process,
             group,
             source,
+            silence,
         } = output;
 
         match source {
-            OutputSource::Pty(reader) => self.spawn_pty_reader(process, Some(group), reader),
+            OutputSource::Pty(reader) => {
+                self.spawn_pty_reader(process, Some(group), silence, reader)
+            }
             OutputSource::Pipes(pipes) => {
                 if let Some(stdout) = pipes.stdout {
                     tokio::spawn(read_pipe(
@@ -1854,6 +1953,7 @@ impl Engine {
                         process.clone(),
                         group.clone(),
                         OutputKind::Stdout,
+                        silence.clone(),
                         self.log_store.sender(),
                     ));
                 }
@@ -1864,6 +1964,7 @@ impl Engine {
                         process,
                         group,
                         OutputKind::Stderr,
+                        silence,
                         self.log_store.sender(),
                     ));
                 }
@@ -1876,6 +1977,7 @@ impl Engine {
         &self,
         process: String,
         group: Option<String>,
+        silence: LiveSilence,
         reader: Box<dyn std::io::Read + Send>,
     ) {
         use std::io::BufRead;
@@ -1893,7 +1995,8 @@ impl Engine {
                         // Trim trailing newline
                         let content = line.trim_end().to_string();
                         if !content.is_empty() {
-                            let mut log_line = LogLine::process(&process, content);
+                            let mut log_line = LogLine::process(&process, content)
+                                .with_silenced(is_silenced(silence.get(), OutputKind::Combined));
                             if let Some(ref g) = group {
                                 log_line = log_line.with_group(g.clone());
                             }
@@ -2251,7 +2354,7 @@ impl Engine {
             let command = match expander.expand(&task.command) {
                 Ok(cmd) => cmd,
                 Err(e) => {
-                    tracing::error!(task = %task.name(), error = %e, "variable expansion failed");
+                    self.fail_task_start(group_name, task.name(), &e.to_string());
                     continue;
                 }
             };
@@ -2266,6 +2369,77 @@ impl Engine {
         }
 
         self.update_state();
+    }
+
+    /// Record that a task run started, and return the build generation of its group.
+    fn mark_task_started(&mut self, group_name: &str, task_name: &str) -> u64 {
+        let Some(group) = self.groups.get_mut(group_name) else {
+            return 0;
+        };
+
+        if let Some(task) = group.state.tasks.iter_mut().find(|t| t.name == task_name) {
+            task.status = ProcessStatus::Running;
+            task.last_started_at = Some(self.clock.now());
+        }
+
+        group.generation
+    }
+
+    /// Fail a task whose command did not expand, through the path every failed run takes. The
+    /// task never runs. Its log says why, and its completion arrives as a failure, so the group
+    /// settles and the groups behind it are skipped.
+    ///
+    /// A task that is already running queues a rerun instead. The rerun expands again when the
+    /// run ends, and fails there if the command still will not expand.
+    fn fail_task_start(&mut self, group_name: &str, task_name: &str, error: &str) {
+        let task_id = format!("{}:{}", group_name, task_name);
+
+        if self.running_tasks.contains(&task_id) {
+            tracing::debug!(task_id = %task_id, "task already running, queuing for later");
+            self.pending_tasks.insert(task_id);
+            return;
+        }
+
+        tracing::error!(task = %task_name, group = %group_name, error = %error, "variable expansion failed");
+
+        self.running_tasks.insert(task_id.clone());
+        let generation = self.mark_task_started(group_name, task_name);
+
+        if let Some(held) = &self.silenced_runs {
+            held.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .begin(group_name, task_name);
+        }
+
+        let log_tx = TaskLogSender {
+            tx: self.log_store.sender(),
+            wake: self.task_wake.clone(),
+            held: self.silenced_runs.clone(),
+        };
+        let completion_tx = self.task_completion_tx.clone();
+        let wake = self.task_wake.clone();
+        let line = LogLine::daemon(
+            task_name,
+            format!("failed: variable expansion failed: {error}"),
+        )
+        .with_group(group_name);
+        let completion = TaskCompletion {
+            task_id,
+            group_name: group_name.to_string(),
+            task_name: task_name.to_string(),
+            success: false,
+            status: ProcessStatus::Failed,
+            duration_ms: Some(0),
+            exit_code: None,
+            finished_at: self.clock.now(),
+            generation,
+        };
+
+        tokio::spawn(async move {
+            let _ = log_tx.send(line).await;
+            let _ = completion_tx.send(completion).await;
+            wake.notify_one();
+        });
     }
 
     /// Spawn a single task if not already running.
@@ -2291,15 +2465,7 @@ impl Engine {
         // code, and duration in place until this run ends.
         self.running_tasks.insert(task_id.clone());
 
-        let mut generation = 0;
-        if let Some(group) = self.groups.get_mut(group_name) {
-            generation = group.generation;
-
-            if let Some(task) = group.state.tasks.iter_mut().find(|t| t.name == task_name) {
-                task.status = ProcessStatus::Running;
-                task.last_started_at = Some(self.clock.now());
-            }
-        }
+        let generation = self.mark_task_started(group_name, task_name);
 
         let executor =
             executor.with_spawn_hook(self.ledger.hook(format!("{group_name}/{task_name}")));
@@ -2316,8 +2482,19 @@ impl Engine {
             clock: self.clock.clone(),
         };
 
-        let log_tx = self.log_store.sender();
+        if let Some(held) = &self.silenced_runs {
+            held.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .begin(group_name, task_name);
+        }
+
+        let log_tx = TaskLogSender {
+            tx: self.log_store.sender(),
+            wake: self.task_wake.clone(),
+            held: self.silenced_runs.clone(),
+        };
         let completion_tx = self.task_completion_tx.clone();
+        let wake = self.task_wake.clone();
 
         tracing::info!(task = %task_name, group = %group_name, "spawning task execution");
 
@@ -2326,7 +2503,46 @@ impl Engine {
             let completion = execute_task(ctx, log_tx).await;
             // Send completion signal (ignore error if receiver dropped)
             let _ = completion_tx.send(completion).await;
+            wake.notify_one();
         });
+    }
+
+    /// Print or drop the silenced lines a task run held, now that its completion arrived.
+    ///
+    /// The task's sender puts each silenced line into the run's buffer as it sends the line. The
+    /// drain comes first so that the run's unmarked lines reach the console before the failure
+    /// block does.
+    ///
+    /// A failed run prints. A run that passed drops its lines. So does a run that `zaz task`
+    /// stopped with a signal of its own.
+    fn settle_silenced_run(&mut self, completion: &TaskCompletion) {
+        let Some(held) = self.silenced_runs.clone() else {
+            return;
+        };
+
+        self.drain_task_logs();
+
+        let run = held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take(&completion.group_name, &completion.task_name);
+
+        if let Some(run) = run {
+            if !completion.success && !self.interrupted {
+                crate::silenced_runs::write_failed_run(
+                    &mut std::io::stdout().lock(),
+                    &completion.group_name,
+                    &completion.task_name,
+                    &run,
+                );
+            }
+        }
+    }
+
+    /// Record that `zaz task` is stopping the run on a signal, so a task that exits non-zero from
+    /// that signal prints no silenced lines. Call it before signalling the tasks.
+    pub fn mark_interrupted(&mut self) {
+        self.interrupted = true;
     }
 
     /// Process completed task executions and handle pending re-runs.
@@ -2367,6 +2583,8 @@ impl Engine {
 
             // Remove from running set first (needed for group status check)
             self.running_tasks.remove(&completion.task_id);
+
+            self.settle_silenced_run(&completion);
 
             // A reload may have removed the task, renamed it, or replaced it with a service of
             // the same name. The run's result describes nothing that exists now, so it writes
@@ -2508,15 +2726,20 @@ impl Engine {
                                     .to_path_buf(),
                             );
                         let expander = zaz_vars::Expander::new(&context);
-                        if let Ok(command) = expander.expand(&task.command) {
-                            let task_executor = group.task_executor(task_idx);
-                            self.spawn_task(
-                                group_name,
-                                task_name,
-                                command,
-                                task_executor,
-                                task.silence,
-                            );
+                        match expander.expand(&task.command) {
+                            Ok(command) => {
+                                let task_executor = group.task_executor(task_idx);
+                                self.spawn_task(
+                                    group_name,
+                                    task_name,
+                                    command,
+                                    task_executor,
+                                    task.silence,
+                                );
+                            }
+                            Err(e) => {
+                                self.fail_task_start(group_name, task_name, &e.to_string());
+                            }
                         }
                     }
                 }
@@ -2736,24 +2959,44 @@ impl Engine {
 
     /// Wait for all running tasks to complete.
     ///
-    /// This polls for task completions until no tasks are running.
+    /// A task's lines wake the waiter, which drains them to the log store as they arrive. That
+    /// is how output reaches the console while the task runs. A full channel is drained by its
+    /// sender, so the wait cannot stall on one. Lines from senders that do not wake the waiter,
+    /// such as a service hook, drain on the 50 ms tick, or sooner when their own sender finds the
+    /// channel full.
+    ///
+    /// Dropping the future loses no queued line, since the channel keeps them, and the wake is a
+    /// stored permit. A completion already taken from the queue is lost with it when the drop
+    /// lands inside the processing of that completion.
     pub async fn wait_for_tasks(&mut self) -> bool {
         while !self.running_tasks.is_empty() {
+            self.drain_task_logs();
             self.process_task_completions().await;
             if self.running_tasks.is_empty() {
                 break;
             }
 
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::select! {
+                _ = self.task_wake.notified() => {}
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            }
         }
-        // Final drain of any remaining completions
+
         self.process_task_completions().await;
+        self.drain_task_logs();
 
         !self
             .groups
             .values()
             .flat_map(|group| group.state.tasks.iter())
             .any(|task| task.status == ProcessStatus::Failed)
+    }
+
+    /// Move the lines tasks have sent into the log store, which echoes them to the console.
+    fn drain_task_logs(&mut self) {
+        if let Err(error) = self.process_incoming_logs() {
+            tracing::warn!(error = %error, "failed to drain task output");
+        }
     }
 
     /// Poll for file changes and process them.
@@ -3591,6 +3834,7 @@ impl Engine {
 
                         if let Some(old) = old_groups.get(&group.name) {
                             carry_finished_runs(&old.state, &mut rebuilt.state);
+                            adopt_service_silence(old, &mut rebuilt);
                         }
 
                         Some(rebuilt)
@@ -4582,6 +4826,30 @@ mod tests {
     use crate::{ApiRequest, NumberedForm};
     use zaz_config::{Group, ServiceCommand, Silence, TaskCommand};
 
+    /// A task killed by a signal reports the signal, never a made-up status such as -1.
+    #[test]
+    fn task_failure_footer_names_the_signal_for_a_missing_exit_code() {
+        let output = |exit_code, signal| CommandOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            exit_code,
+            signal,
+        };
+
+        assert_eq!(
+            describe_task_failure(&output(None, Some(9))),
+            "failed: process was killed by signal 9 (SIGKILL)"
+        );
+        assert_eq!(
+            describe_task_failure(&output(Some(3), None)),
+            "failed: process exited with status 3"
+        );
+        assert_eq!(
+            describe_task_failure(&output(None, None)),
+            "failed: process ended without an exit code"
+        );
+    }
+
     // =========================================================================
     // Test helpers
     // =========================================================================
@@ -4861,6 +5129,7 @@ mod tests {
                 offset: None,
                 limit: None,
                 search: None,
+                exclude_silenced: None,
             })
             .await;
 
@@ -4900,6 +5169,7 @@ mod tests {
                 after: Some(1),
                 before: None,
                 limit: 2,
+                exclude_silenced: None,
             })
             .await;
         let page = engine
@@ -4909,6 +5179,7 @@ mod tests {
                 after: None,
                 before: Some(4),
                 limit: 2,
+                exclude_silenced: None,
             })
             .await;
 
@@ -4918,6 +5189,7 @@ mod tests {
             skipped,
             rows_before,
             dropped,
+            ..
         } = follow
         else {
             panic!("expected a numbered reply, got {follow:?}");
@@ -4955,6 +5227,7 @@ mod tests {
                     after: None,
                     before,
                     limit: 5,
+                    exclude_silenced: None,
                 })
                 .await;
 
@@ -4985,6 +5258,7 @@ mod tests {
                 after: None,
                 before: None,
                 limit: 5,
+                exclude_silenced: None,
             })
             .await;
 
@@ -5016,6 +5290,7 @@ mod tests {
                 offset: Some(1),
                 limit: Some(2),
                 search: Some("ERROR".to_string()),
+                exclude_silenced: None,
             })
             .await;
 
@@ -5346,31 +5621,27 @@ mod tests {
     }
 
     // =========================================================================
-    // should_suppress() tests
+    // is_silenced() tests
     // =========================================================================
 
+    /// Every `silence` value against every stream, written out. A combined line holds both
+    /// streams, so only `all` hides it, and `stdout` or `stderr` alone leave it shown.
     #[test]
-    fn test_should_suppress_none_allows_all() {
-        assert!(!should_suppress(Silence::None, false)); // stdout allowed
-        assert!(!should_suppress(Silence::None, true)); // stderr allowed
-    }
+    fn a_line_is_silenced_when_silence_covers_every_stream_it_may_hold() {
+        use OutputKind::{Combined, Stderr, Stdout};
 
-    #[test]
-    fn test_should_suppress_all_blocks_all() {
-        assert!(should_suppress(Silence::All, false)); // stdout blocked
-        assert!(should_suppress(Silence::All, true)); // stderr blocked
-    }
+        let expected = [
+            (Silence::None, [false, false, false]),
+            (Silence::Stdout, [true, false, false]),
+            (Silence::Stderr, [false, true, false]),
+            (Silence::All, [true, true, true]),
+        ];
 
-    #[test]
-    fn test_should_suppress_stdout_only() {
-        assert!(should_suppress(Silence::Stdout, false)); // stdout blocked
-        assert!(!should_suppress(Silence::Stdout, true)); // stderr allowed
-    }
-
-    #[test]
-    fn test_should_suppress_stderr_only() {
-        assert!(!should_suppress(Silence::Stderr, false)); // stdout allowed
-        assert!(should_suppress(Silence::Stderr, true)); // stderr blocked
+        for (silence, hidden) in expected {
+            for (kind, hidden) in [Stdout, Stderr, Combined].into_iter().zip(hidden) {
+                assert_eq!(is_silenced(silence, kind), hidden, "{silence:?} {kind:?}");
+            }
+        }
     }
 
     // =========================================================================
@@ -7438,7 +7709,7 @@ no_pty = true
     }
 
     #[tokio::test]
-    async fn test_silence_suppresses_cleanup_output_but_not_lifecycle_lines() {
+    async fn test_silence_stores_and_marks_cleanup_output_but_not_lifecycle_lines() {
         use tempfile::TempDir;
 
         let temp_dir = TempDir::new().unwrap();
@@ -7461,26 +7732,31 @@ no_pty = true
 
         let trace = wait_for_trace(&trace_path, 2).await;
         engine.process_incoming_logs().unwrap();
-        let logs: Vec<String> = engine
-            .get_logs("hooked", None)
-            .unwrap()
-            .into_iter()
-            .map(|line| line.content)
-            .collect();
+        let logs = engine.get_logs("hooked", None).unwrap();
         engine.shutdown().await.unwrap();
 
         assert_eq!(trace, vec!["cleanup".to_string(), "start".to_string()]);
-        assert!(
-            !logs.iter().any(|line| line == "swept" || line == "griped"),
-            "silence did not suppress cleanup output: {:?}",
-            logs
-        );
-        assert!(
-            logs.iter()
-                .any(|line| line.starts_with("cleanup completed in")),
-            "silence must not suppress the hook's own lifecycle lines: {:?}",
-            logs
-        );
+        for output in ["swept", "griped"] {
+            let line = logs
+                .iter()
+                .find(|line| line.content == output)
+                .unwrap_or_else(|| panic!("silenced hook output {output:?} was not stored"));
+            assert!(line.silenced, "{output:?} must be marked");
+        }
+
+        let header = logs
+            .iter()
+            .find(|line| line.content.starts_with("cleanup: "))
+            .expect("the hook's header is stored");
+        let footer = logs
+            .iter()
+            .find(|line| line.content.starts_with("cleanup completed in"))
+            .expect("the hook's footer is stored");
+        assert!(!header.silenced && !footer.silenced);
+        assert!(logs
+            .iter()
+            .filter(|line| line.source == crate::LogSource::Daemon)
+            .all(|line| !line.silenced));
     }
 
     /// Write a config whose service ignores SIGTERM and traces every spawn.
@@ -8100,6 +8376,139 @@ stop_timeout = "{timeout}"
         );
     }
 
+    /// The console echo runs inside a drain, which can be on a reader's thread. Catches a closed
+    /// stdout panicking there.
+    #[test]
+    fn test_the_echo_ignores_a_closed_stdout() {
+        struct Closed;
+
+        impl std::io::Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        echo_line(&mut Closed, &LogLine::stdout("p", "line"));
+
+        let mut out = Vec::new();
+        echo_line(&mut out, &LogLine::stdout("p", "line"));
+        assert_eq!(out, b"[p] line\n");
+    }
+
+    /// A stop hook that prints more than the log channel holds must not stall the shutdown.
+    /// Catches a shutdown that awaits the stop with nothing reading the channel, so the hook
+    /// blocks on its output until the stop timeout kills the service.
+    ///
+    /// The hook holds its kill until the test has seen more lines in the store than the channel
+    /// holds, so the check does not depend on how much of the hook's tail a shutdown waits for.
+    /// The test reads the store without draining it. Only a sender that drains a full channel can
+    /// push the count past the channel's size.
+    #[tokio::test]
+    async fn test_a_noisy_stop_command_does_not_stall_shutdown() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let paths = hook_paths(temp_dir.path());
+        let proceed = temp_dir.path().join("proceed");
+
+        write_stop_hook_config(
+            &paths,
+            "20s",
+            true,
+            &format!(
+                r#"stop_command = "seq 5000; i=0; while [ ! -e '{}' ] && [ $i -lt 1000 ]; do sleep 0.02; i=$((i+1)); done; kill -KILL $(cat '{}')""#,
+                proceed.display(),
+                paths.pid.display()
+            ),
+        );
+
+        let mut engine = stubborn_engine(&paths.config);
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+        wait_until_trapping(&paths.ready).await;
+
+        let store = engine.log_handle();
+        let printed = || {
+            store
+                .get("hooked", Some(300_000))
+                .unwrap()
+                .iter()
+                .filter(|line| line.content.parse::<u32>().is_ok())
+                .count()
+        };
+
+        let watcher = async {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while printed() <= 1024 {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            std::fs::write(&proceed, "").unwrap();
+            true
+        };
+
+        let started = Instant::now();
+        let (result, passed_the_channel) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(10), engine.shutdown()),
+            watcher
+        );
+        let elapsed = started.elapsed();
+
+        assert!(
+            passed_the_channel,
+            "only {} of the hook's lines were stored while shutdown ran, and the channel holds 1024",
+            printed()
+        );
+        assert!(
+            result.is_ok(),
+            "shutdown stalled behind the stop hook's output"
+        );
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "shutdown waited out the stop timeout, taking {elapsed:?}"
+        );
+        assert!(
+            read_trace(&paths.trace).len() == 1,
+            "the service never started"
+        );
+    }
+
+    /// A cleanup hook that prints more than the log channel holds runs inside the engine's own
+    /// start. Catches a start that awaits the hook with nothing reading the channel.
+    #[tokio::test]
+    async fn test_a_noisy_cleanup_hook_does_not_stall_a_service_start() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let paths = hook_paths(temp_dir.path());
+
+        write_stop_hook_config(&paths, "5s", true, r#"cleanup_command = "seq 5000""#);
+
+        let mut engine = stubborn_engine(&paths.config);
+        let started = tokio::time::timeout(Duration::from_secs(10), engine.startup()).await;
+
+        assert!(started.is_ok(), "start stalled behind the cleanup hook");
+        started.unwrap().unwrap();
+
+        engine.process_incoming_logs().unwrap();
+        let last = engine
+            .get_logs("hooked", Some(1000))
+            .unwrap()
+            .into_iter()
+            .any(|line| line.content.contains("cleanup completed"));
+        assert!(last, "the cleanup hook's footer never arrived");
+
+        engine.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_kill_command_runs_when_the_stop_timeout_expires() {
         use tempfile::TempDir;
@@ -8352,7 +8761,7 @@ stop_timeout = "{timeout}"
     }
 
     #[tokio::test]
-    async fn test_silence_suppresses_stop_hook_output_but_not_lifecycle_lines() {
+    async fn test_silence_stores_and_marks_stop_hook_output_but_not_lifecycle_lines() {
         use tempfile::TempDir;
 
         let temp_dir = TempDir::new().unwrap();
@@ -8376,25 +8785,27 @@ stop_timeout = "{timeout}"
         engine.restart_process("hooked", "hooked").await.unwrap();
 
         pump_until_trace(&mut engine, &paths.trace, 3).await;
-        let logs = service_logs(&mut engine);
+        engine.process_incoming_logs().unwrap();
+        let logs = engine.get_logs("hooked", None).unwrap();
         engine.shutdown().await.unwrap();
 
-        assert!(
-            !logs.iter().any(|line| line == "swept" || line == "griped"),
-            "silence did not suppress stop hook output: {:?}",
-            logs
-        );
-        assert!(
-            logs.iter().any(|line| line.starts_with("stop: echo swept")),
-            "silence must not suppress the hook's own header: {:?}",
-            logs
-        );
-        assert!(
-            logs.iter()
-                .any(|line| line.starts_with("stop completed in")),
-            "silence must not suppress the hook's own footer: {:?}",
-            logs
-        );
+        for output in ["swept", "griped"] {
+            let line = logs
+                .iter()
+                .find(|line| line.content == output)
+                .unwrap_or_else(|| panic!("silenced hook output {output:?} was not stored"));
+            assert!(line.silenced, "{output:?} must be marked");
+        }
+
+        let header = logs
+            .iter()
+            .find(|line| line.content.starts_with("stop: echo swept"))
+            .expect("the hook's header is stored");
+        let footer = logs
+            .iter()
+            .find(|line| line.content.starts_with("stop completed in"))
+            .expect("the hook's footer is stored");
+        assert!(!header.silenced && !footer.silenced);
     }
 
     #[tokio::test]
@@ -9827,7 +10238,12 @@ command = "true"
             groups: GroupRegistry::new(),
             clock: clock.clone(),
         };
-        let completion = execute_task(ctx, engine.log_sender()).await;
+        let log_tx = TaskLogSender {
+            tx: engine.log_sender(),
+            wake: Arc::new(Notify::new()),
+            held: None,
+        };
+        let completion = execute_task(ctx, log_tx).await;
         assert_eq!(completion.finished_at, EpochMillis::from_millis(5_000));
 
         clock.set(9_000);
@@ -10025,5 +10441,416 @@ command = "true"
         engine.run_changes(Vec::new(), Vec::new()).await;
 
         assert_eq!(engine.state().last_change, at(0));
+    }
+
+    // =========================================================================
+    // Silenced lines are stored and marked
+    // =========================================================================
+
+    /// Pump the log channel until `process` has `wanted` lines from a process, or fail after
+    /// 10 seconds with what it holds.
+    async fn wait_for_process_lines(
+        engine: &mut Engine,
+        process: &str,
+        wanted: usize,
+    ) -> Vec<LogLine> {
+        let mut lines = Vec::new();
+        for _ in 0..400 {
+            engine.process_incoming_logs().unwrap();
+            lines = engine
+                .get_logs(process, None)
+                .unwrap()
+                .into_iter()
+                .filter(|line| line.source == crate::LogSource::Process)
+                .collect();
+            if lines.len() >= wanted {
+                return lines;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        panic!("{process} never reached {wanted} process lines, held {lines:?}");
+    }
+
+    /// A task stores every stdout and stderr line under each `silence`, and marks a line exactly
+    /// when `silence` names its stream or is `all`. Lines the daemon writes stay unmarked.
+    /// Catches a line dropped before storage, and a mark on the wrong stream.
+    #[tokio::test]
+    async fn a_task_stores_every_line_and_marks_it_by_its_stream() {
+        use tempfile::TempDir;
+
+        // Each stream of a task. The rule over every value is the `is_silenced` table's.
+        let cases = [("stdout", [true, false]), ("stderr", [false, true])];
+
+        for (silence, [out_marked, err_marked]) in cases {
+            let temp_dir = TempDir::new().unwrap();
+            let config_path = temp_dir.path().join("zaz.toml");
+            std::fs::write(
+                &config_path,
+                format!(
+                    r#"
+[[group]]
+name = "g"
+patterns = ["*.never-matches"]
+
+[[group.task]]
+name = "t"
+command = "echo out; echo err >&2"
+silence = "{silence}"
+"#
+                ),
+            )
+            .unwrap();
+
+            let mut engine = Engine::new(&config_path).unwrap();
+            engine.startup().await.unwrap();
+            assert!(engine.wait_for_tasks().await);
+            engine.process_incoming_logs().unwrap();
+
+            let all = engine.get_logs("t", None).unwrap();
+            let marked = |content: &str| {
+                all.iter()
+                    .find(|line| line.content == content)
+                    .unwrap_or_else(|| panic!("{silence}: {content:?} was not stored: {all:?}"))
+                    .silenced
+            };
+
+            assert_eq!(marked("out"), out_marked, "{silence}: stdout");
+            assert_eq!(marked("err"), err_marked, "{silence}: stderr");
+            assert!(
+                all.iter()
+                    .filter(|line| line.source == crate::LogSource::Daemon)
+                    .all(|line| !line.silenced),
+                "{silence}: a daemon line was marked: {all:?}"
+            );
+            assert!(
+                all.iter()
+                    .any(|line| line.content.starts_with("completed in")),
+                "{silence}: the completion line was not stored: {all:?}"
+            );
+        }
+    }
+
+    /// A service's own output honors `silence` by stream. A `no_pty` service logs its two streams
+    /// apart. A PTY service logs one combined stream, which only `all` hides.
+    #[tokio::test]
+    async fn a_services_own_output_is_marked_by_the_rule_for_its_streams() {
+        use tempfile::TempDir;
+
+        // (silence, no_pty, marked): each pipe stream, and the PTY's combined stream.
+        let cases = [
+            ("stdout", true, [true, false]),
+            ("stderr", true, [false, true]),
+            ("all", false, [true, true]),
+        ];
+
+        for (silence, no_pty, expected) in cases {
+            let temp_dir = TempDir::new().unwrap();
+            let config_path = temp_dir.path().join("zaz.toml");
+            std::fs::write(
+                &config_path,
+                format!(
+                    r#"
+[[group]]
+name = "g"
+patterns = ["*.never-matches"]
+
+[[group.service]]
+name = "s"
+command = "echo out; echo err >&2; sleep 60"
+no_pty = {no_pty}
+silence = "{silence}"
+"#
+                ),
+            )
+            .unwrap();
+
+            let mut engine = KillOnDrop(Engine::new(&config_path).unwrap());
+            engine.startup().await.unwrap();
+            assert!(engine.wait_for_tasks().await);
+
+            let lines = wait_for_process_lines(&mut engine, "s", 2).await;
+            engine.shutdown().await.unwrap();
+
+            for (content, expected) in ["out", "err"].into_iter().zip(expected) {
+                let line = lines
+                    .iter()
+                    .find(|line| line.content == content)
+                    .unwrap_or_else(|| panic!("{silence} no_pty={no_pty}: {content:?} missing"));
+                assert_eq!(
+                    line.silenced, expected,
+                    "{silence} no_pty={no_pty}: {content}"
+                );
+
+                if !no_pty {
+                    assert_eq!(line.output_kind, OutputKind::Combined);
+                }
+            }
+        }
+    }
+
+    /// A reader that outlives a reload marks by the new `silence`. The reload that changes only
+    /// `silence` rebuilds the group, so the old service's readers hold the cell the new service
+    /// adopted. Catches a reader left marking by the value it started with.
+    #[tokio::test]
+    async fn a_reload_that_changes_only_silence_reaches_readers_of_the_old_service() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        let write = |silence: &str| {
+            std::fs::write(
+                &config_path,
+                format!(
+                    r#"
+[[group]]
+name = "g"
+patterns = ["*.never-matches"]
+
+[[group.service]]
+name = "s"
+command = "sleep 60"
+no_pty = true
+silence = "{silence}"
+"#
+                ),
+            )
+            .unwrap();
+        };
+
+        write("none");
+        let mut engine = KillOnDrop(Engine::new(&config_path).unwrap());
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+
+        let old_readers = engine.groups["g"].services[0].live_silence();
+        let generation = engine.groups["g"].generation;
+        assert_eq!(old_readers.get(), zaz_config::Silence::None);
+
+        for (next, expected) in [
+            ("all", zaz_config::Silence::All),
+            ("stdout", zaz_config::Silence::Stdout),
+        ] {
+            write(next);
+            let result = engine.reload_config().await;
+
+            assert!(matches!(result, ReloadResult::Success { .. }), "{result:?}");
+            assert_ne!(
+                engine.groups["g"].generation, generation,
+                "the reload kept the old group, so it tested nothing"
+            );
+            assert_eq!(old_readers.get(), expected, "a reader of the first service");
+            assert_eq!(engine.groups["g"].services[0].silence(), expected);
+        }
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A service's reader reads its `silence` on every line, so a line after the value changes is
+    /// marked by the new value.
+    #[tokio::test]
+    async fn a_pipe_reader_marks_each_line_by_the_value_in_force_when_it_arrives() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let store = crate::log_store::SharedLogStore::new(crate::log_store::LogStore::new());
+        let silence = LiveSilence::new(zaz_config::Silence::None);
+
+        let task = tokio::spawn(read_pipe(
+            reader,
+            "s".to_string(),
+            "g".to_string(),
+            OutputKind::Stdout,
+            silence.clone(),
+            store.sender(),
+        ));
+
+        let wait_for = |count: usize| {
+            let store = store.clone();
+            async move {
+                for _ in 0..400 {
+                    store.drain().unwrap();
+                    let lines = store.get("s", None).unwrap();
+                    if lines.len() >= count {
+                        return lines;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                panic!("the reader never stored {count} lines");
+            }
+        };
+
+        writer.write_all(b"before\n").await.unwrap();
+        wait_for(1).await;
+        silence.set(zaz_config::Silence::Stdout);
+        writer.write_all(b"after\n").await.unwrap();
+        let lines = wait_for(2).await;
+        drop(writer);
+        task.await.unwrap();
+
+        assert_eq!(
+            lines
+                .iter()
+                .map(|l| (l.content.as_str(), l.silenced))
+                .collect::<Vec<_>>(),
+            [("before", false), ("after", true)]
+        );
+    }
+
+    /// The tail path, taken with no offset, limit, or search, returns the newest `lines` unmarked
+    /// lines. Catches a tail that ignores the field, or one that takes the newest lines first and
+    /// then drops the marked ones, which returns fewer.
+    #[test]
+    fn a_tail_read_with_the_filter_returns_the_newest_n_unmarked_lines() {
+        let store = crate::log_store::SharedLogStore::new(crate::log_store::LogStore::new());
+        let marks = [false, true, false, true, false, true, true];
+        let lines: Vec<LogLine> = marks
+            .iter()
+            .enumerate()
+            .map(|(i, marked)| {
+                LogLine {
+                    timestamp: 100 + i as u64,
+                    ..LogLine::stdout("t", format!("line {i}"))
+                }
+                .with_silenced(*marked)
+            })
+            .collect();
+        for line in lines {
+            store.push(line).unwrap();
+        }
+
+        let tail = |lines, exclude_silenced| {
+            let request = crate::ApiRequest::GetLogs {
+                name: "t".to_string(),
+                project: None,
+                lines: Some(lines),
+                offset: None,
+                limit: None,
+                search: None,
+                exclude_silenced,
+            };
+            match answer_log_request(&store, request) {
+                crate::ApiResponse::Logs { lines, .. } => {
+                    lines.into_iter().map(|l| l.content).collect::<Vec<_>>()
+                }
+                other => panic!("expected Logs, got {other:?}"),
+            }
+        };
+
+        assert_eq!(tail(2, Some(true)), ["line 2", "line 4"]);
+        assert_eq!(tail(2, None), ["line 5", "line 6"]);
+    }
+
+    /// A noisy silenced service of a task's name and group holds nothing for the task's run and
+    /// takes none of its share of the bound. Catches lines held for every silenced process line.
+    #[tokio::test]
+    async fn a_noisy_silenced_service_does_not_evict_a_task_runs_held_lines() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[[group]]
+name = "g"
+patterns = ["*.never-matches"]
+
+[[group.task]]
+name = "gate"
+command = "true"
+
+[[group.service]]
+name = "same"
+command = "seq 1 3000; sleep 60"
+no_pty = true
+silence = "all"
+"#,
+        )
+        .unwrap();
+
+        let mut engine = KillOnDrop(
+            Engine::load_task_only(&config_path, CancelHandle::new())
+                .await
+                .unwrap(),
+        );
+        engine.startup().await.unwrap();
+        let held = engine.silenced_runs.clone().expect("task-only run holds");
+        held.lock().unwrap().begin("g", "same");
+        assert!(engine.wait_for_tasks().await);
+
+        wait_for_process_lines(&mut engine, "same", 3000).await;
+        engine.shutdown().await.unwrap();
+
+        assert!(
+            held.lock()
+                .unwrap()
+                .take("g", "same")
+                .unwrap()
+                .lines
+                .is_empty(),
+            "a service's lines reached a task run's buffer"
+        );
+    }
+
+    const UNSET_COMMAND: &str = "echo ${ZAZ_TEST_UNSET_VARIABLE}";
+
+    /// A task whose command cannot expand never runs, and that is a failure. The group fails, the
+    /// groups behind it are skipped, and the task's own log says why.
+    #[tokio::test]
+    async fn a_task_whose_command_will_not_expand_fails_its_group_and_skips_dependents() {
+        let mut dependent = test_group("d", &["after"]);
+        dependent.depends_on = vec!["g".to_string()];
+        let mut engine = create_test_engine(vec![
+            test_group_with_command("g", &["t"], UNSET_COMMAND),
+            dependent,
+        ]);
+
+        engine.restart_all().await.unwrap();
+        let passed = tokio::time::timeout(Duration::from_secs(30), engine.wait_for_tasks())
+            .await
+            .expect("the failed start settles");
+
+        assert!(!passed);
+        assert_eq!(task(&engine, "g", "t").status, ProcessStatus::Failed);
+        assert_eq!(task(&engine, "g", "t").exit_code, None);
+        assert_eq!(engine.groups["g"].state.status, GroupStatus::Failed);
+        assert_eq!(engine.groups["d"].state.status, GroupStatus::Skipped);
+        assert_eq!(task(&engine, "d", "after").status, ProcessStatus::Pending);
+        assert!(engine.running_tasks.is_empty());
+
+        let logs = engine.get_logs("t", None).unwrap();
+        assert!(
+            logs.iter().any(|line| line.content.starts_with("failed: ")
+                && line.content.contains("ZAZ_TEST_UNSET_VARIABLE")),
+            "the task's log names the variable: {logs:?}"
+        );
+    }
+
+    /// A rerun queued behind a running task expands when the run ends. A command that will not
+    /// expand then fails the task, and does not leave the earlier pass standing.
+    #[tokio::test]
+    async fn a_queued_rerun_whose_command_will_not_expand_fails_the_task() {
+        let mut engine =
+            create_test_engine(vec![test_group_with_command("g", &["t"], UNSET_COMMAND)]);
+
+        engine.running_tasks.insert("g:t".to_string());
+        engine.pending_tasks.insert("g:t".to_string());
+        engine
+            .task_completion_tx
+            .send(task_completion("g", "t", true))
+            .await
+            .unwrap();
+        engine.process_task_completions().await;
+
+        let passed = tokio::time::timeout(Duration::from_secs(30), engine.wait_for_tasks())
+            .await
+            .expect("the failed rerun settles");
+
+        assert!(!passed);
+        assert_eq!(task(&engine, "g", "t").status, ProcessStatus::Failed);
+        assert_eq!(engine.groups["g"].state.status, GroupStatus::Failed);
+        assert!(engine.pending_tasks.is_empty());
+        assert!(engine.running_tasks.is_empty());
     }
 }

@@ -1,6 +1,6 @@
 # Go dev server: format, test, build, run.
 #
-# Tasks run sequentially before the service starts. The service receives
+# Tasks run in parallel before the service starts. The service receives
 # SIGTERM on restart and runs under a PTY (the default).
 
 [[group]]

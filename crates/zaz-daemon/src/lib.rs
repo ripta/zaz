@@ -18,6 +18,7 @@ mod log_store;
 pub mod notify;
 mod run_record;
 mod server;
+mod silenced_runs;
 mod sources;
 mod state;
 mod target;

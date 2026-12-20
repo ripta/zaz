@@ -295,6 +295,7 @@ fn numbered_reply(
         skipped,
         rows_before,
         dropped: 0,
+        scanned_to: None,
     }
 }
 
@@ -340,6 +341,7 @@ fn scripted(
                 after,
                 before,
                 limit,
+                ..
             } => pages(&PageKey {
                 name: name.clone(),
                 after: *after,
@@ -595,11 +597,15 @@ async fn a_scrolled_view_fetches_pages_by_number_and_shows_a_failed_page() {
                 after,
                 before,
                 limit,
+                ..
             } => Some((name.clone(), *after, *before, *limit)),
             _ => None,
         })
         .expect("a page read");
     assert_eq!(page, ("*".to_string(), None, Some(901), 200));
+
+    // The follow read and the page read both leave silenced lines out.
+    assert!(assert_every_log_read_excludes_silenced(&seen) >= 2);
 
     // The database recovers. A view that moves asks again at once, and the error goes.
     *fail_pages.lock().unwrap() = false;
@@ -914,6 +920,28 @@ fn numbered_requests(seen: &Seen) -> usize {
         .count()
 }
 
+/// Every log read the TUI sent leaves silenced lines out, so the counts and offsets it works
+/// from match the lines it shows. Returns how many reads it checked.
+fn assert_every_log_read_excludes_silenced(seen: &Seen) -> usize {
+    let seen = seen.lock().unwrap();
+    let mut checked = 0;
+    for (_, request) in seen.iter() {
+        match request {
+            ApiRequest::GetLogs {
+                exclude_silenced, ..
+            }
+            | ApiRequest::GetLogsByNumber {
+                exclude_silenced, ..
+            } => {
+                assert_eq!(*exclude_silenced, Some(true), "{request:?}");
+                checked += 1;
+            }
+            _ => {}
+        }
+    }
+    checked
+}
+
 fn newest_is(app: &App, content: &str) -> bool {
     contents(app, "*", None, 5)
         .last()
@@ -959,6 +987,9 @@ async fn against_an_older_daemon_the_tui_follows_by_paging_from_the_end_past_500
 
     // The numbered request went out once, and its error was the latch.
     assert_eq!(numbered_requests(&seen), 1);
+
+    // The numbered request and the count and tail reads all leave silenced lines out.
+    assert!(assert_every_log_read_excludes_silenced(&seen) >= 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1049,6 +1080,9 @@ async fn against_an_older_daemon_offset_pages_line_up_with_the_tail_paged_from_t
         })
         .collect();
     assert!(pages.iter().any(|(_, offset, _)| *offset == Some(400)));
+
+    // The offset pages leave silenced lines out too.
+    assert!(assert_every_log_read_excludes_silenced(&seen) > pages.len());
 }
 
 /// The legacy-mode events a connection sent, with the connection's other events dropped.

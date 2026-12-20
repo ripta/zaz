@@ -301,12 +301,30 @@ Two behaviors are worth flagging for scripted consumers:
   `offset` and `limit`. When the daemon prunes rows mid-read — which
   happens after every batch write and on a bounded periodic cadence —
   the page after the one you just received may have shifted underneath
-  you. [Reads by number](#reads-by-number) do not shift. The MCP and CLI
+  you. [Reads by number](#reads-by-number) do not shift. The MCP and socket
   request shape stays offset-based.
 - **Group rename semantics.** `group_name` on each row is a write-time
   snapshot, so renaming a group in `zaz.toml` does not retroactively
   retag historical rows. Filter by process name or by the original
   group name to reach logs written before the rename.
+
+### Silenced lines
+
+The daemon socket's `get_logs` request returns every stored line, including
+the ones [`silence`](configuration.md#silence) hides from displays. Each line
+carries `silenced`, which is `true` for a hidden line.
+
+Set `exclude_silenced` to `true` to leave those lines out. The filter applies
+before `lines`, `offset`, and `limit`. In a paginated read, one that sets
+`offset`, `limit`, or `search`, `total_count` and `has_more` then count only
+the lines that stay. An older daemon ignores the field.
+
+A line with no `silenced` field is unmarked or unknown, because an older daemon
+does not send it. Lines stored before the upgrade, or written by an older
+build, are unmarked even if `silence` covered them.
+
+`get_logs_by_number` takes the same field. `zaz_logs` reports `silenced` but
+does not take `exclude_silenced`.
 
 ### Reads by number
 
@@ -323,10 +341,18 @@ request has two forms, chosen by its `form` field:
   the lines nearest `before`. Otherwise it holds the lines nearest
   `after`.
 
+Both forms take an optional `exclude_silenced`. When it is `true`, the
+reply leaves out every line that `silence` marked, and every count in the
+reply covers only the lines that stay. `limit` then returns up to `limit`
+unmarked lines. Unset, the field is not sent, and marked lines come back
+with their `silenced` mark. See [Silenced lines](#silenced-lines).
+
 Each line in a reply carries a `number` beside the line's own fields. A
 number increases in the order lines are stored, so a client resumes after
 the last number it holds. A gap in the numbers of an all-process `follow`
-read marks a line the store evicted.
+read marks a line the store evicted. With `exclude_silenced`, a gap also
+marks the silenced lines the reply left out, so a gap alone does not mean
+an eviction.
 
 A reply also carries:
 
@@ -340,7 +366,13 @@ A reply also carries:
   because more than `limit` were new. They are the oldest of the new lines.
   With no `after`, it counts every row before the lines returned.
 - `rows_before`, in a `page` reply, counts the rows the same store holds
-  before the page, for the same process filter.
+  before the page, for the same process filter. With `exclude_silenced`,
+  it counts only unmarked rows.
+- `scanned_to`, in a `follow` reply to a read with `exclude_silenced`, is
+  the highest number the daemon scanned when that is past the last line
+  returned. A client moves its position there, so the next read does not
+  scan the silenced lines again. Absent, the position is the last line
+  returned.
 - `dropped` counts the lines the store dropped since the token was made,
   past the cap on lines waiting for SQLite, past the log memory limit in
   bytes, or because SQLite rejected them on their own.
@@ -398,16 +430,34 @@ zaz --stop-on-exit     # stop the daemon when the TUI exits
 
 ### zaz task
 
-Runs every group's tasks once, sequentially with fail-fast semantics, and
-exits. Tasks are run-to-completion units (as opposed to long-running
-services). Useful for one-shot builds, lints, or test runs from a script
-without the TUI or a persistent daemon.
+Runs every group's tasks once and exits, except tasks with
+`on_change_only = true`. Tasks are run-to-completion units (as opposed to
+long-running services). Useful for one-shot builds, lints, or test runs from a
+script without the TUI or a persistent daemon.
+
+Tasks in one group run in parallel. A group with `depends_on` waits for the
+groups it names, and groups that wait for nothing start together. When a task
+fails, the other tasks keep running. Only the groups that depend on the failed
+group, directly or through another group, are skipped.
 
 Exits `0` only if every task in every group exits cleanly; `1` if any task
 fails.
 
+The console leaves out lines hidden by [`silence`](configuration.md#silence).
+When a task fails, its silenced lines print after it exits, under a header:
+
+```text
+--- task 'test' in group 'checks' failed. Its silenced output follows ---
+```
+
+The silenced lines held for all running tasks together stay under
+[`hot_memory_limit`](user-configuration.md#log_storage). Past it, the oldest
+lines of the largest run are dropped. Each header says how many lines were
+dropped from its own run. A task that passes prints none of its silenced lines.
+See [`Silence`](configuration.md#silence) for where they are kept.
+
 SIGINT, SIGTERM, and SIGHUP stop the running tasks, then exit with 130, 143,
-or 129.
+or 129. A task stopped this way prints none of its silenced lines.
 
 <!-- BEGIN: zaz task -->
 This subcommand takes no arguments or flags.
@@ -432,8 +482,9 @@ so services without a PTY and running tasks stay behind. The next daemon
 on the same socket reports them; see [Shutdown diagnostics](#shutdown-diagnostics).
 
 `--quiet` suppresses per-process stdout/stderr from the daemon's own log
-output; per-process logs are still recorded for the TUI and `zaz status` to
-read back.
+output; per-process logs are still recorded for the TUI and the API to read
+back. Lines hidden by [`silence`](configuration.md#silence) stay out of the
+console.
 
 <!-- BEGIN: zaz daemon -->
 **Flags**
