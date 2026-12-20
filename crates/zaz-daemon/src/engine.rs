@@ -16,7 +16,7 @@ use crate::state::{
 use crate::time::{system_clock, EpochMillis, SharedClock};
 use crate::{ApiResponse, DaemonError};
 use indexmap::IndexMap;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -31,6 +31,10 @@ use zaz_process::{
 };
 use zaz_vars::Context;
 use zaz_watch::{FileEvent, PatternSet, Watcher, WatcherConfig};
+
+mod starts;
+
+use starts::{group_holds, PendingStart, StartChain, StartPhase};
 
 const SERVICE_START_TASK_ID: &str = "__service_start__";
 const SERVICE_RESTART_TASK_ID: &str = "__service_restart__";
@@ -397,59 +401,6 @@ impl HookKind {
             HookKind::Kill => "kill",
         }
     }
-}
-
-/// Run a service's pre-spawn cleanup hook to completion, streaming its output to the log
-/// store. Does nothing when the service has no hook configured.
-///
-/// The hook is best-effort. A failed expansion, a spawn failure, or a nonzero exit is logged
-/// and the caller goes on to spawn the service anyway. A hook that failed to clear stale
-/// state usually makes the spawn itself fail loudly on its own.
-///
-/// This one is awaited inline rather than detached, since the spawn it precedes must not
-/// happen until it is done.
-async fn run_cleanup_hook(
-    service: &Service,
-    group_name: &str,
-    expander: &zaz_vars::Expander<'_>,
-    log_tx: &LogSender,
-) {
-    let name = service.name();
-
-    let Some(template) = service.cleanup_command_template() else {
-        return;
-    };
-
-    let command = match expander.expand(template) {
-        Ok(command) => command,
-        Err(e) => {
-            tracing::error!(
-                service = %name,
-                error = %e,
-                "cleanup_command expansion failed; starting service anyway"
-            );
-            log_hook_skipped(HookKind::Cleanup, name, group_name, &e.to_string(), log_tx).await;
-            return;
-        }
-    };
-
-    tracing::info!(service = %name, command = %command, "running service cleanup hook");
-
-    log_hook_header(HookKind::Cleanup, name, group_name, &command, log_tx).await;
-
-    let (output_tx, output_rx) = mpsc::unbounded_channel::<OutputLine>();
-    let run = service.run_cleanup(&command, output_tx);
-
-    drive_hook(
-        HookKind::Cleanup,
-        run,
-        output_rx,
-        name,
-        group_name,
-        &service.live_silence(),
-        log_tx,
-    )
-    .await;
 }
 
 /// The signal a service falls back to when no `stop_command` runs.
@@ -1293,6 +1244,14 @@ pub struct Engine {
     /// Whether `zaz task` is stopping the run because it received a signal. A task that exits
     /// non-zero from that signal prints no silenced lines.
     interrupted: bool,
+
+    /// The last id handed to a pending start. Ids are never reused, so a chain that crosses a
+    /// commit still resolves.
+    next_start_id: u64,
+
+    /// Service actions a drain took off the completion channel and has not finished. Kept here
+    /// so a drain cut short by an incoming request leaves them for the next one.
+    owed_service_actions: VecDeque<OwedAction>,
 }
 
 /// A file-change batch whose groups wait for a refreshed environment.
@@ -1338,12 +1297,49 @@ struct ConfigDiff {
     unchanged: Vec<String>,
 }
 
+/// A service action a completion drain took off the channel and has not finished.
+///
+/// It records how far the drain got, so a replay after a cut resumes there. The generation drops an
+/// action whose group a reload has since rebuilt.
+#[derive(Debug, Clone)]
+struct OwedAction {
+    group: String,
+    generation: u64,
+    start: bool,
+    cascade: bool,
+
+    /// Set once the starts are planned, which is before the first await. A replay never plans
+    /// the group again.
+    planned: bool,
+
+    /// The id the planned starts share.
+    plan: u64,
+
+    /// The services still to signal for a restart.
+    signals: Vec<usize>,
+}
+
+impl OwedAction {
+    fn new(group: &str, generation: u64, start: bool, cascade: bool) -> Self {
+        Self {
+            group: group.to_string(),
+            generation,
+            start,
+            cascade,
+            planned: false,
+            plan: 0,
+            signals: Vec::new(),
+        }
+    }
+}
+
 /// The `Ready` transition a service's readiness check is holding back.
 ///
-/// Both fields are decided where the services spawn. The tick that eventually settles
-/// readiness runs far from that decision and cannot rebuild it: the two spawn sites read the
+/// Both fields are decided where the starts are planned. The tick that eventually settles
+/// readiness runs far from that decision and cannot rebuild it: the two planning sites read the
 /// lifecycle phase at different points relative to `services_started`, and a suppressed
-/// cascade is not recoverable at all.
+/// cascade is not recoverable at all. The transition waits for every pending start to spawn and
+/// for every readiness check to answer.
 #[derive(Debug, Clone, Copy)]
 struct PendingReady {
     phase: LifecyclePhase,
@@ -1388,8 +1384,9 @@ struct ManagedGroup {
     /// Used to determine if we should start services (first time) or signal them (subsequent).
     services_started: bool,
 
-    /// Pending restart times for services
-    pending_restarts: Vec<Option<Instant>>,
+    /// The pending start of each service, by index. It holds a crash restart too, so a service
+    /// has at most one.
+    pending_starts: Vec<Option<PendingStart>>,
 
     /// Which build of the group this is. A run records the generation it spawned under, and a
     /// finish from an older generation than the group's current one is a carried result.
@@ -1878,6 +1875,8 @@ impl Engine {
             last_generation: 0,
             silenced_runs,
             interrupted: false,
+            next_start_id: 0,
+            owed_service_actions: VecDeque::new(),
         })
     }
 
@@ -2163,7 +2162,9 @@ impl Engine {
 
         self.update_state();
 
-        self.execute_groups(&ready_groups, &trigger_ctx).await;
+        let mut chain = StartChain::default();
+        self.execute_groups(&ready_groups, &trigger_ctx, &mut chain)
+            .await;
 
         self.update_state();
         Ok(())
@@ -2235,7 +2236,8 @@ impl Engine {
         }
 
         if !now.is_empty() {
-            self.run_changes(events, now).await;
+            let mut chain = StartChain::default();
+            self.run_changes(events, now, &mut chain).await;
         }
 
         Ok(())
@@ -2262,7 +2264,12 @@ impl Engine {
     }
 
     /// Run the file-change triggers for `affected_groups`.
-    async fn run_changes(&mut self, events: Vec<FileEvent>, affected_groups: Vec<String>) {
+    async fn run_changes(
+        &mut self,
+        events: Vec<FileEvent>,
+        affected_groups: Vec<String>,
+        chain: &mut StartChain,
+    ) {
         let changed_paths: Vec<PathBuf> = events.iter().map(|e| e.path.clone()).collect();
 
         self.state.last_change = Some(self.clock.now());
@@ -2301,10 +2308,10 @@ impl Engine {
 
         for group_name in &targets {
             if self.take_left_to_batch(group_name) {
-                self.run_gated(std::slice::from_ref(group_name), &trigger_ctx)
+                self.run_gated(std::slice::from_ref(group_name), &trigger_ctx, chain)
                     .await;
             } else {
-                self.execute_groups(std::slice::from_ref(group_name), &trigger_ctx)
+                self.execute_groups(std::slice::from_ref(group_name), &trigger_ctx, chain)
                     .await;
             }
         }
@@ -2319,6 +2326,8 @@ impl Engine {
     pub(crate) async fn release_held(&mut self) {
         self.stale_groups.clear();
 
+        let mut chain = StartChain::default();
+
         for batch in std::mem::take(&mut self.held) {
             let groups: Vec<String> = batch
                 .groups
@@ -2331,7 +2340,7 @@ impl Engine {
                 })
                 .collect();
 
-            self.run_changes(batch.events, groups).await;
+            self.run_changes(batch.events, groups, &mut chain).await;
         }
 
         let remaining: Vec<String> = self
@@ -2350,7 +2359,7 @@ impl Engine {
         }
 
         let trigger_ctx = self.released_reload_context(remaining.len());
-        self.run_gated(&remaining, &trigger_ctx).await;
+        self.run_gated(&remaining, &trigger_ctx, &mut chain).await;
     }
 
     /// Clear a group's mark that an apply left its first run to a held batch, and say whether it
@@ -2370,7 +2379,12 @@ impl Engine {
     ///
     /// A rebuilt group that runs does not restart its `Ready` dependents when the trigger does
     /// not cascade.
-    async fn run_gated(&mut self, groups: &[String], trigger_ctx: &TriggerContext) {
+    async fn run_gated(
+        &mut self,
+        groups: &[String],
+        trigger_ctx: &TriggerContext,
+        chain: &mut StartChain,
+    ) {
         for group_name in groups {
             match self.gate(group_name) {
                 Gate::Run => {
@@ -2381,7 +2395,7 @@ impl Engine {
                             .insert(group_name.clone());
                     }
 
-                    self.execute_groups(std::slice::from_ref(group_name), trigger_ctx)
+                    self.execute_groups(std::slice::from_ref(group_name), trigger_ctx, chain)
                         .await;
                 }
                 Gate::Wait(unready_deps) => {
@@ -2444,7 +2458,15 @@ impl Engine {
     }
 
     /// Execute the given groups under a shared trigger context.
-    async fn execute_groups(&mut self, groups: &[String], trigger_ctx: &TriggerContext) {
+    ///
+    /// The services the groups start are chained in `chain`, so they spawn in the order the groups
+    /// run, each after the delay of the one before it.
+    async fn execute_groups(
+        &mut self,
+        groups: &[String],
+        trigger_ctx: &TriggerContext,
+        chain: &mut StartChain,
+    ) {
         tracing::debug!(
             group_count = groups.len(),
             trigger_source = ?trigger_ctx.source,
@@ -2468,19 +2490,12 @@ impl Engine {
                     .map(|group| !group.services_started)
                     .unwrap_or(true);
 
-                if let Err(e) = self.handle_service_action(group_name, should_start).await {
-                    tracing::error!(
-                        group = %group_name,
-                        error = %e,
-                        "failed to handle service action during group execution"
-                    );
-                    continue;
-                }
+                self.plan_service_action(group_name, should_start, chain)
+                    .await;
+                self.settle_or_hold(group_name, phase, trigger_ctx.should_cascade)
+                    .await;
 
-                if self.group_awaits_readiness(group_name) {
-                    self.defer_ready(group_name, phase, trigger_ctx.should_cascade);
-                    continue;
-                }
+                continue;
             }
 
             // A group with nothing runnable still becomes Ready, so dependency markers and
@@ -2726,10 +2741,8 @@ impl Engine {
     /// - If services haven't been started yet, start them
     /// - If services are already running, signal them to restart
     pub async fn process_task_completions(&mut self) {
-        // Collect groups that need service action
-        // (group_name, should_start_not_signal, should_cascade_to_dependents)
-        let mut service_actions: Vec<(String, bool, bool)> = Vec::new();
-        // Collect groups that failed (for the failure cascade)
+        // Groups that failed, for the failure cascade. The service actions the drain finds go to
+        // `owed_service_actions`, which belongs to the engine so a drain cut short keeps them.
         let mut failed_groups: Vec<String> = Vec::new();
 
         while let Ok(completion) = self.task_completion_rx.try_recv() {
@@ -2746,9 +2759,10 @@ impl Engine {
                     .filter(|group| group.generation == completion.generation)
                     .and_then(|group| group.queued_start);
 
-                let already_collected = service_actions
+                let already_collected = self
+                    .owed_service_actions
                     .iter()
-                    .any(|(group, _, _)| *group == completion.group_name);
+                    .any(|owed| owed.group == completion.group_name);
 
                 match queued {
                     Some(queued) if !already_collected => {
@@ -2757,8 +2771,9 @@ impl Engine {
                             should_start = queued.start,
                             "processing a queued service action"
                         );
-                        service_actions.push((
-                            completion.group_name.clone(),
+                        self.owed_service_actions.push_back(OwedAction::new(
+                            &completion.group_name,
+                            completion.generation,
                             queued.start,
                             queued.cascade,
                         ));
@@ -2889,8 +2904,9 @@ impl Engine {
                             // running. A group without services still queues, so it reaches
                             // `Ready` and releases its dependents.
                             let should_start = group.services.is_empty() || !group.services_started;
-                            service_actions.push((
-                                completion.group_name.clone(),
+                            self.owed_service_actions.push_back(OwedAction::new(
+                                &completion.group_name,
+                                group.generation,
                                 should_start,
                                 should_cascade,
                             ));
@@ -2960,210 +2976,72 @@ impl Engine {
             self.cascade_failure(&group_name);
         }
 
-        // Process service actions after releasing borrows from the loop
-        for (group_name, should_start, should_cascade) in service_actions {
-            // Check if this group has services to start/signal
-            let has_services = self
+        // Each action leaves the queue once it is done. A drain cut short at an await finds the
+        // unfinished one still there on the next call. It resumes after the part already done, and
+        // drops an action whose group a reload has rebuilt since.
+        while let Some(owed) = self.owed_service_actions.front().cloned() {
+            let current = self
                 .groups
-                .get(&group_name)
-                .map(|g| !g.services.is_empty())
-                .unwrap_or(false);
+                .get(&owed.group)
+                .is_some_and(|group| group.generation == owed.generation);
 
-            if has_services {
-                if let Err(e) = self.handle_service_action(&group_name, should_start).await {
-                    tracing::error!(group = %group_name, error = %e, "failed to handle service action");
+            if !current {
+                tracing::debug!(
+                    group = %owed.group,
+                    "dropping an owed service action the group no longer holds"
+                );
+                self.owed_service_actions.pop_front();
+                continue;
+            }
+
+            if !owed.planned {
+                let has_services = self
+                    .groups
+                    .get(&owed.group)
+                    .is_some_and(|g| !g.services.is_empty());
+                let (plan, signals) = if has_services {
+                    self.plan_service_starts(&owed.group, owed.start, &mut StartChain::default())
+                } else {
+                    (0, Vec::new())
+                };
+
+                if let Some(front) = self.owed_service_actions.front_mut() {
+                    front.planned = true;
+                    front.plan = plan;
+                    front.signals = signals;
+                }
+            }
+
+            while let Some(idx) = self
+                .owed_service_actions
+                .front()
+                .and_then(|front| front.signals.first().copied())
+            {
+                let plan = self.owed_service_actions.front().map_or(0, |f| f.plan);
+                self.signal_if_unsignalled(&owed.group, idx, plan).await;
+
+                if let Some(front) = self.owed_service_actions.front_mut() {
+                    front.signals.remove(0);
                 }
             }
 
             // The group is ready now, so its waiting dependents start. A runtime phase also
             // restarts the dependents that are already Ready, when the trigger cascades.
-            let phase = self.determine_lifecycle_phase(&group_name);
-            let trigger_ctx = self.task_completion_context(&group_name);
+            let phase = self.determine_lifecycle_phase(&owed.group);
+            let trigger_ctx = self.task_completion_context(&owed.group);
             tracing::debug!(
-                group = %group_name,
+                group = %owed.group,
                 phase = ?phase,
                 trigger_source = ?trigger_ctx.source,
-                should_cascade,
+                should_cascade = owed.cascade,
                 "propagating task completion to dependents"
             );
 
-            if self.group_awaits_readiness(&group_name) {
-                self.defer_ready(&group_name, phase, should_cascade);
-                continue;
-            }
-
-            self.finish_ready(&group_name, phase, should_cascade).await;
+            self.settle_or_hold(&owed.group, phase, owed.cascade).await;
+            self.owed_service_actions.pop_front();
         }
 
         self.update_state();
-    }
-
-    /// Handle service startup or signal for a group after successful task completion.
-    ///
-    /// - If `should_start` is true, starts services (first time)
-    /// - If `should_start` is false, signals services to restart (subsequent times)
-    async fn handle_service_action(
-        &mut self,
-        group_name: &str,
-        should_start: bool,
-    ) -> Result<(), DaemonError> {
-        // Collect service names for logging
-        let service_names: Vec<String> = self
-            .groups
-            .get(group_name)
-            .map(|g| g.services.iter().map(|d| d.name().to_string()).collect())
-            .unwrap_or_default();
-
-        // Log what we're about to do
-        for service_name in &service_names {
-            if should_start {
-                self.push_log(
-                    LogLine::daemon(service_name, "starting").with_group(group_name.to_string()),
-                )?;
-            } else {
-                self.push_log(
-                    LogLine::daemon(service_name, "restarting").with_group(group_name.to_string()),
-                )?;
-            }
-        }
-
-        // Collect PTY readers for newly started services
-        let mut outputs: Vec<ServiceOutput> = Vec::new();
-
-        // Build expansion context up front so the mutable borrow on `self.groups`
-        // below does not conflict with reads of `self.config` / `self.config_path`.
-        let config_dir = self
-            .config_path
-            .parent()
-            .unwrap_or(Path::new("."))
-            .to_path_buf();
-        let var_context = Context::new()
-            .with_variables(self.config.variables.clone())
-            .with_root(config_dir);
-        let expander = zaz_vars::Expander::new(&var_context);
-
-        // Lifecycle hooks log through a pre-cloned sender: `push_log` takes `&mut self` and
-        // is unusable while the borrow on `self.groups` below is live.
-        let log_tx = self.log_store.sender();
-        let clock = self.clock.clone();
-
-        // Each service publishes as it moves, so status shows a group's progress through a chain of
-        // delayed starts. That needs `self` between services, so the loop walks by index.
-        let service_count = self
-            .groups
-            .get(group_name)
-            .map_or(0, |group| group.services.len());
-
-        for idx in 0..service_count {
-            let Some(group) = self.groups.get_mut(group_name) else {
-                break;
-            };
-            let service = &mut group.services[idx];
-
-            // Check if service is actually running before deciding what to do
-            let is_running = service.is_running();
-
-            if should_start || !is_running {
-                // Start service if:
-                // - This is the first time (should_start=true), OR
-                // - The service is not running (crashed before file change)
-                if !should_start && !is_running {
-                    tracing::info!(
-                        service = %service.name(),
-                        "service not running, starting instead of signaling"
-                    );
-                }
-
-                // Apply startup delay if configured
-                if let Some(delay) = service.startup_delay() {
-                    tracing::info!(
-                        service = %service.name(),
-                        delay_ms = delay.as_millis(),
-                        "waiting before starting service"
-                    );
-                    tokio::time::sleep(delay).await;
-                }
-
-                let command = match expander.expand(service.command_template()) {
-                    Ok(cmd) => cmd,
-                    Err(e) => {
-                        tracing::error!(
-                            service = %service.name(),
-                            error = %e,
-                            "variable expansion failed; skipping service start"
-                        );
-                        continue;
-                    }
-                };
-
-                run_cleanup_hook(service, group_name, &expander, &log_tx).await;
-
-                // Start service
-                tracing::info!(service = %service.name(), "starting service");
-                service.start(&command).map_err(DaemonError::Process)?;
-                service.arm_readiness();
-
-                // The start is the spawn. The restart branch below only signals, and the
-                // respawn it leads to is stamped where it happens.
-                group.state.services[idx].last_started_at = Some(clock.now());
-
-                outputs.extend(ServiceOutput::claim(service, group_name));
-            } else {
-                // Signal existing service to restart
-                tracing::info!(service = %service.name(), "signaling service restart");
-                stop_service(
-                    service,
-                    group_name,
-                    StopFallback::Restart,
-                    &expander,
-                    &log_tx,
-                )
-                .await
-                .map_err(DaemonError::Process)?;
-            }
-
-            // A service with a `ready_check` is spawned, not ready. Only the readiness
-            // tick moves it on from here. The signal branch above armed nothing, so a
-            // service being asked to restart stays where it was until it respawns.
-            group.state.services[idx].status = if service.awaiting_readiness() {
-                ProcessStatus::Starting
-            } else {
-                ProcessStatus::Running
-            };
-            group.state.services[idx].pid = service.pid();
-
-            self.update_state();
-        }
-
-        if let Some(group) = self.groups.get_mut(group_name) {
-            group.services_started = true;
-
-            // This spawn supersedes whatever the last one was still waiting on. The caller
-            // records a fresh transition when this one has checks of its own outstanding.
-            group.pending_ready = None;
-            group.queued_start = None;
-            group.waiting_trigger = None;
-            group.left_to_batch = false;
-
-            // A group whose services are still proving themselves has not finished starting.
-            // The readiness tick is what moves it on, and the caller holds back the
-            // `Ready` that goes with it until then. A group with nothing to prove is made
-            // `Ready` by the caller, through `finish_ready`.
-            if group.services.iter().any(|s| s.awaiting_readiness()) {
-                group.state.status = GroupStatus::Running;
-            }
-        }
-
-        // Spawn the output readers outside the mutable borrow.
-        for output in outputs {
-            self.spawn_output_readers(output);
-        }
-
-        // Note: Cascade to dependents is handled by the caller via finish_ready()
-        // This keeps cascade logic centralized.
-
-        self.update_state();
-        Ok(())
     }
 
     /// The process groups of the tasks that are running, for a caller that must stop them.
@@ -3231,10 +3109,14 @@ impl Engine {
 
     /// Check service processes and handle restarts.
     ///
-    /// This function is non-blocking: when a service exits, it schedules a restart
-    /// for later rather than sleeping. This allows the main loop to remain responsive
-    /// to API commands while waiting for restart delays.
+    /// This function is non-blocking. A service that exits gets a pending start, which a later
+    /// tick spawns once its backoff has passed, so the main loop stays responsive to API commands.
     pub async fn check_services(&mut self) -> Result<(), DaemonError> {
+        self.check_services_at(Instant::now()).await
+    }
+
+    /// One pass of [`Engine::check_services`] as of `now`.
+    async fn check_services_at(&mut self, now: Instant) -> Result<(), DaemonError> {
         // A dead group's ID can be handed to an unrelated process, so the ledger lets go of it
         // within a second of its death.
         if self.ledger_pruned_at.elapsed() >= LEDGER_PRUNE_CADENCE {
@@ -3242,14 +3124,19 @@ impl Engine {
             self.ledger_pruned_at = Instant::now();
         }
 
-        let mut outputs: Vec<ServiceOutput> = Vec::new();
+        self.poll_services(now).await;
+        self.advance_starts(now);
+        self.settle_groups().await;
 
-        // Groups whose readiness settled this tick, applied once the borrow below ends. The
-        // transition they owe reaches for `&mut self` through the dependency cascade.
-        let mut settled: Vec<(String, bool)> = Vec::new();
+        self.update_state();
+        Ok(())
+    }
 
-        // Build expansion context up front so the mutable borrow on `self.groups`
-        // below does not conflict with reads of `self.config` / `self.config_path`.
+    /// Record the exit of every service that has one, enforce the stop deadlines, and tick the
+    /// readiness windows.
+    ///
+    /// A service that fails to check is logged, and the poll goes on to the next one.
+    async fn poll_services(&mut self, now: Instant) {
         let config_dir = self
             .config_path
             .parent()
@@ -3265,135 +3152,90 @@ impl Engine {
         let log_tx = self.log_store.sender();
         let clock = self.clock.clone();
 
-        let now = Instant::now();
         for (group_name, group) in self.groups.iter_mut() {
-            for (idx, service) in group.services.iter_mut().enumerate() {
-                // Ahead of everything else, so a pending restart does not put the hook's
-                // deadline out of reach. The hook's service is gone by now, and may be
-                // waiting to start again.
+            for idx in 0..group.services.len() {
+                let service = &mut group.services[idx];
+
+                // Ahead of everything else, so a pending start does not put the hook's
+                // deadline out of reach.
                 if let Some(escalation) = service.enforce_hook_deadline(now) {
                     handle_escalation(service, group_name, escalation, &expander, &log_tx).await;
                 }
 
-                // First, check if there's a pending restart that's ready
-                if let Some(restart_at) = group.pending_restarts[idx] {
-                    if now >= restart_at {
-                        let command = match expander.expand(service.command_template()) {
-                            Ok(cmd) => cmd,
-                            Err(e) => {
-                                tracing::error!(
-                                    service = %service.name(),
-                                    error = %e,
-                                    "variable expansion failed; skipping service restart"
-                                );
-                                group.pending_restarts[idx] = None;
-                                continue;
-                            }
-                        };
-                        // The pending restart stays scheduled across this await. A cancelled
-                        // poll re-runs the hook next tick, which an idempotent cleanup
-                        // tolerates; clearing the slot first would strand the service with
-                        // no child and nothing left to reschedule it.
-                        run_cleanup_hook(service, group_name, &expander, &log_tx).await;
+                // A service waiting for its start has no process to check.
+                let has_process = group.pending_starts[idx]
+                    .as_ref()
+                    .map_or(true, |start| start.phase == StartPhase::Exiting);
 
-                        tracing::info!(service = %service.name(), "restarting service");
-                        service.start(&command).map_err(DaemonError::Process)?;
-                        service.arm_readiness();
-
-                        outputs.extend(ServiceOutput::claim(service, group_name));
-
-                        group.state.services[idx].last_started_at = Some(clock.now());
-                        group.state.services[idx].status = if service.awaiting_readiness() {
-                            ProcessStatus::Starting
-                        } else {
-                            ProcessStatus::Running
-                        };
-                        group.state.services[idx].pid = service.pid();
-                        group.pending_restarts[idx] = None;
-                    }
-
-                    // Skip any services whose time hasn't come
+                if !has_process {
                     continue;
                 }
 
-                // If service exited, update the state and schedule restart
-                let exit_info = service.check().await.map_err(DaemonError::Process)?;
-                if let Some(exit_info) = exit_info {
-                    // The record is written in the step that sees the exit, so a poll cancelled
-                    // later cannot lose it. The exit belongs to this instance of the group, so
-                    // it is never a carried result.
-                    let process = &mut group.state.services[idx];
-                    process.status = ProcessStatus::Backoff;
-                    process.pid = None;
-                    process.last_finished_at = Some(clock.now());
-                    process.exit_code = exit_info.exit_code;
-                    process.duration_ms = Some(exit_info.duration.as_millis() as u64);
-                    process.last_finish_carried = false;
+                match service.check() {
+                    Err(e) => {
+                        tracing::error!(
+                            service = %service.name(),
+                            group = %group_name,
+                            error = %e,
+                            "failed to check a service"
+                        );
+                    }
+                    Ok(Some(exit_info)) => {
+                        // The record and the pending start are written in the step that sees
+                        // the exit, so a poll cancelled later cannot lose them.
+                        let name = service.name().to_string();
+                        let log_msg = starts::record_exit(
+                            group,
+                            idx,
+                            &exit_info,
+                            now,
+                            &clock,
+                            &mut self.next_start_id,
+                        );
 
-                    let delay = service.restart_delay();
-                    tracing::info!(
-                        service = %service.name(),
-                        delay_ms = delay.as_millis(),
-                        "service exited, scheduling restart"
-                    );
-
-                    // Log the service exit with duration and exit code
-                    let exit_code_str = exit_info
-                        .exit_code
-                        .map(|c| c.to_string())
-                        .unwrap_or_else(|| "?".to_string());
-                    let log_msg = format!(
-                        "exited after {:.2}s (exit code: {})",
-                        exit_info.duration.as_secs_f64(),
-                        exit_code_str
-                    );
-                    let _ = self
-                        .log_store
-                        .sender()
-                        .send(
-                            LogLine::daemon(service.name(), log_msg).with_group(group_name.clone()),
-                        )
-                        .await;
-
-                    group.pending_restarts[idx] = Some(now + delay);
-                } else {
-                    if let Some(escalation) = service.enforce_stop_deadline(now) {
-                        handle_escalation(service, group_name, escalation, &expander, &log_tx)
+                        let _ = log_tx
+                            .send(LogLine::daemon(&name, log_msg).with_group(group_name.clone()))
                             .await;
                     }
+                    Ok(None) => {
+                        if let Some(escalation) = service.enforce_stop_deadline(now) {
+                            handle_escalation(service, group_name, escalation, &expander, &log_tx)
+                                .await;
+                        }
 
-                    if let Some(status) =
-                        tick_readiness(service, group_name, now, &expander, &log_tx).await
-                    {
-                        group.state.services[idx].status = status;
+                        if let Some(status) =
+                            tick_readiness(service, group_name, now, &expander, &log_tx).await
+                        {
+                            group.state.services[idx].status = status;
+                        }
                     }
                 }
             }
+        }
+    }
 
-            // Checked after the per-service loop, so a group with several services settles
-            // only once the last of them has an answer.
-            if group.pending_ready.is_some()
-                && !group.services.iter().any(|s| s.awaiting_readiness())
-            {
+    /// Settle each group whose readiness checks and pending starts are all done.
+    ///
+    /// A group with several services settles only once the last of them has an answer.
+    async fn settle_groups(&mut self) {
+        let settled: Vec<(String, bool)> = self
+            .groups
+            .iter()
+            .filter(|(_, group)| group.pending_ready.is_some() && !group_holds(group))
+            .map(|(name, group)| {
                 let failed = group
                     .state
                     .services
                     .iter()
                     .any(|s| s.status == ProcessStatus::Failed);
-                settled.push((group_name.clone(), !failed));
-            }
-        }
 
-        for output in outputs {
-            self.spawn_output_readers(output);
-        }
+                (name.clone(), !failed)
+            })
+            .collect();
 
         for (group_name, all_ready) in settled {
             self.settle_group_readiness(&group_name, all_ready).await;
         }
-
-        self.update_state();
-        Ok(())
     }
 
     /// Finish the `Ready` transition a group's readiness checks were holding back.
@@ -3405,9 +3247,9 @@ impl Engine {
     /// A group where one check timed out failed to come up. It is reported failed and everything
     /// waiting behind it is skipped, the same treatment a group whose task failed gets.
     ///
-    /// A service that crashes inside its readiness window disarms the window rather than
-    /// failing it, so a crash-looping service settles its group as ready. That matches what a
-    /// group without any readiness check does today.
+    /// A service that crashes before its group's first `Ready` has a pending restart, which holds
+    /// the group short of `Ready` until the respawn passes its checks. A group that already
+    /// reached `Ready` keeps it while a crashed service waits.
     async fn settle_group_readiness(&mut self, group_name: &str, all_ready: bool) {
         let Some(pending) = self
             .groups
@@ -3468,6 +3310,10 @@ impl Engine {
         // is unusable while the borrow on `self.groups` below is live.
         let log_tx = self.log_store.sender();
 
+        // A start still pending when the daemon goes down never spawns, and its cleanup hook is
+        // killed rather than left to outlive the daemon.
+        self.cancel_all_starts();
+
         let stop_began = Instant::now();
         let mut stopping: HashSet<(String, String)> = HashSet::new();
 
@@ -3510,6 +3356,10 @@ impl Engine {
         .await;
 
         self.wait_for_task_groups(task_deadline).await;
+
+        // The drivers log the footers of the hooks that were killed. Waiting for them keeps those
+        // lines in the flush below.
+        self.wait_for_cleanups(None, KILL_GRACE).await;
         self.close_run_record().await;
 
         // Drain any residual log lines from the ingestion channel and run the
@@ -3632,7 +3482,8 @@ impl Engine {
         }
         tracing::info!(group = group_name, "restarting group");
         let trigger_ctx = self.manual_restart_context(RestartScope::Group(group_name.to_string()));
-        self.execute_groups(&[group_name.to_string()], &trigger_ctx)
+        let mut chain = StartChain::default();
+        self.execute_groups(&[group_name.to_string()], &trigger_ctx, &mut chain)
             .await;
         Ok(())
     }
@@ -3647,7 +3498,9 @@ impl Engine {
         let trigger_ctx = self.manual_restart_context(RestartScope::All);
         let ready_groups = self.park_groups_with_unready_dependencies();
 
-        self.execute_groups(&ready_groups, &trigger_ctx).await;
+        let mut chain = StartChain::default();
+        self.execute_groups(&ready_groups, &trigger_ctx, &mut chain)
+            .await;
         self.update_state();
         Ok(())
     }
@@ -3886,7 +3739,9 @@ impl Engine {
             ApplyTrigger::Reload => self.reload_context(&diff),
             ApplyTrigger::EnvChange { .. } => self.env_change_context(&diff),
         };
-        self.run_gated(&reload_targets, &trigger_ctx).await;
+        let mut chain = StartChain::default();
+        self.run_gated(&reload_targets, &trigger_ctx, &mut chain)
+            .await;
 
         // 5. Record reload complete
         if let Err(e) = self.push_log(LogLine::daemon("zaz", message)) {
@@ -3981,6 +3836,12 @@ impl Engine {
             }
 
             if running.is_empty() {
+                self.wait_for_cleanups(
+                    Some(groups),
+                    settle_by.saturating_duration_since(Instant::now()),
+                )
+                .await;
+
                 return;
             }
 
@@ -4157,28 +4018,7 @@ impl Engine {
                 LogLine::daemon(process_name, "restarting").with_group(group_name.to_string()),
             )?;
 
-            let config_dir = self
-                .config_path
-                .parent()
-                .unwrap_or(Path::new("."))
-                .to_path_buf();
-            let var_context = Context::new()
-                .with_variables(self.config.variables.clone())
-                .with_root(config_dir);
-            let expander = zaz_vars::Expander::new(&var_context);
-            let log_tx = self.log_store.sender();
-
-            if let Some(group) = self.groups.get_mut(group_name) {
-                stop_service(
-                    &mut group.services[service_idx],
-                    group_name,
-                    StopFallback::Restart,
-                    &expander,
-                    &log_tx,
-                )
-                .await
-                .map_err(DaemonError::Process)?;
-            }
+            self.restart_service(group_name, service_idx).await;
 
             // Cascade restart to dependent groups if enabled
             if trigger_ctx.should_cascade {
@@ -4322,6 +4162,8 @@ impl Engine {
 
     /// Mark a group as waiting for its dependencies.
     fn mark_waiting(&mut self, group_name: &str) {
+        self.cancel_starts(group_name, true);
+
         if let Some(group) = self.groups.get_mut(group_name) {
             group.state.status = GroupStatus::Waiting;
             group.queued_start = None;
@@ -4367,6 +4209,10 @@ impl Engine {
 
     /// Forget what every group reached, ahead of a rerun of all of them.
     fn reset_for_rerun(&mut self) {
+        for group_name in self.groups.keys().cloned().collect::<Vec<_>>() {
+            self.cancel_starts(&group_name, true);
+        }
+
         for group in self.groups.values_mut() {
             group.state.status = GroupStatus::Pending;
             group.reached_ready = false;
@@ -4379,11 +4225,16 @@ impl Engine {
 
     /// Mark the groups an apply is about to stop, so their kept dependents read them as not
     /// ready until the commit drops them.
+    ///
+    /// Their pending starts are cancelled and their cleanup hooks killed here, before the commit.
+    /// A hook left running would overlap the one the rebuilt group runs.
     fn begin_stopping(&mut self, group_names: &[String]) {
         for group_name in group_names {
             if let Some(group) = self.groups.get_mut(group_name) {
                 group.stopping = true;
             }
+
+            self.cancel_starts(group_name, false);
         }
     }
 
@@ -4551,23 +4402,6 @@ impl Engine {
                 .with_root(config_dir.to_path_buf()),
             run_on_change_tasks: false,
             should_cascade: true,
-        }
-    }
-
-    /// Whether any of the group's services is still running its readiness check.
-    fn group_awaits_readiness(&self, group_name: &str) -> bool {
-        self.groups
-            .get(group_name)
-            .is_some_and(|group| group.services.iter().any(|s| s.awaiting_readiness()))
-    }
-
-    /// Record the `Ready` transition a group's readiness checks are holding back, so the tick
-    /// that settles them can finish what this spawn started.
-    ///
-    /// A group that already reached `Ready` keeps it. Only the first transition is gated.
-    fn defer_ready(&mut self, group_name: &str, phase: LifecyclePhase, cascade: bool) {
-        if let Some(group) = self.groups.get_mut(group_name) {
-            group.pending_ready = Some(PendingReady { phase, cascade });
         }
     }
 
@@ -4958,7 +4792,7 @@ fn build_managed_group(
         services,
         state: build_group_state(group),
         services_started: false,
-        pending_restarts: vec![None; service_count],
+        pending_starts: vec![None; service_count],
         generation: 0,
         pending_ready: None,
         reached_ready: false,
@@ -7330,7 +7164,17 @@ mod tests {
             keep.state.status = GroupStatus::Ready;
             keep.state.services[0].status = ProcessStatus::Running;
             keep.state.services[0].pid = Some(4242);
-            keep.pending_restarts[0] = Some(Instant::now() + Duration::from_secs(5));
+            keep.pending_starts[0] = Some(PendingStart {
+                id: 1,
+                plan: 1,
+                generation: keep.generation,
+                cause: starts::StartCause::Crash,
+                delay: Duration::ZERO,
+                phase: StartPhase::Delayed {
+                    due: Instant::now() + Duration::from_secs(5),
+                },
+                told: None,
+            });
         }
 
         let mut updated_modified = modified.clone();
@@ -7352,12 +7196,12 @@ mod tests {
         assert_eq!(keep.state.status, GroupStatus::Ready);
         assert_eq!(keep.state.services[0].status, ProcessStatus::Running);
         assert_eq!(keep.state.services[0].pid, Some(4242));
-        assert!(keep.pending_restarts[0].is_some());
+        assert!(keep.pending_starts[0].is_some());
 
         let change = engine.groups.get("change").unwrap();
         assert!(!change.services_started);
         assert_eq!(change.state.status, GroupStatus::Pending);
-        assert!(change.pending_restarts.is_empty());
+        assert!(change.pending_starts.is_empty());
     }
 
     #[tokio::test]
@@ -7855,7 +7699,7 @@ no_pty = true
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
 
-        let trace = wait_for_trace(&trace_path, 2).await;
+        let trace = pump_until_trace(&mut engine, &trace_path, 2).await;
         engine.process_incoming_logs().unwrap();
         let logs: Vec<String> = engine
             .get_logs("hooked", None)
@@ -7952,7 +7796,7 @@ no_pty = true
         let mut engine = Engine::new(&config_path).unwrap();
         engine.startup().await.unwrap();
 
-        let trace = wait_for_trace(&trace_path, 2).await;
+        let trace = pump_until_trace(&mut engine, &trace_path, 2).await;
         engine.process_incoming_logs().unwrap();
         let logs: Vec<String> = engine
             .get_logs("hooked", None)
@@ -8039,7 +7883,7 @@ no_pty = true
         let mut engine = Engine::new(&config_path).unwrap();
         engine.startup().await.unwrap();
 
-        let trace = wait_for_trace(&trace_path, 2).await;
+        let trace = pump_until_trace(&mut engine, &trace_path, 2).await;
         engine.process_incoming_logs().unwrap();
         let logs = engine.get_logs("hooked", None).unwrap();
         engine.shutdown().await.unwrap();
@@ -8885,8 +8729,9 @@ stop_timeout = "{timeout}"
         );
     }
 
-    /// A cleanup hook that prints more than the log channel holds runs inside the engine's own
-    /// start. Catches a start that awaits the hook with nothing reading the channel.
+    /// A cleanup hook that prints more than the log channel holds neither stalls the start that
+    /// scheduled it nor the ticks that follow. Catches a start that awaits the hook, and a hook
+    /// whose output nothing drains.
     #[tokio::test]
     async fn test_a_noisy_cleanup_hook_does_not_stall_a_service_start() {
         use tempfile::TempDir;
@@ -8897,18 +8742,33 @@ stop_timeout = "{timeout}"
         write_stop_hook_config(&paths, "5s", true, r#"cleanup_command = "seq 5000""#);
 
         let mut engine = stubborn_engine(&paths.config);
+        let began = Instant::now();
         let started = tokio::time::timeout(Duration::from_secs(10), engine.startup()).await;
 
         assert!(started.is_ok(), "start stalled behind the cleanup hook");
         started.unwrap().unwrap();
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "the start returns before the hook ends"
+        );
 
-        engine.process_incoming_logs().unwrap();
-        let last = engine
-            .get_logs("hooked", Some(1000))
-            .unwrap()
-            .into_iter()
-            .any(|line| line.content.contains("cleanup completed"));
+        let mut last = false;
+        for _ in 0..400 {
+            engine.check_services().await.unwrap();
+            engine.process_incoming_logs().unwrap();
+            last = engine
+                .get_logs("hooked", Some(1000))
+                .unwrap()
+                .into_iter()
+                .any(|line| line.content.contains("cleanup completed"));
+
+            if last && !read_trace(&paths.trace).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         assert!(last, "the cleanup hook's footer never arrived");
+        assert_eq!(read_trace(&paths.trace), ["start"], "the service started");
 
         engine.shutdown().await.unwrap();
     }
@@ -10106,6 +9966,14 @@ command = "true"
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
 
+        for _ in 0..200 {
+            engine.check_services().await.unwrap();
+            if hook_out.exists() && !std::fs::read_to_string(&hook_out).unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
         assert_eq!(
             std::fs::read_to_string(&task_out).unwrap(),
             "settings group-file group-inline task-file task-inline"
@@ -10799,8 +10667,7 @@ command = "true"
             at(2_000)
         );
 
-        engine.groups.get_mut("svc").unwrap().pending_restarts[0] = Some(Instant::now());
-        engine.check_services().await.unwrap();
+        engine.advance_starts(Instant::now() + Duration::from_secs(60));
 
         let respawned = service(&engine, "svc", "service");
         assert_eq!(
@@ -10911,7 +10778,9 @@ command = "true"
         let mut engine = create_test_engine(vec![]);
         engine.set_clock(std::sync::Arc::new(BeforeTheEpoch));
 
-        engine.run_changes(Vec::new(), Vec::new()).await;
+        engine
+            .run_changes(Vec::new(), Vec::new(), &mut StartChain::default())
+            .await;
 
         assert_eq!(engine.state().last_change, at(0));
     }
@@ -12230,6 +12099,1309 @@ no_pty = true
         rebuild_d(&mut engine, Rebuild::Reload).await;
 
         assert!(engine.suppress_task_completion_cascade.is_empty());
+        engine.shutdown().await.unwrap();
+    }
+
+    /// Write a config of one group with the given service lines. The pattern never matches, so
+    /// the only trigger under test is the one the test drives.
+    fn write_service_config(config_path: &Path, group_extra: &str, services: &str) {
+        let config = format!(
+            "[[group]]\nname = \"g\"\npatterns = [\"*.never-matches\"]\n{group_extra}\n{services}\n"
+        );
+        std::fs::write(config_path, config).unwrap();
+    }
+
+    fn named_group_status(engine: &Engine, name: &str) -> GroupStatus {
+        engine.groups.get(name).unwrap().state.status
+    }
+
+    /// A start that takes a crash restart's place leaves nothing of that restart behind.
+    /// Catches the old restart falling due later and running the cleanup hook against the
+    /// instance the new start spawned.
+    #[tokio::test]
+    async fn a_start_that_replaces_a_crash_restart_leaves_no_second_cleanup() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        let trace = temp_dir.path().join("trace");
+        let runs = temp_dir.path().join("runs");
+
+        write_service_config(
+            &config_path,
+            "",
+            &format!(
+                "[[group.service]]\nname = \"s\"\nno_pty = true\n\
+                 cleanup_command = \"echo cleanup >> '{trace}'\"\n\
+                 command = \"echo run >> '{runs}'; if [ $(wc -l < '{runs}') -le 1 ]; then exit 1; fi; sleep 30\"\n",
+                trace = trace.display(),
+                runs = runs.display(),
+            ),
+        );
+
+        let mut engine = stubborn_engine(&config_path);
+        engine.startup().await.unwrap();
+
+        for _ in 0..200 {
+            engine.check_services().await.unwrap();
+            if engine.groups["g"].state.services[0].status == ProcessStatus::Backoff {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            engine.groups["g"].state.services[0].status,
+            ProcessStatus::Backoff,
+            "the service never crashed"
+        );
+
+        engine.restart_group("g").await.unwrap();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(1500) {
+            engine.check_services().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let cleanups = read_trace(&trace);
+        engine.shutdown().await.unwrap();
+
+        assert_eq!(
+            cleanups,
+            ["cleanup", "cleanup"],
+            "one cleanup for the first start and one for the replacing start"
+        );
+    }
+
+    /// Restarting a service inside its readiness window does not settle its group `Ready`.
+    /// Catches the signal clearing the window, which left the group with nothing to wait on.
+    #[tokio::test]
+    async fn restarting_a_service_inside_its_window_keeps_the_group_short_of_ready() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        let marker = temp_dir.path().join("listening");
+
+        write_service_config(
+            &config_path,
+            "",
+            &format!(
+                "[[group.service]]\nname = \"s\"\nno_pty = true\ncommand = \"sleep 30\"\n\
+                 ready_check = \"test -f '{marker}'\"\nready_poll_interval = \"20ms\"\n\
+                 ready_timeout = \"30s\"\n",
+                marker = marker.display(),
+            ),
+        );
+
+        let mut engine = stubborn_engine(&config_path);
+        engine.startup().await.unwrap();
+        assert_eq!(named_group_status(&engine, "g"), GroupStatus::Running);
+
+        engine.restart_process("g", "s").await.unwrap();
+        engine.check_services().await.unwrap();
+        let after_signal = named_group_status(&engine, "g");
+
+        std::fs::write(&marker, "").unwrap();
+        let mut status = after_signal;
+        for _ in 0..300 {
+            engine.check_services().await.unwrap();
+            status = named_group_status(&engine, "g");
+            if status == GroupStatus::Ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        engine.shutdown().await.unwrap();
+
+        assert_ne!(
+            after_signal,
+            GroupStatus::Ready,
+            "no check had passed since the restart"
+        );
+        assert_eq!(status, GroupStatus::Ready, "the respawn's check passes");
+    }
+
+    /// A service whose command does not expand fails its group and says why in its own log.
+    #[tokio::test]
+    async fn a_service_whose_command_does_not_expand_fails_its_group() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+
+        write_service_config(
+            &config_path,
+            "",
+            "[[group.service]]\nname = \"s\"\nno_pty = true\ncommand = \"echo ${NOPE_UNSET}; sleep 30\"\n",
+        );
+
+        let mut engine = stubborn_engine(&config_path);
+        engine.startup().await.unwrap();
+        for _ in 0..5 {
+            engine.check_services().await.unwrap();
+        }
+        let group = named_group_status(&engine, "g");
+        let service = engine.groups["g"].state.services[0].status;
+        engine.process_incoming_logs().unwrap();
+        let logs: Vec<String> = engine
+            .get_logs("s", None)
+            .unwrap()
+            .into_iter()
+            .map(|line| line.content)
+            .collect();
+        engine.shutdown().await.unwrap();
+
+        assert_eq!(group, GroupStatus::Failed);
+        assert_eq!(service, ProcessStatus::Failed);
+        assert!(
+            logs.iter().any(|line| line.contains("NOPE_UNSET")),
+            "the log names the variable: {logs:?}"
+        );
+    }
+
+    /// A drain cut short during a delayed start loses nothing. Catches the delay sleeping inside
+    /// the drain, where a dropped future takes the start with it.
+    #[tokio::test]
+    async fn a_drain_cut_short_during_a_delayed_start_still_starts_the_service() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        let trace = temp_dir.path().join("trace");
+
+        write_service_config(
+            &config_path,
+            "[[group.task]]\nname = \"t\"\ncommand = \"true\"\n",
+            &format!(
+                "[[group.service]]\nname = \"s\"\nno_pty = true\ndelay = \"600ms\"\n\
+                 command = \"echo start >> '{trace}'; sleep 30\"\n",
+                trace = trace.display(),
+            ),
+        );
+
+        let mut engine = stubborn_engine(&config_path);
+        engine.startup().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let _ = tokio::time::timeout(
+            Duration::from_millis(200),
+            engine.process_task_completions(),
+        )
+        .await;
+
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(2500) && read_trace(&trace).is_empty() {
+            engine.check_services().await.unwrap();
+            let _ = engine.process_task_completions().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let ran = read_trace(&trace);
+        engine.shutdown().await.unwrap();
+
+        assert_eq!(ran, ["start"]);
+    }
+
+    fn delayed_group(name: &str, delays_ms: &[u64]) -> Group {
+        let services = delays_ms
+            .iter()
+            .enumerate()
+            .map(|(i, ms)| {
+                let mut svc = ServiceCommand::new(format!("s{i}"), "sleep 30");
+                if *ms > 0 {
+                    svc.delay = Some(zaz_config::HumanDuration::from_millis(*ms));
+                }
+                svc
+            })
+            .collect();
+
+        Group {
+            name: name.to_string(),
+            patterns: vec!["*.test".to_string()],
+            services,
+            ..Default::default()
+        }
+    }
+
+    fn running_services(engine: &Engine, group: &str) -> Vec<bool> {
+        engine.groups[group]
+            .state
+            .services
+            .iter()
+            .map(|s| s.pid.is_some())
+            .collect()
+    }
+
+    /// An apply returns before any delay passes, and the service spawns once the clock reaches its
+    /// delay. Catches a start that sleeps through the delay on the caller's task.
+    #[tokio::test]
+    async fn a_start_returns_before_its_delay_and_spawns_when_it_is_due() {
+        let mut engine = create_test_engine(vec![delayed_group("g", &[5_000])]);
+        let base = Instant::now();
+
+        engine.startup().await.unwrap();
+        assert!(base.elapsed() < Duration::from_secs(2));
+        assert_eq!(running_services(&engine, "g"), [false]);
+        assert_eq!(
+            engine.groups["g"].state.services[0].status,
+            ProcessStatus::Pending
+        );
+
+        engine.advance_starts(base + Duration::from_secs(4));
+        assert_eq!(running_services(&engine, "g"), [false]);
+
+        engine.advance_starts(base + Duration::from_secs(6));
+        assert_eq!(running_services(&engine, "g"), [true]);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// Delays in one apply add up in execution order. Catches delays that run side by side from
+    /// the same instant, which would start the third service after three seconds.
+    #[tokio::test]
+    async fn the_delays_of_one_apply_sum_in_execution_order() {
+        let mut engine = create_test_engine(vec![delayed_group("g", &[1_000, 2_000, 3_000])]);
+        let base = Instant::now();
+
+        engine.startup().await.unwrap();
+        assert_eq!(running_services(&engine, "g"), [false, false, false]);
+
+        engine.advance_starts(base + Duration::from_millis(1_800));
+        assert_eq!(running_services(&engine, "g"), [true, false, false]);
+
+        engine.advance_starts(base + Duration::from_millis(3_900));
+        assert_eq!(running_services(&engine, "g"), [true, true, false]);
+
+        engine.advance_starts(base + Duration::from_millis(5_500));
+        assert_eq!(running_services(&engine, "g"), [true, true, false]);
+
+        engine.advance_starts(base + Duration::from_millis(7_000));
+        assert_eq!(running_services(&engine, "g"), [true, true, true]);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A group with a pending start reads Running, not Ready, until its last service has spawned.
+    /// Catches a group that settles Ready the moment the starts are planned.
+    #[tokio::test]
+    async fn a_pending_start_holds_its_group_short_of_ready() {
+        let mut engine = create_test_engine(vec![delayed_group("g", &[3_000])]);
+        let base = Instant::now();
+
+        engine.startup().await.unwrap();
+        assert_eq!(named_group_status(&engine, "g"), GroupStatus::Running);
+
+        engine.advance_starts(base + Duration::from_secs(4));
+        engine
+            .check_services_at(base + Duration::from_secs(4))
+            .await
+            .unwrap();
+        assert_eq!(named_group_status(&engine, "g"), GroupStatus::Ready);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A service waiting behind another says what it waits on, in its own log.
+    #[tokio::test]
+    async fn a_chained_start_logs_what_it_waits_on() {
+        let mut engine = create_test_engine(vec![delayed_group("g", &[5_000, 0])]);
+
+        engine.startup().await.unwrap();
+        engine.advance_starts(Instant::now());
+        engine.process_incoming_logs().unwrap();
+
+        let logged: Vec<String> = engine
+            .get_logs("s1", Some(100))
+            .unwrap()
+            .into_iter()
+            .map(|line| line.content)
+            .collect();
+        assert!(
+            logged.iter().any(|l| l.contains("waiting to start")
+                && l.contains("'s0'")
+                && l.contains("start delay")),
+            "{logged:?}"
+        );
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A service's cleanup hook runs detached. The poll that sees the crash returns while the hook
+    /// runs, and cancelling the starts kills the hook and the respawn it guarded.
+    #[tokio::test]
+    async fn a_crash_restarts_cleanup_hook_runs_detached_and_cancel_kills_it() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        let trace = temp_dir.path().join("trace");
+
+        write_service_config(
+            &config_path,
+            "",
+            &format!(
+                "[[group.service]]\nname = \"s\"\nno_pty = true\n\
+                 cleanup_command = \"sleep 30; echo late >> '{trace}'\"\n\
+                 command = \"echo run >> '{trace}'; exit 1\"\n",
+                trace = trace.display(),
+            ),
+        );
+
+        let mut engine = stubborn_engine(&config_path);
+        engine.startup().await.unwrap();
+
+        let mut hooked = false;
+        for _ in 0..200 {
+            let began = Instant::now();
+            engine.check_services().await.unwrap();
+            assert!(
+                began.elapsed() < Duration::from_secs(5),
+                "the poll waited for the hook"
+            );
+
+            if engine.cleanups_running(None) {
+                hooked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(hooked, "the hook never ran");
+
+        engine.cancel_all_starts();
+        engine.wait_for_cleanups(None, Duration::from_secs(5)).await;
+
+        assert!(!engine.cleanups_running(None));
+        assert!(engine.groups["g"]
+            .pending_starts
+            .iter()
+            .all(Option::is_none));
+        assert!(!read_trace(&trace).contains(&"late".to_string()));
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A crash loop beside a service that failed to start settles the group as Failed. Catches a
+    /// group held short of Ready for as long as the loop runs.
+    #[tokio::test]
+    async fn a_crash_loop_beside_a_failed_sibling_settles_the_group_failed() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+
+        write_service_config(
+            &config_path,
+            "",
+            "[[group.service]]\nname = \"broken\"\ncommand = \"echo ${undefined_var}\"\n\n\
+             [[group.service]]\nname = \"loop\"\nno_pty = true\ncommand = \"exit 1\"\n",
+        );
+
+        let mut engine = stubborn_engine(&config_path);
+        engine.startup().await.unwrap();
+
+        let status = pump_until_group(&mut engine, "g", GroupStatus::Failed).await;
+        assert_eq!(status, GroupStatus::Failed);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A delay-only chain across a reload that commits while its first start is still pending
+    /// starts every dependent. Catches a commit that forgets which kept groups wait, which leaves
+    /// them waiting for a `Ready` that no one will release them on.
+    #[tokio::test]
+    async fn a_delay_only_chain_across_a_reload_with_a_pending_start_starts_every_dependent() {
+        let mut a = delayed_group("a", &[1_000]);
+        a.patterns = vec!["*.a".to_string()];
+        let mut b = delayed_group("b", &[1_000]);
+        b.depends_on = vec!["a".to_string()];
+        let mut c = delayed_group("c", &[1_000]);
+        c.depends_on = vec!["b".to_string()];
+
+        let mut engine = create_test_engine(vec![a.clone(), b.clone(), c.clone()]);
+        let base = Instant::now();
+        engine.startup().await.unwrap();
+        assert_eq!(group_status(&engine, "b"), GroupStatus::Waiting);
+        assert_eq!(running_services(&engine, "a"), [false]);
+
+        let mut changed = a.clone();
+        changed.patterns = vec!["*.changed".to_string()];
+        let evaluated = engine.evaluated.clone();
+        engine
+            .apply_prepared(Prepared {
+                config: test_config(vec![changed, b, c]),
+                evaluated,
+            })
+            .await;
+        assert_eq!(group_status(&engine, "b"), GroupStatus::Waiting);
+        assert_eq!(group_status(&engine, "c"), GroupStatus::Waiting);
+
+        for step in 1..=12u64 {
+            let now = base + Duration::from_millis(step * 600);
+            engine.check_services_at(now).await.unwrap();
+            engine.process_task_completions().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        assert_eq!(running_services(&engine, "a"), [true]);
+        assert_eq!(running_services(&engine, "b"), [true]);
+        assert_eq!(running_services(&engine, "c"), [true]);
+        assert_eq!(group_status(&engine, "c"), GroupStatus::Ready);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// Queue a service action the way an interrupted drain leaves it. `stale` gives it the
+    /// generation of an earlier build of the group, and `planned` marks the planning as done.
+    fn push_owed(engine: &mut Engine, group: &str, start: bool, stale: bool, planned: bool) {
+        let generation = engine.groups[group].generation;
+        let mut owed = OwedAction::new(
+            group,
+            if stale {
+                generation + 1_000
+            } else {
+                generation
+            },
+            start,
+            false,
+        );
+        owed.planned = planned;
+        engine.owed_service_actions.push_back(owed);
+    }
+
+    /// A drain cut short and replayed after a reload rebuilt the group leaves the new build alone.
+    /// Catches an owed action that carries no generation, which starts the rebuilt group's
+    /// services and marks it `Ready` while its tasks may still run.
+    #[tokio::test]
+    async fn an_owed_action_of_an_earlier_build_is_dropped_at_replay() {
+        let mut group = test_service_group("g", "sleep 30");
+        group.tasks = vec![TaskCommand::new("t", "true")];
+        let mut engine = create_test_engine(vec![group]);
+
+        push_owed(&mut engine, "g", true, true, false);
+        engine.process_task_completions().await;
+
+        assert_eq!(running_services(&engine, "g"), [false]);
+        assert!(engine.groups["g"].pending_starts[0].is_none());
+        assert_ne!(group_status(&engine, "g"), GroupStatus::Ready);
+        assert!(engine.owed_service_actions.is_empty());
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A replayed restart action leaves alone the services its first pass already signalled and
+    /// respawned. Catches a replay that plans the whole action again, which restarts them twice.
+    #[tokio::test]
+    async fn a_replayed_restart_action_does_not_signal_a_service_twice() {
+        let mut engine = create_test_engine(vec![test_service_group("g", "sleep 30")]);
+        engine.startup().await.unwrap();
+        let pid = engine.groups["g"].state.services[0].pid;
+        assert!(pid.is_some());
+
+        push_owed(&mut engine, "g", false, false, true);
+        engine.process_task_completions().await;
+
+        assert!(
+            engine.groups["g"].pending_starts[0].is_none(),
+            "the service was signalled again"
+        );
+        assert_eq!(engine.groups["g"].state.services[0].pid, pid);
+        assert!(engine.owed_service_actions.is_empty());
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A service without a `ready_check` that crashes before its group's first `Ready` does not
+    /// hold that `Ready`, since it counts as ready the instant it spawns.
+    #[tokio::test]
+    async fn a_crash_restart_without_a_ready_check_does_not_hold_the_first_ready() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+
+        write_service_config(
+            &config_path,
+            "",
+            "[[group.service]]\nname = \"crasher\"\nno_pty = true\ncommand = \"exit 1\"\n\n\
+             [[group.service]]\nname = \"late\"\nno_pty = true\ndelay = \"100ms\"\ncommand = \"sleep 30\"\n",
+        );
+
+        let mut engine = stubborn_engine(&config_path);
+        let base = Instant::now();
+        engine.startup().await.unwrap();
+        assert_eq!(named_group_status(&engine, "g"), GroupStatus::Running);
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let seen = Instant::now();
+        engine.check_services_at(seen).await.unwrap();
+        assert_eq!(
+            engine.groups["g"].state.services[0].status,
+            ProcessStatus::Backoff
+        );
+
+        engine
+            .check_services_at(seen + Duration::from_millis(300))
+            .await
+            .unwrap();
+        assert!(engine.groups["g"].pending_starts[0].is_some());
+        assert_eq!(
+            named_group_status(&engine, "g"),
+            GroupStatus::Ready,
+            "a crash restart held the group {:?} after the start",
+            base.elapsed()
+        );
+
+        engine.shutdown().await.unwrap();
+    }
+
+    fn svc(name: &str, command: &str) -> ServiceCommand {
+        let mut service = ServiceCommand::new(name, command);
+        service.no_pty = true;
+        service
+    }
+
+    fn delayed(mut service: ServiceCommand, ms: u64) -> ServiceCommand {
+        service.delay = Some(zaz_config::HumanDuration::from_millis(ms));
+        service
+    }
+
+    fn group_of(name: &str, deps: &[&str], services: Vec<ServiceCommand>) -> Group {
+        Group {
+            name: name.to_string(),
+            patterns: vec!["*.test".to_string()],
+            depends_on: deps.iter().map(|d| d.to_string()).collect(),
+            services,
+            ..Default::default()
+        }
+    }
+
+    fn alive(pid: &str) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    async fn is_gone(pid: &str) -> bool {
+        for _ in 0..120 {
+            if !alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        false
+    }
+
+    /// Every way a start can end releases the start chained behind it. A start error also skips
+    /// the rest of its group, and a failed expansion does not.
+    #[tokio::test]
+    async fn every_way_a_start_ends_releases_the_start_chained_behind_it() {
+        // (outcome, whether the first service's group-mate runs afterwards)
+        let outcomes = [
+            ("start error", false),
+            ("failed expansion", true),
+            ("replacement", true),
+            ("rebuild", false),
+            ("cancelling stop", false),
+        ];
+
+        for (outcome, mate_runs) in outcomes {
+            let first = match outcome {
+                "start error" => {
+                    let mut bad = svc("first", "sleep 30");
+                    bad.working_dir = Some("/nonexistent-zaz-dir".to_string());
+                    bad
+                }
+                "failed expansion" => svc("first", "echo ${undefined_zz}"),
+                _ => delayed(svc("first", "sleep 30"), 10_000),
+            };
+            let g = group_of("g", &[], vec![first, svc("mate", "sleep 30")]);
+            let h = group_of("h", &[], vec![delayed(svc("x", "sleep 30"), 1_000)]);
+
+            let mut engine = create_test_engine(vec![g.clone(), h.clone()]);
+            engine.startup().await.unwrap();
+            assert!(
+                engine.groups["h"].pending_starts[0].is_some(),
+                "{outcome}: x waits behind g"
+            );
+
+            match outcome {
+                "replacement" => engine.restart_service("g", 0).await,
+                "cancelling stop" => engine.cancel_starts("g", false),
+                "rebuild" => {
+                    let mut changed = g.clone();
+                    changed.patterns = vec!["*.changed".to_string()];
+                    let evaluated = engine.evaluated.clone();
+                    engine
+                        .apply_prepared(Prepared {
+                            config: test_config(vec![changed, h.clone()]),
+                            evaluated,
+                        })
+                        .await;
+                }
+                _ => {}
+            }
+
+            let t0 = Instant::now();
+            engine.advance_starts(t0);
+            engine.advance_starts(t0 + Duration::from_secs(3));
+
+            assert_eq!(
+                running_services(&engine, "h"),
+                [true],
+                "{outcome}: x was never released"
+            );
+            assert_eq!(
+                engine.groups["g"].state.services[1].pid.is_some(),
+                mate_runs,
+                "{outcome}: the group-mate"
+            );
+            if outcome == "start error" {
+                assert_eq!(named_group_status(&engine, "g"), GroupStatus::Failed);
+            }
+            if outcome == "failed expansion" {
+                assert_eq!(
+                    engine.groups["g"].state.services[0].status,
+                    ProcessStatus::Failed
+                );
+            }
+
+            engine.shutdown().await.unwrap();
+        }
+    }
+
+    /// Starts chain in execution order across the groups of one apply. A waiting target and a
+    /// skipped target never hold the next group, and each group's delay counts from its turn.
+    #[tokio::test]
+    async fn waiting_and_skipped_groups_do_not_hold_the_chain() {
+        let mut broken = svc("s", "echo ${undefined_zz}");
+        broken.delay = None;
+        let groups = vec![
+            group_of("a", &[], vec![delayed(svc("s", "sleep 30"), 1_000)]),
+            group_of("w", &["a"], vec![delayed(svc("s", "sleep 30"), 1_000)]),
+            group_of("f", &[], vec![broken]),
+            group_of("k", &["f"], vec![svc("s", "sleep 30")]),
+            group_of("z", &[], vec![delayed(svc("s", "sleep 30"), 1_000)]),
+        ];
+        let mut engine = create_test_engine(groups);
+        let t0 = Instant::now();
+        engine.startup().await.unwrap();
+        assert_eq!(group_status(&engine, "w"), GroupStatus::Waiting);
+        assert_eq!(group_status(&engine, "k"), GroupStatus::Waiting);
+
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        for step in [0, 400, 1_200] {
+            engine.check_services_at(at(step)).await.unwrap();
+            engine.process_task_completions().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(running_services(&engine, "a"), [true]);
+        assert_eq!(
+            running_services(&engine, "z"),
+            [false],
+            "z follows f, not w"
+        );
+        assert_eq!(group_status(&engine, "k"), GroupStatus::Skipped);
+
+        for step in [1_300, 2_500] {
+            engine.check_services_at(at(step)).await.unwrap();
+            engine.process_task_completions().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(running_services(&engine, "z"), [true]);
+        assert_eq!(running_services(&engine, "w"), [true]);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A waiting target with several dependencies starts its own delay after the last of them is
+    /// `Ready`. Targets one `Ready` releases each wait only their own delay. A dependency that
+    /// turns `Ready` again while its dependent is queued gives exactly one spawn.
+    #[tokio::test]
+    async fn released_targets_wait_their_own_delay_after_the_last_ready() {
+        let groups = vec![
+            group_of("d1", &[], vec![svc("s", "sleep 30")]),
+            group_of("d2", &[], vec![delayed(svc("s", "sleep 30"), 2_000)]),
+            group_of(
+                "t",
+                &["d1", "d2"],
+                vec![delayed(svc("s", "sleep 30"), 1_000)],
+            ),
+        ];
+        let mut engine = create_test_engine(groups);
+        let t0 = Instant::now();
+        engine.startup().await.unwrap();
+
+        for step in [0, 1_000] {
+            engine
+                .check_services_at(t0 + Duration::from_millis(step))
+                .await
+                .unwrap();
+            engine.process_task_completions().await;
+        }
+        assert_eq!(group_status(&engine, "t"), GroupStatus::Waiting);
+        assert_eq!(running_services(&engine, "t"), [false]);
+
+        engine
+            .check_services_at(t0 + Duration::from_millis(2_500))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let before = Instant::now();
+        engine.process_task_completions().await;
+        match engine.groups["t"].pending_starts[0]
+            .as_ref()
+            .map(|s| s.phase)
+        {
+            Some(StartPhase::Delayed { due }) => assert!(
+                due >= before + Duration::from_secs(1),
+                "t counts its delay from the last Ready"
+            ),
+            other => panic!("expected a delayed start, got {other:?}"),
+        }
+
+        engine.shutdown().await.unwrap();
+
+        let groups = vec![
+            group_of("p", &[], vec![svc("s", "sleep 30")]),
+            group_of("x1", &["p"], vec![delayed(svc("s", "sleep 30"), 1_000)]),
+            group_of("x2", &["p"], vec![delayed(svc("s", "sleep 30"), 1_000)]),
+        ];
+        let mut engine = create_test_engine(groups);
+        engine.startup().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let before = Instant::now();
+        engine.process_task_completions().await;
+        let after = Instant::now();
+        for name in ["x1", "x2"] {
+            let Some(StartPhase::Delayed { due }) = engine.groups[name].pending_starts[0]
+                .as_ref()
+                .map(|s| s.phase)
+            else {
+                panic!("{name} has no delayed start");
+            };
+            assert!(due >= before + Duration::from_secs(1));
+            assert!(
+                due <= after + Duration::from_millis(1_300),
+                "{name} waited for the other's delay too"
+            );
+        }
+
+        engine.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dependency_turning_ready_again_while_its_dependent_is_queued_spawns_it_once() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let trace = temp_dir.path().join("trace");
+        let groups = vec![
+            group_of("p", &[], vec![svc("s", "sleep 30")]),
+            group_of(
+                "t",
+                &["p"],
+                vec![delayed(
+                    svc("s", &format!("echo run >> '{}'; sleep 30", trace.display())),
+                    300,
+                )],
+            ),
+        ];
+        let mut engine = create_test_engine(groups);
+        engine.startup().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        engine.reach_ready("p");
+
+        for _ in 0..60 {
+            engine.process_task_completions().await;
+            engine.check_services().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(read_trace(&trace), ["run"]);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A cleanup hook dies with the start that owned it, and never overlaps the next one.
+    #[tokio::test]
+    async fn a_cleanup_hook_is_killed_with_its_start_and_never_overlaps_the_next() {
+        use tempfile::TempDir;
+
+        for outcome in [
+            "stop",
+            "replacement",
+            "rebuild",
+            "group removal",
+            "shutdown",
+        ] {
+            let temp_dir = TempDir::new().unwrap();
+            let pids = temp_dir.path().join("pids");
+            let mut service = svc("s", "sleep 30");
+            service.cleanup_command = Some(format!("echo $$ >> '{}'; sleep 30", pids.display()));
+            let g = group_of("g", &[], vec![service]);
+            let other = group_of("other", &[], vec![svc("s", "sleep 30")]);
+
+            let mut engine = create_test_engine(vec![g.clone(), other.clone()]);
+            engine.startup().await.unwrap();
+
+            for _ in 0..200 {
+                if !read_trace(&pids).is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let first = read_trace(&pids);
+            assert_eq!(first.len(), 1, "{outcome}: the hook never started");
+            assert!(alive(&first[0]), "{outcome}: the hook should be running");
+
+            match outcome {
+                "stop" => engine.cancel_starts("g", false),
+                "replacement" => engine.restart_service("g", 0).await,
+                "rebuild" => {
+                    let mut changed = g.clone();
+                    changed.patterns = vec!["*.changed".to_string()];
+                    let evaluated = engine.evaluated.clone();
+                    engine
+                        .apply_prepared(Prepared {
+                            config: test_config(vec![changed, other.clone()]),
+                            evaluated,
+                        })
+                        .await;
+                }
+                "group removal" => {
+                    let evaluated = engine.evaluated.clone();
+                    engine
+                        .apply_prepared(Prepared {
+                            config: test_config(vec![other.clone()]),
+                            evaluated,
+                        })
+                        .await;
+                }
+                _ => engine.shutdown().await.unwrap(),
+            }
+
+            assert!(is_gone(&first[0]).await, "{outcome}: the old hook survived");
+
+            if outcome == "replacement" || outcome == "rebuild" {
+                for _ in 0..200 {
+                    engine.check_services().await.unwrap();
+                    if read_trace(&pids).len() >= 2 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                let all = read_trace(&pids);
+                assert_eq!(all.len(), 2, "{outcome}: the next hook should run once");
+                assert!(alive(&all[1]));
+            }
+
+            if outcome != "shutdown" {
+                engine.shutdown().await.unwrap();
+            }
+            for pid in read_trace(&pids) {
+                assert!(is_gone(&pid).await, "{outcome}: a hook outlived shutdown");
+            }
+        }
+    }
+
+    /// A hung cleanup hook holds the start chained behind it. The successor's log names the hook,
+    /// and a restart of the hung service frees it.
+    #[tokio::test]
+    async fn a_hung_hook_holds_a_chained_start_until_the_service_is_restarted() {
+        let mut hung = svc("hung", "sleep 30");
+        hung.cleanup_command = Some("sleep 30".to_string());
+        let mut engine = create_test_engine(vec![group_of(
+            "g",
+            &[],
+            vec![hung, svc("after", "sleep 30")],
+        )]);
+
+        engine.startup().await.unwrap();
+        let t0 = Instant::now();
+        engine.advance_starts(t0 + Duration::from_secs(5));
+        engine.process_incoming_logs().unwrap();
+
+        assert_eq!(running_services(&engine, "g"), [false, false]);
+        let logged: Vec<String> = engine
+            .get_logs("after", Some(100))
+            .unwrap()
+            .into_iter()
+            .map(|line| line.content)
+            .collect();
+        assert!(
+            logged
+                .iter()
+                .any(|l| l.contains("'hung'") && l.contains("running its cleanup command")),
+            "{logged:?}"
+        );
+
+        engine.restart_service("g", 0).await;
+        engine.advance_starts(Instant::now());
+        engine.advance_starts(Instant::now() + Duration::from_secs(5));
+        assert_eq!(running_services(&engine, "g"), [false, true]);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A restart request during any phase of a pending start, and a shutdown there, leaves at most
+    /// one cleanup hook alive and none behind.
+    #[tokio::test]
+    async fn restarts_and_shutdown_during_each_start_phase_leave_one_hook_at_most() {
+        use tempfile::TempDir;
+
+        for phase in ["queued", "delayed", "cleaning", "exiting"] {
+            for op in ["none", "restart_group", "restart_process", "restart_all"] {
+                let temp_dir = TempDir::new().unwrap();
+                let pids = temp_dir.path().join("pids");
+                let hook = format!("echo $$ >> '{}'; sleep 30", pids.display());
+
+                let mut a = match phase {
+                    "exiting" => svc("a", "trap '' TERM; sleep 30"),
+                    _ => svc("a", "sleep 30"),
+                };
+                a.stop_timeout = Some(zaz_config::HumanDuration::from_millis(300));
+                if phase == "cleaning" || phase == "queued" {
+                    a.cleanup_command = Some(hook.clone());
+                }
+                if phase == "delayed" || phase == "queued" {
+                    a = delayed(a, 10_000);
+                }
+                let mut b = svc("b", "sleep 30");
+                b.cleanup_command = Some(hook.clone());
+                let services = if phase == "queued" {
+                    vec![svc("pre", "sleep 30"), delayed(b, 0), a]
+                } else {
+                    vec![a, b]
+                };
+
+                let mut engine = create_test_engine(vec![group_of("g", &[], services)]);
+                engine.startup().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+
+                if phase == "exiting" {
+                    engine.restart_service("g", 0).await;
+                    assert!(
+                        engine.groups["g"].pending_starts[0]
+                            .as_ref()
+                            .is_some_and(|s| s.phase == StartPhase::Exiting),
+                        "exiting: the signal should owe an exit"
+                    );
+                }
+
+                let tag = format!("{phase}/{op}");
+                match op {
+                    "restart_group" => engine.restart_group("g").await.unwrap(),
+                    "restart_process" => engine.restart_process("g", "a").await.unwrap(),
+                    "restart_all" => engine.restart_all().await.unwrap(),
+                    _ => {}
+                }
+
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let live = read_trace(&pids).iter().filter(|p| alive(p)).count();
+                assert!(live <= 2, "{tag}: {live} hooks alive");
+                for idx in 0..engine.groups["g"].services.len() {
+                    let running = engine.groups["g"].services[idx].cleanup_running();
+                    let slot = engine.groups["g"].pending_starts[idx].is_some();
+                    assert!(
+                        !running || slot,
+                        "{tag}: a hook runs with no start owning it"
+                    );
+                }
+
+                engine.shutdown().await.unwrap();
+                assert!(!engine.cleanups_running(None), "{tag}");
+                for pid in read_trace(&pids) {
+                    assert!(is_gone(&pid).await, "{tag}: a hook outlived shutdown");
+                }
+            }
+        }
+    }
+
+    /// A service reads `Pending` before any run, and `Backoff` after a crash and for a start that
+    /// replaces the crash restart.
+    #[tokio::test]
+    async fn pending_starts_read_pending_before_a_run_and_backoff_after_one() {
+        let mut engine = create_test_engine(vec![
+            group_of("crash", &[], vec![delayed(svc("s", "exit 1"), 50)]),
+            group_of("later", &[], vec![delayed(svc("s", "sleep 30"), 10_000)]),
+        ]);
+        engine.startup().await.unwrap();
+        assert_eq!(
+            engine.groups["later"].state.services[0].status,
+            ProcessStatus::Pending
+        );
+
+        let mut crashed = false;
+        for _ in 0..200 {
+            engine.check_services().await.unwrap();
+            if engine.groups["crash"].state.services[0].status == ProcessStatus::Backoff {
+                crashed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(crashed);
+        assert_eq!(
+            engine.groups["crash"].pending_starts[0]
+                .as_ref()
+                .map(|s| s.cause),
+            Some(starts::StartCause::Crash)
+        );
+
+        engine.restart_service("crash", 0).await;
+        assert_eq!(
+            engine.groups["crash"].state.services[0].status,
+            ProcessStatus::Backoff
+        );
+        assert_eq!(
+            engine.groups["crash"].pending_starts[0]
+                .as_ref()
+                .map(|s| s.cause),
+            Some(starts::StartCause::Planned)
+        );
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A planned start that cannot spawn fails its group and skips its dependents.
+    #[tokio::test]
+    async fn a_spawn_error_on_a_planned_start_fails_its_group() {
+        let mut bad = svc("s", "sleep 30");
+        bad.working_dir = Some("/nonexistent-zaz-dir".to_string());
+        let mut engine = create_test_engine(vec![
+            group_of("g", &[], vec![bad]),
+            group_of("d", &["g"], vec![svc("s", "sleep 30")]),
+        ]);
+
+        engine.startup().await.unwrap();
+        for _ in 0..40 {
+            engine.check_services().await.unwrap();
+            engine.process_task_completions().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(group_status(&engine, "g"), GroupStatus::Failed);
+        assert_eq!(group_status(&engine, "d"), GroupStatus::Skipped);
+        assert_eq!(
+            engine.groups["g"].state.services[0].status,
+            ProcessStatus::Failed
+        );
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A start planned by the completion drain that cannot spawn fails the group as well.
+    #[tokio::test]
+    async fn a_failed_start_on_the_completion_drain_path_fails_the_group() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        write_service_config(
+            &config_path,
+            "[[group.task]]\nname = \"t\"\ncommand = \"true\"\n",
+            "[[group.service]]\nname = \"s\"\nno_pty = true\ncommand = \"sleep 30\"\n\
+             working_dir = \"/nonexistent-zaz-dir\"\n",
+        );
+
+        let mut engine = stubborn_engine(&config_path);
+        engine.startup().await.unwrap();
+
+        let status = pump_until_group(&mut engine, "g", GroupStatus::Failed).await;
+        assert_eq!(status, GroupStatus::Failed);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A crash restart that cannot spawn is rescheduled with a longer backoff, and the service is
+    /// not left down for good.
+    #[tokio::test]
+    async fn a_crash_restart_that_cannot_spawn_is_rescheduled() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        let work = temp_dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        write_service_config(
+            &config_path,
+            &format!("working_dir = \"{}\"", work.display()),
+            "[[group.service]]\nname = \"s\"\nno_pty = true\ncommand = \"exit 1\"\n",
+        );
+
+        let mut engine = stubborn_engine(&config_path);
+        engine.startup().await.unwrap();
+
+        let mut crashed = false;
+        for _ in 0..200 {
+            engine.check_services().await.unwrap();
+            if engine.groups["g"].pending_starts[0].is_some() {
+                crashed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(crashed);
+
+        std::fs::remove_dir(&work).unwrap();
+        let before = engine.groups["g"].services[0].restart_delay();
+        let due = Instant::now() + Duration::from_secs(60);
+        engine.advance_starts(due);
+
+        let slot = engine.groups["g"].pending_starts[0].clone();
+        assert!(slot.is_some(), "the restart was dropped");
+        assert!(engine.groups["g"].services[0].restart_delay() > before);
+        assert_ne!(
+            engine.groups["g"].state.services[0].status,
+            ProcessStatus::Failed
+        );
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// After `restart_all`, a dependent waits for the respawn and for its readiness check.
+    #[tokio::test]
+    async fn after_restart_all_a_dependent_waits_for_the_respawn_and_its_ready_check() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        let ready = temp_dir.path().join("ready");
+        std::fs::write(&ready, "").unwrap();
+        std::fs::write(
+            &config_path,
+            format!(
+                "[[group]]\nname = \"p\"\npatterns = [\"*.never\"]\n\n\
+                 [[group.service]]\nname = \"s\"\nno_pty = true\ncommand = \"sleep 30\"\n\
+                 ready_check = \"test -f '{ready}'\"\nready_poll_interval = \"20ms\"\n\
+                 ready_timeout = \"20s\"\n\n\
+                 [[group]]\nname = \"d\"\npatterns = [\"*.never\"]\ndepends_on = [\"p\"]\n\n\
+                 [[group.service]]\nname = \"s\"\nno_pty = true\ncommand = \"sleep 30\"\n",
+                ready = ready.display()
+            ),
+        )
+        .unwrap();
+
+        let mut engine = stubborn_engine(&config_path);
+        engine.startup().await.unwrap();
+        assert_eq!(
+            pump_until_group(&mut engine, "d", GroupStatus::Ready).await,
+            GroupStatus::Ready
+        );
+
+        std::fs::remove_file(&ready).unwrap();
+        engine.restart_all().await.unwrap();
+
+        for _ in 0..40 {
+            engine.check_services().await.unwrap();
+            engine.process_task_completions().await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_ne!(group_status(&engine, "p"), GroupStatus::Ready);
+        assert_eq!(group_status(&engine, "d"), GroupStatus::Waiting);
+
+        std::fs::write(&ready, "").unwrap();
+        assert_eq!(
+            pump_until_group(&mut engine, "d", GroupStatus::Ready).await,
+            GroupStatus::Ready
+        );
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A service with a `ready_check` that crashes inside its window before its group's first
+    /// `Ready` keeps the group short of `Ready` through the backoff, and the dependent waits.
+    /// Once the respawn passes its check, the group reaches `Ready` and the dependent starts.
+    #[tokio::test]
+    async fn a_checked_service_crashing_before_the_first_ready_holds_the_group_through_backoff() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        let runs = temp_dir.path().join("runs");
+        let ready = temp_dir.path().join("ready");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[[group]]\nname = \"p\"\npatterns = [\"*.never\"]\n\n\
+                 [[group.service]]\nname = \"s\"\nno_pty = true\n\
+                 command = \"n=$(wc -l < '{runs}' 2>/dev/null || echo 0); echo r >> '{runs}'; \
+                 if [ $n -eq 0 ]; then exit 1; fi; sleep 30\"\n\
+                 ready_check = \"test -f '{ready}'\"\nready_poll_interval = \"20ms\"\n\
+                 ready_timeout = \"20s\"\n\n\
+                 [[group]]\nname = \"d\"\npatterns = [\"*.never\"]\ndepends_on = [\"p\"]\n\n\
+                 [[group.service]]\nname = \"s\"\nno_pty = true\ncommand = \"sleep 30\"\n",
+                runs = runs.display(),
+                ready = ready.display()
+            ),
+        )
+        .unwrap();
+
+        let mut engine = stubborn_engine(&config_path);
+        engine.startup().await.unwrap();
+
+        let mut backing_off = false;
+        for _ in 0..200 {
+            engine.check_services().await.unwrap();
+            if engine.groups["p"].pending_starts[0]
+                .as_ref()
+                .is_some_and(|s| s.cause == starts::StartCause::Crash)
+            {
+                backing_off = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(backing_off, "the first run never crashed");
+
+        engine.check_services().await.unwrap();
+        engine.process_task_completions().await;
+        assert_eq!(group_status(&engine, "p"), GroupStatus::Running);
+        assert_eq!(group_status(&engine, "d"), GroupStatus::Waiting);
+
+        for _ in 0..80 {
+            engine.check_services().await.unwrap();
+            engine.process_task_completions().await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(read_trace(&runs).len() >= 2, "the service never respawned");
+        assert_eq!(group_status(&engine, "p"), GroupStatus::Running);
+        assert_eq!(group_status(&engine, "d"), GroupStatus::Waiting);
+
+        std::fs::write(&ready, "").unwrap();
+        assert_eq!(
+            pump_until_group(&mut engine, "d", GroupStatus::Ready).await,
+            GroupStatus::Ready
+        );
+        assert_eq!(group_status(&engine, "p"), GroupStatus::Ready);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A held batch's release returns while the group's delayed start is pending, and a later
+    /// tick spawns the service.
+    #[tokio::test]
+    async fn release_held_returns_before_a_delayed_start_and_a_later_tick_spawns_it() {
+        let mut engine = create_test_engine(vec![group_of(
+            "g",
+            &[],
+            vec![delayed(svc("s", "sleep 30"), 10_000)],
+        )]);
+        engine.groups.get_mut("g").unwrap().left_to_batch = true;
+
+        let began = Instant::now();
+        engine.release_held().await;
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert!(!engine.groups["g"].left_to_batch);
+        assert!(engine.groups["g"].pending_starts[0].is_some());
+        assert_eq!(running_services(&engine, "g"), [false]);
+
+        engine.advance_starts(Instant::now() + Duration::from_secs(60));
+        assert_eq!(running_services(&engine, "g"), [true]);
+
         engine.shutdown().await.unwrap();
     }
 }

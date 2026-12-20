@@ -657,7 +657,9 @@ running daemons stay up if their definitions did not change. Reload does
 not re-run startup tasks — use `zaz restart` for that.
 
 Reload returns once the services it stopped are gone. A service that ignores
-its stop holds the reload until its `stop_timeout` force kills it.
+its stop holds the reload until its `stop_timeout` force kills it. The reply
+does not wait for a rebuilt service's `delay` or `cleanup_command`. Those
+start in the background.
 
 Exits `1` when no daemon is running on the resolved socket or when the new
 config fails validation; the running daemon keeps its previous config in

@@ -166,6 +166,55 @@ impl Drop for FinishedOnDrop {
     }
 }
 
+/// A cleanup hook the daemon started for this service.
+///
+/// The hook has no stop deadline. Its owner decides when it ends, by letting it run or by
+/// killing its process group. Two flags describe it. `finished` rises when the run ends, and
+/// guards a kill against a process group the system may have reused. `done` rises once the
+/// driver has logged the hook's footer, and gates the spawn the hook precedes.
+struct TrackedCleanup {
+    pgid: Option<u32>,
+    finished: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+}
+
+/// A cleanup hook handed to the caller to drive to completion.
+pub struct CleanupRun {
+    run: StreamingRun,
+    done: Arc<AtomicBool>,
+
+    // Raises the finished flag however the run ends, including a driver dropped before it was
+    // ever polled.
+    _guard: FinishedOnDrop,
+}
+
+impl CleanupRun {
+    /// Drive the hook to completion, streaming its output through the channel.
+    pub async fn stream(
+        self,
+        output_tx: mpsc::UnboundedSender<OutputLine>,
+    ) -> Result<CommandOutput, ProcessError> {
+        let _guard = self._guard;
+
+        self.run.stream(output_tx).await
+    }
+
+    /// A guard that marks the hook done when it is dropped. The driver holds it until the
+    /// hook's footer is logged, so the spawn that waits on the hook comes after the footer.
+    pub fn done_guard(&self) -> CleanupDoneGuard {
+        CleanupDoneGuard(Arc::clone(&self.done))
+    }
+}
+
+/// Marks a cleanup hook done on drop.
+pub struct CleanupDoneGuard(Arc<AtomicBool>);
+
+impl Drop for CleanupDoneGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// A readiness probe the daemon started for this service.
 ///
 /// The run is driven by a detached task, so only what a later tick needs stays here: the
@@ -370,6 +419,7 @@ pub struct Service {
     kill_deadline: Option<Instant>,
     hook: Option<TrackedHook>,
     outliving_hooks: Vec<OutlivingHook>,
+    cleanup: Option<TrackedCleanup>,
     ready: Option<ReadyState>,
     silence: LiveSilence,
 }
@@ -390,6 +440,7 @@ impl Service {
             kill_deadline: None,
             hook: None,
             outliving_hooks: Vec::new(),
+            cleanup: None,
             ready: None,
             silence,
         }
@@ -478,28 +529,77 @@ impl Service {
         self.child.as_ref().and_then(|c| c.id())
     }
 
-    /// Run the pre-spawn cleanup hook to completion with the given fully expanded command.
+    /// Spawn the pre-spawn cleanup hook with the given fully expanded command.
     ///
-    /// Output lines stream through `output_tx` as they arrive. The hook runs under the
-    /// service's own working directory and environment, which the group-level executor
-    /// does not carry.
+    /// The handle is driven by the caller, so the hook outlives the tick that started it. The
+    /// hook runs under the service's own working directory and environment, which the
+    /// group-level executor does not carry. It always runs without a PTY, so its stdout and
+    /// stderr stay separable, and in its own process group, so `kill_cleanup` can end it.
     ///
-    /// The hook always runs without a PTY, so its stdout and stderr stay separable. It also
-    /// gets its own process group, which makes it killable by pgid if it hangs.
-    pub async fn run_cleanup(
-        &self,
-        command: &str,
-        output_tx: mpsc::UnboundedSender<OutputLine>,
-    ) -> Result<CommandOutput, ProcessError> {
-        self.executor.run_streaming(command, output_tx).await
+    /// A cleanup hook gets no stop deadline and no timeout.
+    pub fn begin_cleanup(&mut self, command: &str) -> Result<CleanupRun, ProcessError> {
+        let run = self.executor.spawn_streaming(command)?;
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+
+        self.cleanup = Some(TrackedCleanup {
+            pgid: run.pgid(),
+            finished: Arc::clone(&finished),
+            done: Arc::clone(&done),
+        });
+
+        Ok(CleanupRun {
+            run,
+            done,
+            _guard: FinishedOnDrop(finished),
+        })
+    }
+
+    /// Returns true until the cleanup hook this service started has run to its end and the
+    /// driver has logged its footer.
+    pub fn cleanup_running(&self) -> bool {
+        self.cleanup
+            .as_ref()
+            .is_some_and(|cleanup| !cleanup.done.load(Ordering::Acquire))
+    }
+
+    /// Kill the process group of a cleanup hook that is still running. Returns true if a kill
+    /// was delivered.
+    ///
+    /// The driver is left alone, since it reaps the child and logs the footer.
+    pub fn kill_cleanup(&self) -> bool {
+        let Some(cleanup) = &self.cleanup else {
+            return false;
+        };
+        let Some(pgid) = cleanup.pgid else {
+            return false;
+        };
+
+        if cleanup.finished.load(Ordering::Acquire) {
+            return false;
+        }
+
+        tracing::warn!(name = %self.config.name(), pgid, "killing the cleanup hook");
+
+        if let Err(e) = SignalHandler::send_to_group(pgid as i32, Signal::SIGKILL) {
+            tracing::warn!(
+                name = %self.config.name(),
+                pgid,
+                error = %e,
+                "could not kill the cleanup hook; it has most likely already exited"
+            );
+            return false;
+        }
+
+        true
     }
 
     /// Spawn a stop or kill hook with the given fully expanded command, recording its
     /// process group so a hook that outlives the stop timeout can be killed.
     ///
     /// The returned handle is driven by the caller rather than here, since a hook outlives
-    /// the poll tick that started it. The cleanup hook does not go through this: it is
-    /// awaited before a spawn, when no stop timeout is running.
+    /// the poll tick that started it. The cleanup hook does not go through this: it runs
+    /// before a spawn, when no stop timeout is running, and `begin_cleanup` owns it.
     pub fn begin_hook(&mut self, command: &str) -> Result<HookRun, ProcessError> {
         let run = self.executor.spawn_streaming(command)?;
         let finished = Arc::new(AtomicBool::new(false));
@@ -783,9 +883,12 @@ impl Service {
     ///
     /// Variable expansion happens at the caller layer so the service does not
     /// need to know about `zaz_vars` or the engine's expansion context.
-    pub fn start(&mut self, command: &str) -> Result<(), ProcessError> {
+    ///
+    /// Returns true when a process was spawned. A service whose state is still `Running` is
+    /// left alone and reports false, so a caller never stamps a start that did not happen.
+    pub fn start(&mut self, command: &str) -> Result<bool, ProcessError> {
         if self.state == ServiceState::Running {
-            return Ok(());
+            return Ok(false);
         }
 
         tracing::info!(name = %self.config.name(), "starting service");
@@ -798,7 +901,7 @@ impl Service {
         self.kill_deadline = None;
         self.ready = None;
 
-        Ok(())
+        Ok(true)
     }
 
     /// How long the service gets to exit after a stop signal before it is force killed.
@@ -837,6 +940,9 @@ impl Service {
     }
 
     /// Send restart signal to the service.
+    ///
+    /// The stop timeout is armed even when the signal fails, as `stop` does, so the escalation
+    /// still reaches a service the signal could not.
     pub fn signal_restart(&mut self) -> Result<(), ProcessError> {
         if let Some(child) = &self.child {
             if let Some(pid) = child.id() {
@@ -847,9 +953,12 @@ impl Service {
                     signal = ?signal,
                     "sending restart signal"
                 );
-                SignalHandler::send_to_group(pid as i32, signal)?;
+                let sent = SignalHandler::send_to_group(pid as i32, signal);
+
                 self.ready = None;
                 self.stop_deadline = Some(Instant::now() + self.stop_timeout());
+
+                sent?;
             }
         }
         Ok(())
@@ -1095,7 +1204,7 @@ impl Service {
     /// Check if the service has exited and handle restart logic.
     ///
     /// Returns `Some(ServiceExitInfo)` if the service has exited, `None` if still running.
-    pub async fn check(&mut self) -> Result<Option<ServiceExitInfo>, ProcessError> {
+    pub fn check(&mut self) -> Result<Option<ServiceExitInfo>, ProcessError> {
         let Some(child) = &mut self.child else {
             return Ok(None);
         };
@@ -1145,6 +1254,17 @@ impl Service {
 
     /// Get the current restart delay.
     pub fn restart_delay(&self) -> Duration {
+        self.restart_delay
+    }
+
+    /// Grow the restart delay after a restart that could not spawn, and return the new value.
+    ///
+    /// `check` grows it for a run that ended quickly. A spawn that fails is the same kind of
+    /// quick failure, so a service that cannot spawn backs off the same way.
+    pub fn back_off(&mut self) -> Duration {
+        self.restart_delay =
+            std::cmp::min(self.restart_delay * BACKOFF_MULTIPLIER, MAX_RESTART_DELAY);
+
         self.restart_delay
     }
 
@@ -1265,7 +1385,7 @@ mod tests {
     /// Poll `check` until the service reports its exit, or give up after a second.
     async fn wait_for_exit(service: &mut Service) -> Option<ServiceExitInfo> {
         for _ in 0..100 {
-            if let Some(info) = service.check().await.unwrap() {
+            if let Some(info) = service.check().unwrap() {
                 return Some(info);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1296,15 +1416,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_run_cleanup_streams_both_output_streams() {
-        let service = Service::new(
+    async fn test_begin_cleanup_streams_both_output_streams() {
+        let mut service = Service::new(
             service_with_cleanup("sleep 30", Some("echo clean; echo noisy >&2")),
             Executor::new(Some("/bin/sh".to_string())),
         );
 
         let (tx, rx) = mpsc::unbounded_channel();
         let command = service.cleanup_command_template().unwrap().to_string();
-        let output = service.run_cleanup(&command, tx).await.unwrap();
+        let output = service
+            .begin_cleanup(&command)
+            .unwrap()
+            .stream(tx)
+            .await
+            .unwrap();
 
         assert_eq!(output.exit_code, Some(0));
         assert_eq!(output.stdout, vec!["clean".to_string()]);
@@ -1315,21 +1440,70 @@ mod tests {
         );
     }
 
+    /// A detached hook is killed by its process group, and a hook that already finished is left
+    /// alone. Catches a kill that signals a group id the system may have handed to something else.
     #[tokio::test]
-    async fn test_run_cleanup_reports_nonzero_exit() {
-        let service = Service::new(
+    async fn test_kill_cleanup_ends_a_running_hook_and_ignores_a_finished_one() {
+        let mut service = Service::new(
+            service_with_cleanup("sleep 30", Some("sleep 30")),
+            Executor::new(Some("/bin/sh".to_string())),
+        );
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let run = service.begin_cleanup("sleep 30").unwrap();
+        assert!(service.cleanup_running());
+
+        let guard = run.done_guard();
+        let handle = tokio::spawn(async move {
+            let output = run.stream(tx).await;
+            drop(guard);
+            output
+        });
+        assert!(service.kill_cleanup());
+
+        let output = handle.await.unwrap().unwrap();
+        assert_ne!(output.exit_code, Some(0));
+        assert!(!service.cleanup_running());
+        assert!(!service.kill_cleanup(), "nothing is left to kill");
+    }
+
+    #[test]
+    fn test_back_off_grows_the_restart_delay_up_to_its_cap() {
+        let mut service = Service::new(
+            service_with_cleanup("sleep 30", None),
+            Executor::new(Some("/bin/sh".to_string())),
+        );
+
+        let first = service.restart_delay();
+        let second = service.back_off();
+        assert!(second > first);
+
+        for _ in 0..40 {
+            service.back_off();
+        }
+        assert_eq!(service.restart_delay(), MAX_RESTART_DELAY);
+    }
+
+    #[tokio::test]
+    async fn test_begin_cleanup_reports_nonzero_exit() {
+        let mut service = Service::new(
             service_with_cleanup("sleep 30", Some("exit 3")),
             Executor::new(Some("/bin/sh".to_string())),
         );
 
         let (tx, _rx) = mpsc::unbounded_channel();
-        let output = service.run_cleanup("exit 3", tx).await.unwrap();
+        let output = service
+            .begin_cleanup("exit 3")
+            .unwrap()
+            .stream(tx)
+            .await
+            .unwrap();
 
         assert_eq!(output.exit_code, Some(3));
     }
 
     #[tokio::test]
-    async fn test_run_cleanup_uses_service_working_dir_and_env() {
+    async fn test_begin_cleanup_uses_service_working_dir_and_env() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let canonical = temp_dir.path().canonicalize().unwrap();
 
@@ -1340,11 +1514,13 @@ mod tests {
                     .into_iter()
                     .collect(),
             );
-        let service = Service::new(service_with_cleanup("sleep 30", None), executor);
+        let mut service = Service::new(service_with_cleanup("sleep 30", None), executor);
 
         let (tx, _rx) = mpsc::unbounded_channel();
         let output = service
-            .run_cleanup("pwd; printf '%s\\n' \"$ZAZ_CLEANUP_MARKER\"", tx)
+            .begin_cleanup("pwd; printf '%s\\n' \"$ZAZ_CLEANUP_MARKER\"")
+            .unwrap()
+            .stream(tx)
             .await
             .unwrap();
 
@@ -1355,18 +1531,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_run_cleanup_omits_variables_absent_from_the_service_env() {
+    async fn test_begin_cleanup_omits_variables_absent_from_the_service_env() {
         std::env::set_var("ZAZ_TEST_HOOK_ABSENT", "inherited");
 
         let mut env: std::collections::HashMap<std::ffi::OsString, std::ffi::OsString> =
             std::env::vars_os().collect();
         env.remove(std::ffi::OsStr::new("ZAZ_TEST_HOOK_ABSENT"));
         let executor = Executor::new(Some("/bin/sh".to_string())).with_env(env);
-        let service = Service::new(service_with_cleanup("sleep 30", None), executor);
+        let mut service = Service::new(service_with_cleanup("sleep 30", None), executor);
 
         let (tx, _rx) = mpsc::unbounded_channel();
         let output = service
-            .run_cleanup("printf '%s' \"${ZAZ_TEST_HOOK_ABSENT-unset}\"", tx)
+            .begin_cleanup("printf '%s' \"${ZAZ_TEST_HOOK_ABSENT-unset}\"")
+            .unwrap()
+            .stream(tx)
             .await
             .unwrap();
 

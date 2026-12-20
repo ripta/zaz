@@ -210,7 +210,7 @@ deprecated aliases for backwards compatibility. New configs should use
 |-------|------|---------|-------|
 | `name` | string | derived | Same derivation rule as task `name`. |
 | `command` | string | required | Shell command to run; non-empty. |
-| `cleanup_command` | string | unset | Runs before every spawn, including the first. Clears state a prior run left behind. |
+| `cleanup_command` | string | unset | Runs in the background before every spawn, including the first. Clears state a prior run left behind. |
 | `ready_check` | string | unset | Reports whether the service has finished starting. Zero exit means ready. Unset means spawning counts as ready. |
 | `stop_command` | string | unset | Stops the service instead of signalling its process group, on restart and on shutdown alike. Conflicts with `signal`. |
 | `kill_command` | string | unset | Force kills the service instead of sending SIGKILL once `stop_timeout` elapses. |
@@ -221,7 +221,7 @@ deprecated aliases for backwards compatibility. New configs should use
 | `ready_timeout` | duration | `30s` | How long `ready_check` may keep failing before the service is treated as failed to start. Requires `ready_check`. |
 | `no_pty` | bool | `false` | Disable PTY allocation. PTY is on by default so tools like `tailwind --watch` work. Without a PTY, the service's stdout and stderr are logged as separate streams. |
 | `silence` | enum | `none` | Which output streams to hide from displays, for the service and its hooks. Hidden lines stay in the log store, and the API returns them. See [`Silence`](#silence). |
-| `delay` | duration | unset | Wait this long after preceding tasks before starting. Alias: `delay_ms`. |
+| `delay` | duration | unset | Wait this long after preceding tasks before starting. A start that follows another start in the same apply waits for that one to spawn first, so delays add up in start order. A new trigger replaces a pending start and restarts its delay. Alias: `delay_ms`. |
 | `working_dir` | string | inherits | Overrides the group's `working_dir` for this service. A relative path resolves against the config directory. |
 | `env` | table | empty | Per-service variables; merged on top of the group's `env`. |
 | `env_file` | string | unset | `KEY=VALUE` file loaded into this service and its hooks. |
@@ -257,6 +257,17 @@ first start of a freshly started group. There is no "restart only" mode:
 zaz keeps no memory across runs, so a crashed daemon's leftover state looks
 exactly like a first start.
 
+The hook runs in the background, so a slow one never holds the daemon. The
+service spawns when the hook ends. The hook has no timeout. A hook that hangs
+holds its service, and every service chained after it in the same apply, until
+the hook ends. The service's own log says what a held start waits on, for
+example `waiting to start: 'db' in group 'app' is running its cleanup command`.
+A hung hook ends when its start is replaced. `zaz restart <group>` replaces the starts of every
+service in the group, which kills the hung hook and runs it again. If the hook is still hung, the
+chain waits behind it again. The `zaz_restart_process` MCP tool, and `r` on the selected process in the
+TUI, restart one service. That kills only that service's hook and frees the starts chained behind it.
+A stop, a reload that rebuilds the group, and a daemon shutdown also kill the hook.
+
 `stop_command` replaces the signal everywhere a service is stopped: on
 restart, on daemon shutdown, and on config reload. That is why setting
 `signal` beside it is rejected rather than silently ignored.
@@ -290,10 +301,18 @@ ones are gone. So a reload can take as long as its slowest stop:
 kill. The daemon answers status and log requests meanwhile, and refuses a
 restart as `daemon_busy`. Status shows the reload's progress as it goes. A
 service being stopped reads as running until it exits. After that it shows no
-pid and the time it finished. A rebuilt group reads as pending until its
-services start. The same holds while the daemon first starts its services. The
-reload does not poll the services of the other groups during the wait. An exit
-there is noticed once the reload returns.
+pid and the time it finished. The reload does not poll the services of the
+other groups during the wait. An exit there is noticed once the reload returns.
+
+The reply comes once the stops are done. It does not wait for a service's
+`delay` or `cleanup_command`. A rebuilt group reads `Running`, and a service
+that has not spawned yet reads `Pending`, until its start falls due. A restart
+request is accepted meanwhile, and it replaces the pending start. A manual restart of a service
+that crashed waits out its `delay` like any other start. The same holds when the daemon first
+starts its services.
+
+A save that arrives sooner than a `delay` after the last one keeps postponing that start, because
+each new trigger restarts the delay.
 
 A rebuilt group obeys `depends_on` like a group at startup. It waits until
 every group it lists is `Ready`, and starts when the last of them is. It is
@@ -370,12 +389,17 @@ A check whose variables do not expand, or whose shell will not spawn, fails
 the service immediately rather than polling to the timeout. Neither gets
 better inside the window.
 
-A group holds at `Running` until every service in it that declares a
-`ready_check` has answered. Only then does it become `Ready`. Groups listing
-it in `depends_on` wait on that, which is the point of the feature: a
-dependent starts once the thing it depends on can actually take work. A
-check that runs out its window makes its group `Failed` and every group
-waiting behind it `Skipped`.
+A group holds at `Running` until every service in it that declares a `ready_check` has answered.
+Only then does it become `Ready`. Groups listing it in `depends_on` wait on that, which is the point
+of the feature: a dependent starts once the thing it depends on can actually take work. A check that
+runs out its window makes its group `Failed` and every group waiting behind it `Skipped`.
+
+Other things hold a group's first `Ready` too. A pending start does, including a service that waits
+out its `delay` or runs its `cleanup_command`. So does a service that a restart signalled and has
+not respawned. A service that crash-restarts before the group's first `Ready` holds it only when it
+has a `ready_check`. One without a check counts as ready the instant it spawns, so its backoff does
+not hold the group. A service that cannot start, because its command does not expand or will not
+spawn, fails its group.
 
 Only a group's first transition to `Ready` is gated. A group that has
 already reached it keeps it while a crashed service respawns and checks
@@ -709,7 +733,8 @@ Codes appear in `zaz check --json`, in a `load_error`, and in reload results.
 | `config_not_found` | The config file does not exist. |
 
 While the daemon is `Starting`, a restart request answers `daemon_starting`. After a failed first load it answers
-`first_load_failed`. While a start or reload is applying, it answers `daemon_busy`.
+`first_load_failed`. While a reload waits for the services it stops, it answers `daemon_busy`. A pending start does
+not make the daemon busy.
 
 ## Enums
 
