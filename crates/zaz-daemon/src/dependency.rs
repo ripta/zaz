@@ -1,47 +1,88 @@
 //! Dependency graph management for group orchestration.
 //!
-//! The `DependencyResolver` tracks group dependencies and waiting states,
-//! providing pure functions for computing which groups should start or skip
-//! when dependencies complete or fail.
+//! The `DependencyResolver` holds the graph of `depends_on` edges and nothing else. Which groups
+//! wait, which are ready, and which must be skipped are worked out on demand from a view of the
+//! groups' standing, so the resolver never keeps a second copy of group state that could drift
+//! from the engine's.
 
-use crate::state::GroupStatus;
 use std::collections::{HashMap, HashSet};
 
-/// Result of marking a group as complete.
-#[derive(Debug, Clone, Default)]
-pub struct CompletionResult {
-    /// Groups that are now ready to start.
-    pub ready_to_start: Vec<String>,
-    /// Groups that should be skipped (dependency failed).
-    pub needs_skip: Vec<String>,
+/// How one group reads to the groups that depend on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// The group reached `Ready` in this instance and has not failed since.
+    Ready,
+
+    /// The group failed or was skipped, so a dependent cannot run.
+    Blocked,
+
+    /// The group waits for its own dependencies and has no start queued.
+    Waiting,
+
+    /// Anything else: not yet run, running, queued to start, stopping, or not in the config.
+    Unresolved,
 }
 
-/// Result of marking a group as failed.
-#[derive(Debug, Clone, Default)]
-pub struct FailureResult {
-    /// Groups that should be skipped (transitively).
-    pub to_skip: Vec<String>,
+impl Standing {
+    /// Whether a dependent has nothing more to wait for on a group of this standing.
+    fn is_resolved(self) -> bool {
+        matches!(self, Standing::Ready | Standing::Blocked)
+    }
 }
 
-/// Manages dependency relationships between groups.
+/// The groups an apply is stopping, which no cascade may reach until the commit.
 ///
-/// This struct tracks:
-/// - Which groups depend on which other groups (reverse mapping)
-/// - Which groups are waiting for dependencies
-/// - Current status of each group
+/// It is a parameter of every route a poll can cascade through, never a mode of the engine, so
+/// each route chooses what to do with a group in it. A group's standing says how it reads to its
+/// dependents. This set says what may be done to the group itself.
+#[derive(Debug, Clone, Copy)]
+pub struct Stopping<'a>(&'a [String]);
+
+impl<'a> Stopping<'a> {
+    /// No group is being stopped.
+    pub const NONE: Stopping<'static> = Stopping(&[]);
+
+    /// The groups an apply is stopping.
+    pub fn new(groups: &'a [String]) -> Self {
+        Self(groups)
+    }
+
+    /// Whether an apply is stopping `group`.
+    pub fn contains(&self, group: &str) -> bool {
+        self.0.iter().any(|name| name == group)
+    }
+}
+
+/// What a group about to start must do, given the standing of its dependencies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Gate {
+    /// Every dependency is ready.
+    Run,
+
+    /// These dependencies are not resolved yet.
+    Wait(Vec<String>),
+
+    /// A dependency failed or was skipped.
+    Skip,
+}
+
+/// The waiting groups a dependency's new standing releases.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Released {
+    /// Groups whose dependencies are all ready.
+    pub start: Vec<String>,
+
+    /// Groups whose dependencies are all resolved, with at least one failed or skipped.
+    pub skip: Vec<String>,
+}
+
+/// The `depends_on` graph of a config.
 ///
-/// It provides pure functions for computing state transitions without
-/// performing any I/O or side effects.
-#[derive(Debug, Clone)]
+/// Its functions are pure. They read a `standing` view and return what the engine should do.
+#[derive(Debug, Clone, Default)]
 pub struct DependencyResolver {
     /// Reverse dependency map: group -> groups that depend on it.
     dependents: HashMap<String, Vec<String>>,
-
-    /// Groups waiting for dependencies: group -> deps still waiting for.
-    waiting: HashMap<String, HashSet<String>>,
-
-    /// Current status of each group.
-    statuses: HashMap<String, GroupStatus>,
 
     /// Forward dependency map: group -> groups it depends on.
     dependencies: HashMap<String, Vec<String>>,
@@ -50,17 +91,10 @@ pub struct DependencyResolver {
 impl DependencyResolver {
     /// Create a new empty dependency resolver.
     pub fn new() -> Self {
-        Self {
-            dependents: HashMap::new(),
-            waiting: HashMap::new(),
-            statuses: HashMap::new(),
-            dependencies: HashMap::new(),
-        }
+        Self::default()
     }
 
-    /// Build a dependency resolver from group configurations.
-    ///
-    /// Takes an iterator of (group_name, dependencies) pairs.
+    /// Build a dependency resolver from (group name, dependencies) pairs.
     pub fn from_groups<'a, I>(groups: I) -> Self
     where
         I: IntoIterator<Item = (&'a str, &'a [String])>,
@@ -76,20 +110,15 @@ impl DependencyResolver {
 
     /// Add a group with its dependencies.
     pub fn add_group(&mut self, name: &str, dependencies: &[String]) {
-        // Store forward dependencies
         self.dependencies
             .insert(name.to_string(), dependencies.to_vec());
 
-        // Build reverse dependency map
         for dep in dependencies {
             self.dependents
                 .entry(dep.clone())
                 .or_default()
                 .push(name.to_string());
         }
-
-        // Initialize status as Pending
-        self.statuses.insert(name.to_string(), GroupStatus::Pending);
     }
 
     /// Get the dependencies for a group.
@@ -102,241 +131,128 @@ impl DependencyResolver {
         self.dependents.get(group).cloned().unwrap_or_default()
     }
 
-    /// Set the status of a group.
-    pub fn set_status(&mut self, group: &str, status: GroupStatus) {
-        self.statuses.insert(group.to_string(), status);
+    /// The dependencies of `group` that are neither ready nor blocked.
+    fn unresolved(&self, group: &str, standing: &impl Fn(&str) -> Standing) -> Vec<String> {
+        self.get_dependencies(group)
+            .into_iter()
+            .filter(|dep| !standing(dep).is_resolved())
+            .collect()
     }
 
-    /// Check if a group is in Ready status.
-    pub fn is_ready(&self, group: &str) -> bool {
-        self.statuses.get(group) == Some(&GroupStatus::Ready)
-    }
-
-    /// Check if a group is in Failed or Skipped status.
-    pub fn is_failed_or_skipped(&self, group: &str) -> bool {
-        matches!(
-            self.statuses.get(group),
-            Some(&GroupStatus::Failed) | Some(&GroupStatus::Skipped)
-        )
-    }
-
-    /// Check if any dependents are waiting for this group.
-    ///
-    /// Returns true if at least one group is waiting for the given group
-    /// to complete. This is used to determine lifecycle phase - if dependents
-    /// are waiting, we're in Startup phase; otherwise, we're in Runtime phase.
-    pub fn has_waiting_dependents(&self, group: &str) -> bool {
-        // Get all groups that depend on this group
-        let dependents = self.get_dependents(group);
-
-        // Check if any of them are still waiting for this group
-        for dependent in dependents {
-            if let Some(waiting_for) = self.waiting.get(&dependent) {
-                if waiting_for.contains(group) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    /// Check if any dependency of a group has failed or been skipped.
-    pub fn any_dependency_failed(&self, group: &str) -> bool {
+    /// Whether any dependency of `group` is blocked.
+    fn any_blocked(&self, group: &str, standing: &impl Fn(&str) -> Standing) -> bool {
         self.get_dependencies(group)
             .iter()
-            .any(|dep| self.is_failed_or_skipped(dep))
+            .any(|dep| standing(dep) == Standing::Blocked)
     }
 
-    /// Mark a group as waiting for its dependencies.
+    /// Decide what a group about to start does.
     ///
-    /// Returns the set of dependencies the group is waiting for,
-    /// or None if all dependencies are already satisfied.
-    pub fn mark_waiting(&mut self, group: &str) -> Option<HashSet<String>> {
-        let deps = self.get_dependencies(group);
-        let unready: HashSet<String> = deps.into_iter().filter(|d| !self.is_ready(d)).collect();
+    /// A blocked dependency skips the group at once, even while another dependency is unresolved.
+    /// That holds for a group that was rebuilt and has no history of waiting.
+    pub fn gate(&self, group: &str, standing: &impl Fn(&str) -> Standing) -> Gate {
+        if self.any_blocked(group, standing) {
+            return Gate::Skip;
+        }
 
-        if unready.is_empty() {
-            None
+        let unresolved = self.unresolved(group, standing);
+
+        if unresolved.is_empty() {
+            Gate::Run
         } else {
-            self.waiting.insert(group.to_string(), unready.clone());
-            self.set_status(group, GroupStatus::Waiting);
-            Some(unready)
+            Gate::Wait(unresolved)
         }
     }
 
-    /// Mark a group as complete (Ready status).
+    /// Whether a dependent is waiting for this group.
     ///
-    /// Returns groups that are now ready to start because all their
-    /// dependencies are satisfied, and groups that should be skipped
-    /// because a dependency failed.
-    pub fn mark_complete(&mut self, group: &str) -> CompletionResult {
-        self.set_status(group, GroupStatus::Ready);
-
-        let mut result = CompletionResult::default();
-
-        // Get dependents of this group
-        let dependents = self.get_dependents(group);
-
-        for dependent in dependents {
-            if let Some(waiting_for) = self.waiting.get_mut(&dependent) {
-                waiting_for.remove(group);
-
-                if waiting_for.is_empty() {
-                    // All dependencies satisfied
-                    self.waiting.remove(&dependent);
-
-                    // Check if any dependency failed
-                    if self.any_dependency_failed(&dependent) {
-                        result.needs_skip.push(dependent);
-                    } else {
-                        result.ready_to_start.push(dependent);
-                    }
-                }
-            }
+    /// The engine reads it to tell a first start, which releases waiters, from a rerun of a
+    /// group that nothing waits for.
+    pub fn has_waiting_dependents(
+        &self,
+        group: &str,
+        standing: &impl Fn(&str) -> Standing,
+    ) -> bool {
+        if standing(group).is_resolved() {
+            return false;
         }
 
-        result
-    }
-
-    /// Mark a group as skipped and compute cascade skips.
-    ///
-    /// Use this when a group should be skipped due to a failed dependency.
-    /// Returns all dependent groups that should also be skipped (transitively).
-    pub fn mark_skipped(&mut self, group: &str) -> FailureResult {
-        self.set_status(group, GroupStatus::Skipped);
-        self.cascade_skip_from(group)
-    }
-
-    /// Mark a group as failed and compute cascade skips.
-    ///
-    /// Use this for the group that actually broke. It keeps `Failed` while everything behind
-    /// it is skipped, so a chain of skipped groups still names the one that caused them.
-    /// Either status blocks a dependent, so the distinction is for the reader.
-    pub fn mark_failed(&mut self, group: &str) -> FailureResult {
-        self.set_status(group, GroupStatus::Failed);
-        self.cascade_skip_from(group)
-    }
-
-    /// Reset waiting state and statuses for a new full execution wave.
-    pub fn reset_for_rerun(&mut self) {
-        self.waiting.clear();
-        for status in self.statuses.values_mut() {
-            *status = GroupStatus::Pending;
-        }
-    }
-
-    /// Compute groups to skip starting from a failed/skipped group.
-    ///
-    /// This is called internally and can also be used to compute skips
-    /// without changing the source group's status.
-    fn cascade_skip_from(&mut self, group: &str) -> FailureResult {
-        let mut result = FailureResult::default();
-        let mut to_process = vec![group.to_string()];
-
-        while let Some(current) = to_process.pop() {
-            let dependents = self.get_dependents(&current);
-
-            for dependent in dependents {
-                if let Some(waiting_for) = self.waiting.get_mut(&dependent) {
-                    waiting_for.remove(&current);
-
-                    if waiting_for.is_empty() {
-                        self.waiting.remove(&dependent);
-                        self.set_status(&dependent, GroupStatus::Skipped);
-                        result.to_skip.push(dependent.clone());
-                        to_process.push(dependent);
-                    }
-                }
-            }
-        }
-
-        result
-    }
-}
-
-impl Default for DependencyResolver {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Test-only methods for DependencyResolver.
-///
-/// These methods are only used in tests and are not part of the public API.
-#[cfg(test)]
-impl DependencyResolver {
-    /// Remove a group and all its references.
-    pub fn remove_group(&mut self, name: &str) {
-        // Remove from dependencies map
-        if let Some(deps) = self.dependencies.remove(name) {
-            // Remove from dependents (reverse map)
-            for dep in deps {
-                if let Some(dependents) = self.dependents.get_mut(&dep) {
-                    dependents.retain(|d| d != name);
-                }
-            }
-        }
-
-        // Also remove from dependents as a key (if other groups depend on this one)
-        self.dependents.remove(name);
-
-        // Remove status
-        self.statuses.remove(name);
-
-        // Remove from waiting
-        self.waiting.remove(name);
-    }
-
-    /// Reset all statuses to Pending.
-    pub fn reset_statuses(&mut self) {
-        for status in self.statuses.values_mut() {
-            *status = GroupStatus::Pending;
-        }
-        self.waiting.clear();
-    }
-
-    /// Get the status of a group.
-    pub fn get_status(&self, group: &str) -> Option<GroupStatus> {
-        self.statuses.get(group).cloned()
-    }
-
-    /// Check if all dependencies of a group are ready.
-    pub fn all_dependencies_ready(&self, group: &str) -> bool {
-        self.get_dependencies(group)
+        self.get_dependents(group)
             .iter()
-            .all(|dep| self.is_ready(dep))
+            .any(|dependent| standing(dependent) == Standing::Waiting)
     }
 
-    /// Check if a group is in the waiting state.
-    pub fn is_waiting(&self, group: &str) -> bool {
-        self.waiting.contains_key(group)
-    }
+    /// The waiting dependents of `group` that have nothing left to wait for.
+    ///
+    /// A dependent with another dependency still unresolved stays waiting. One whose dependencies
+    /// are all resolved is skipped when any of them is blocked, and started otherwise.
+    pub fn released_by(&self, group: &str, standing: &impl Fn(&str) -> Standing) -> Released {
+        let mut released = Released::default();
 
-    /// Get the set of dependencies a group is waiting for.
-    pub fn waiting_for(&self, group: &str) -> Option<&HashSet<String>> {
-        self.waiting.get(group)
-    }
+        for dependent in self.get_dependents(group) {
+            if standing(&dependent) != Standing::Waiting {
+                continue;
+            }
 
-    /// Compute the initial state for all groups.
-    /// Returns the list of groups that are ready to start immediately.
-    pub fn compute_initial_state(&mut self) -> Vec<String> {
-        let groups: Vec<String> = self.statuses.keys().cloned().collect();
-        let mut ready_to_start = Vec::new();
+            if !self.unresolved(&dependent, standing).is_empty() {
+                continue;
+            }
 
-        for group in groups {
-            if self.get_dependencies(&group).is_empty() {
-                ready_to_start.push(group);
+            if self.any_blocked(&dependent, standing) {
+                released.skip.push(dependent);
             } else {
-                self.mark_waiting(&group);
+                released.start.push(dependent);
             }
         }
 
-        ready_to_start
+        released
     }
 
-    /// Clear all waiting state.
-    pub fn clear_waiting(&mut self) {
-        self.waiting.clear();
+    /// The groups to skip, transitively, now that `group` is blocked.
+    ///
+    /// `standing` must already read `group` as blocked. A waiting dependent is skipped once none
+    /// of its dependencies is unresolved, and a group skipped here counts as blocked for the
+    /// groups behind it.
+    ///
+    /// A group in `stopping` is neither skipped nor walked through, so the groups behind it keep
+    /// waiting for the group the apply rebuilds.
+    pub fn skip_walk(
+        &self,
+        group: &str,
+        standing: &impl Fn(&str) -> Standing,
+        stopping: Stopping<'_>,
+    ) -> Vec<String> {
+        let mut skipped: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut pending = vec![group.to_string()];
+
+        while let Some(current) = pending.pop() {
+            for dependent in self.get_dependents(&current) {
+                if seen.contains(&dependent) || stopping.contains(&dependent) {
+                    continue;
+                }
+
+                let view = |name: &str| {
+                    if seen.contains(name) {
+                        Standing::Blocked
+                    } else {
+                        standing(name)
+                    }
+                };
+
+                if view(&dependent) != Standing::Waiting
+                    || !self.unresolved(&dependent, &view).is_empty()
+                {
+                    continue;
+                }
+
+                seen.insert(dependent.clone());
+                skipped.push(dependent.clone());
+                pending.push(dependent);
+            }
+        }
+
+        skipped
     }
 }
 
@@ -344,512 +260,228 @@ impl DependencyResolver {
 mod tests {
     use super::*;
 
-    // =========================================================================
-    // Construction and basic operations
-    // =========================================================================
-
-    #[test]
-    fn test_new_resolver_is_empty() {
-        let resolver = DependencyResolver::new();
-        assert!(resolver.get_dependencies("a").is_empty());
-        assert!(resolver.get_dependents("a").is_empty());
-        assert!(resolver.get_status("a").is_none());
+    /// A standing view over a fixed table. A name the table lacks is unresolved.
+    fn view<'a>(table: &'a [(&'a str, Standing)]) -> impl Fn(&str) -> Standing + 'a {
+        move |name| {
+            table
+                .iter()
+                .find(|(group, _)| *group == name)
+                .map_or(Standing::Unresolved, |(_, standing)| *standing)
+        }
     }
 
-    #[test]
-    fn test_add_group_no_deps() {
+    fn resolver(groups: &[(&str, &[&str])]) -> DependencyResolver {
         let mut resolver = DependencyResolver::new();
-        resolver.add_group("a", &[]);
 
-        assert!(resolver.get_dependencies("a").is_empty());
-        assert_eq!(resolver.get_status("a"), Some(GroupStatus::Pending));
+        for (name, deps) in groups {
+            let deps: Vec<String> = deps.iter().map(|d| d.to_string()).collect();
+            resolver.add_group(name, &deps);
+        }
+
+        resolver
+    }
+
+    fn names(groups: &[&str]) -> Vec<String> {
+        groups.iter().map(|g| g.to_string()).collect()
     }
 
     #[test]
-    fn test_add_group_with_deps() {
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("b", &[]);
-        resolver.add_group("a", &["b".to_string()]);
+    fn the_graph_answers_both_directions() {
+        let resolver = resolver(&[("d", &[]), ("b", &["d"]), ("c", &["d"]), ("a", &["b", "c"])]);
 
-        assert_eq!(resolver.get_dependencies("a"), vec!["b".to_string()]);
-        assert_eq!(resolver.get_dependents("b"), vec!["a".to_string()]);
+        assert_eq!(resolver.get_dependencies("a"), names(&["b", "c"]));
+        assert_eq!(resolver.get_dependents("d"), names(&["b", "c"]));
+        assert!(resolver.get_dependencies("missing").is_empty());
+        assert!(resolver.get_dependents("missing").is_empty());
     }
 
     #[test]
-    fn test_from_groups() {
-        let deps_a = vec!["b".to_string(), "c".to_string()];
-        let deps_b = vec!["d".to_string()];
-        let deps_c = vec!["d".to_string()];
-        let deps_d: Vec<String> = vec![];
+    fn from_groups_builds_the_same_graph() {
+        let deps_a = names(&["b"]);
+        let deps_b: Vec<String> = Vec::new();
 
-        let groups = vec![
-            ("a", deps_a.as_slice()),
-            ("b", deps_b.as_slice()),
-            ("c", deps_c.as_slice()),
-            ("d", deps_d.as_slice()),
-        ];
+        let resolver =
+            DependencyResolver::from_groups([("a", deps_a.as_slice()), ("b", deps_b.as_slice())]);
 
-        let resolver = DependencyResolver::from_groups(groups);
+        assert_eq!(resolver.get_dependencies("a"), names(&["b"]));
+        assert_eq!(resolver.get_dependents("b"), names(&["a"]));
+    }
+
+    #[test]
+    fn gate_runs_a_group_whose_dependencies_are_all_ready() {
+        let resolver = resolver(&[("b", &[]), ("c", &[]), ("a", &["b", "c"])]);
+        let standing = view(&[("b", Standing::Ready), ("c", Standing::Ready)]);
+
+        assert_eq!(resolver.gate("a", &standing), Gate::Run);
+        assert_eq!(resolver.gate("b", &standing), Gate::Run);
+    }
+
+    #[test]
+    fn gate_waits_on_every_dependency_that_is_not_resolved() {
+        let resolver = resolver(&[("b", &[]), ("c", &[]), ("a", &["b", "c"])]);
+        let standing = view(&[("b", Standing::Ready), ("c", Standing::Waiting)]);
+
+        assert_eq!(resolver.gate("a", &standing), Gate::Wait(names(&["c"])));
+    }
+
+    #[test]
+    fn gate_skips_at_once_on_a_blocked_dependency() {
+        let resolver = resolver(&[("b", &[]), ("c", &[]), ("a", &["b", "c"])]);
+        let standing = view(&[("b", Standing::Blocked), ("c", Standing::Unresolved)]);
+
+        assert_eq!(resolver.gate("a", &standing), Gate::Skip);
+    }
+
+    #[test]
+    fn a_dependency_that_is_not_in_the_view_is_unresolved() {
+        let resolver = resolver(&[("a", &["gone"])]);
+
+        assert_eq!(resolver.gate("a", &view(&[])), Gate::Wait(names(&["gone"])));
+    }
+
+    #[test]
+    fn released_by_starts_a_waiter_whose_last_dependency_resolved() {
+        let resolver = resolver(&[("a", &[]), ("b", &["a"]), ("c", &["a"])]);
+        let standing = view(&[
+            ("a", Standing::Ready),
+            ("b", Standing::Waiting),
+            ("c", Standing::Waiting),
+        ]);
+
+        let released = resolver.released_by("a", &standing);
+
+        assert_eq!(released.start, names(&["b", "c"]));
+        assert!(released.skip.is_empty());
+    }
+
+    #[test]
+    fn released_by_leaves_a_waiter_with_another_dependency_unresolved() {
+        let resolver = resolver(&[("a", &[]), ("x", &[]), ("b", &["a", "x"])]);
+        let standing = view(&[
+            ("a", Standing::Ready),
+            ("x", Standing::Unresolved),
+            ("b", Standing::Waiting),
+        ]);
+
+        assert_eq!(resolver.released_by("a", &standing), Released::default());
+    }
+
+    #[test]
+    fn released_by_ignores_groups_that_are_not_waiting() {
+        let resolver = resolver(&[("a", &[]), ("ready", &["a"]), ("queued", &["a"])]);
+        let standing = view(&[
+            ("a", Standing::Ready),
+            ("ready", Standing::Ready),
+            ("queued", Standing::Unresolved),
+        ]);
+
+        assert_eq!(resolver.released_by("a", &standing), Released::default());
+    }
+
+    #[test]
+    fn released_by_skips_a_waiter_once_every_dependency_resolved_and_one_is_blocked() {
+        let resolver = resolver(&[("a", &[]), ("x", &[]), ("b", &["a", "x"])]);
+        let standing = view(&[
+            ("a", Standing::Ready),
+            ("x", Standing::Blocked),
+            ("b", Standing::Waiting),
+        ]);
+
+        let released = resolver.released_by("a", &standing);
+
+        assert!(released.start.is_empty());
+        assert_eq!(released.skip, names(&["b"]));
+    }
+
+    #[test]
+    fn a_group_with_a_waiting_dependent_reads_as_waited_for_until_it_resolves() {
+        let resolver = resolver(&[("a", &[]), ("b", &["a"])]);
+
+        let waiting = view(&[("a", Standing::Unresolved), ("b", Standing::Waiting)]);
+        assert!(resolver.has_waiting_dependents("a", &waiting));
+
+        let ready = view(&[("a", Standing::Ready), ("b", Standing::Waiting)]);
+        assert!(!resolver.has_waiting_dependents("a", &ready));
+
+        let nobody = view(&[("a", Standing::Unresolved), ("b", Standing::Ready)]);
+        assert!(!resolver.has_waiting_dependents("a", &nobody));
+    }
+
+    #[test]
+    fn skip_walk_follows_a_chain() {
+        let resolver = resolver(&[("a", &[]), ("b", &["a"]), ("c", &["b"])]);
+        let standing = view(&[
+            ("a", Standing::Blocked),
+            ("b", Standing::Waiting),
+            ("c", Standing::Waiting),
+        ]);
 
         assert_eq!(
-            resolver.get_dependencies("a"),
-            vec!["b".to_string(), "c".to_string()]
+            resolver.skip_walk("a", &standing, Stopping::NONE),
+            names(&["b", "c"])
         );
-        assert_eq!(resolver.get_dependencies("b"), vec!["d".to_string()]);
-        assert!(resolver.get_dependents("d").contains(&"b".to_string()));
-        assert!(resolver.get_dependents("d").contains(&"c".to_string()));
     }
 
     #[test]
-    fn test_remove_group() {
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("b", &[]);
-        resolver.add_group("a", &["b".to_string()]);
+    fn skip_walk_reaches_both_sides_of_a_diamond_once() {
+        let resolver = resolver(&[("a", &[]), ("b", &["a"]), ("c", &["a"]), ("d", &["b", "c"])]);
+        let standing = view(&[
+            ("a", Standing::Blocked),
+            ("b", Standing::Waiting),
+            ("c", Standing::Waiting),
+            ("d", Standing::Waiting),
+        ]);
 
-        resolver.remove_group("a");
+        let mut skipped = resolver.skip_walk("a", &standing, Stopping::NONE);
+        skipped.sort();
 
-        assert!(resolver.get_status("a").is_none());
-        assert!(resolver.get_dependents("b").is_empty());
-    }
-
-    // =========================================================================
-    // Status checks
-    // =========================================================================
-
-    #[test]
-    fn test_is_ready() {
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("a", &[]);
-
-        assert!(!resolver.is_ready("a"));
-
-        resolver.set_status("a", GroupStatus::Ready);
-        assert!(resolver.is_ready("a"));
+        assert_eq!(skipped, names(&["b", "c", "d"]));
     }
 
     #[test]
-    fn test_is_failed_or_skipped() {
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("a", &[]);
+    fn skip_walk_leaves_a_waiter_that_still_has_an_unresolved_dependency() {
+        let resolver = resolver(&[("a", &[]), ("x", &[]), ("b", &["a", "x"]), ("c", &["b"])]);
+        let standing = view(&[
+            ("a", Standing::Blocked),
+            ("x", Standing::Unresolved),
+            ("b", Standing::Waiting),
+            ("c", Standing::Waiting),
+        ]);
 
-        assert!(!resolver.is_failed_or_skipped("a"));
-
-        resolver.set_status("a", GroupStatus::Failed);
-        assert!(resolver.is_failed_or_skipped("a"));
-
-        resolver.set_status("a", GroupStatus::Skipped);
-        assert!(resolver.is_failed_or_skipped("a"));
-
-        resolver.set_status("a", GroupStatus::Ready);
-        assert!(!resolver.is_failed_or_skipped("a"));
+        assert!(resolver
+            .skip_walk("a", &standing, Stopping::NONE)
+            .is_empty());
     }
 
     #[test]
-    fn test_any_dependency_failed() {
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("c", &[]);
-        resolver.add_group("b", &[]);
-        resolver.add_group("a", &["b".to_string(), "c".to_string()]);
+    fn skip_walk_passes_over_groups_that_are_not_waiting() {
+        let resolver = resolver(&[("a", &[]), ("b", &["a"]), ("c", &["b"])]);
+        let standing = view(&[
+            ("a", Standing::Blocked),
+            ("b", Standing::Ready),
+            ("c", Standing::Waiting),
+        ]);
 
-        assert!(!resolver.any_dependency_failed("a"));
-
-        resolver.set_status("b", GroupStatus::Failed);
-        assert!(resolver.any_dependency_failed("a"));
+        assert!(resolver
+            .skip_walk("a", &standing, Stopping::NONE)
+            .is_empty());
     }
 
+    /// A stopping group is neither skipped nor walked through, even when the view reads it as
+    /// waiting. Catches a walk that marks `s` or carries on to `c` behind it.
     #[test]
-    fn test_all_dependencies_ready() {
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("c", &[]);
-        resolver.add_group("b", &[]);
-        resolver.add_group("a", &["b".to_string(), "c".to_string()]);
-
-        assert!(!resolver.all_dependencies_ready("a"));
-
-        resolver.set_status("b", GroupStatus::Ready);
-        assert!(!resolver.all_dependencies_ready("a"));
-
-        resolver.set_status("c", GroupStatus::Ready);
-        assert!(resolver.all_dependencies_ready("a"));
-    }
-
-    // =========================================================================
-    // Waiting state
-    // =========================================================================
-
-    #[test]
-    fn test_mark_waiting_with_unready_deps() {
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("b", &[]);
-        resolver.add_group("a", &["b".to_string()]);
-
-        let waiting = resolver.mark_waiting("a");
-
-        assert!(waiting.is_some());
-        assert!(waiting.unwrap().contains("b"));
-        assert!(resolver.is_waiting("a"));
-        assert_eq!(resolver.get_status("a"), Some(GroupStatus::Waiting));
-    }
-
-    #[test]
-    fn test_mark_waiting_with_ready_deps() {
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("b", &[]);
-        resolver.add_group("a", &["b".to_string()]);
-        resolver.set_status("b", GroupStatus::Ready);
-
-        let waiting = resolver.mark_waiting("a");
-
-        assert!(waiting.is_none());
-        assert!(!resolver.is_waiting("a"));
-    }
-
-    #[test]
-    fn test_mark_waiting_no_deps() {
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("a", &[]);
-
-        let waiting = resolver.mark_waiting("a");
-
-        assert!(waiting.is_none());
-        assert!(!resolver.is_waiting("a"));
-    }
-
-    // =========================================================================
-    // mark_complete - linear chain
-    // =========================================================================
-
-    #[test]
-    fn test_mark_complete_triggers_dependent() {
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("b", &[]);
-        resolver.add_group("a", &["b".to_string()]);
-
-        // a is waiting for b
-        resolver.mark_waiting("a");
-        assert!(resolver.is_waiting("a"));
-
-        // b completes
-        let result = resolver.mark_complete("b");
-
-        assert_eq!(result.ready_to_start, vec!["a".to_string()]);
-        assert!(!resolver.is_waiting("a"));
-        assert!(resolver.is_ready("b"));
-    }
-
-    #[test]
-    fn test_mark_complete_chain() {
-        // c -> b -> a (a depends on b, b depends on c)
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("c", &[]);
-        resolver.add_group("b", &["c".to_string()]);
-        resolver.add_group("a", &["b".to_string()]);
-
-        resolver.mark_waiting("b");
-        resolver.mark_waiting("a");
-
-        // c completes -> b ready
-        let result1 = resolver.mark_complete("c");
-        assert_eq!(result1.ready_to_start, vec!["b".to_string()]);
-
-        // b completes -> a ready
-        let result2 = resolver.mark_complete("b");
-        assert_eq!(result2.ready_to_start, vec!["a".to_string()]);
-    }
-
-    #[test]
-    fn test_mark_complete_no_dependents() {
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("a", &[]);
-
-        let result = resolver.mark_complete("a");
-
-        assert!(result.ready_to_start.is_empty());
-        assert!(resolver.is_ready("a"));
-    }
-
-    // =========================================================================
-    // mark_complete - diamond pattern
-    // =========================================================================
-
-    #[test]
-    fn test_mark_complete_diamond_one_path() {
-        // Diamond: a -> b,c -> d
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("d", &[]);
-        resolver.add_group("b", &["d".to_string()]);
-        resolver.add_group("c", &["d".to_string()]);
-        resolver.add_group("a", &["b".to_string(), "c".to_string()]);
-
-        resolver.mark_waiting("b");
-        resolver.mark_waiting("c");
-        resolver.mark_waiting("a");
-
-        // d completes -> b and c ready
-        let result = resolver.mark_complete("d");
-        assert_eq!(result.ready_to_start.len(), 2);
-        assert!(result.ready_to_start.contains(&"b".to_string()));
-        assert!(result.ready_to_start.contains(&"c".to_string()));
-
-        // b completes -> a still waiting for c
-        let result2 = resolver.mark_complete("b");
-        assert!(result2.ready_to_start.is_empty());
-
-        // c completes -> a ready
-        let result3 = resolver.mark_complete("c");
-        assert_eq!(result3.ready_to_start, vec!["a".to_string()]);
-    }
-
-    // =========================================================================
-    // mark_failed and cascade_skip
-    // =========================================================================
-
-    #[test]
-    fn test_mark_failed_cascades_to_dependent() {
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("b", &[]);
-        resolver.add_group("a", &["b".to_string()]);
-
-        resolver.mark_waiting("a");
-
-        let result = resolver.mark_failed("b");
-
-        assert!(resolver.is_failed_or_skipped("b"));
-        assert_eq!(result.to_skip, vec!["a".to_string()]);
-        assert_eq!(resolver.get_status("a"), Some(GroupStatus::Skipped));
-    }
-
-    #[test]
-    fn test_mark_failed_cascades_chain() {
-        // c -> b -> a
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("c", &[]);
-        resolver.add_group("b", &["c".to_string()]);
-        resolver.add_group("a", &["b".to_string()]);
-
-        resolver.mark_waiting("b");
-        resolver.mark_waiting("a");
-
-        let result = resolver.mark_failed("c");
-
-        // Both b and a should be skipped
-        assert_eq!(result.to_skip.len(), 2);
-        assert!(result.to_skip.contains(&"b".to_string()));
-        assert!(result.to_skip.contains(&"a".to_string()));
-        assert_eq!(resolver.get_status("b"), Some(GroupStatus::Skipped));
-        assert_eq!(resolver.get_status("a"), Some(GroupStatus::Skipped));
-    }
-
-    #[test]
-    fn test_mark_failed_diamond_cascade() {
-        // Diamond: a -> b,c -> d
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("d", &[]);
-        resolver.add_group("b", &["d".to_string()]);
-        resolver.add_group("c", &["d".to_string()]);
-        resolver.add_group("a", &["b".to_string(), "c".to_string()]);
-
-        resolver.mark_waiting("b");
-        resolver.mark_waiting("c");
-        resolver.mark_waiting("a");
-
-        let result = resolver.mark_failed("d");
-
-        // b, c, and a should all be skipped
-        assert_eq!(result.to_skip.len(), 3);
-        assert!(result.to_skip.contains(&"b".to_string()));
-        assert!(result.to_skip.contains(&"c".to_string()));
-        assert!(result.to_skip.contains(&"a".to_string()));
-    }
-
-    #[test]
-    fn test_mark_failed_partial_diamond() {
-        // Diamond: a -> b,c -> d
-        // d completes, then b fails
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("d", &[]);
-        resolver.add_group("b", &["d".to_string()]);
-        resolver.add_group("c", &["d".to_string()]);
-        resolver.add_group("a", &["b".to_string(), "c".to_string()]);
-
-        resolver.mark_waiting("b");
-        resolver.mark_waiting("c");
-        resolver.mark_waiting("a");
-
-        // d completes
-        resolver.mark_complete("d");
-
-        // b fails - a should NOT be skipped yet (still waiting for c)
-        let result = resolver.mark_failed("b");
-        assert!(result.to_skip.is_empty());
-
-        // c completes - a should be in needs_skip because b failed
-        let result2 = resolver.mark_complete("c");
-        // a is not in ready_to_start because b failed
-        assert!(result2.ready_to_start.is_empty());
-        // a is in needs_skip because b failed
-        assert_eq!(result2.needs_skip, vec!["a".to_string()]);
-        assert!(resolver.any_dependency_failed("a"));
-    }
-
-    #[test]
-    fn test_mark_failed_no_waiting_dependents() {
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("b", &[]);
-        resolver.add_group("a", &["b".to_string()]);
-        // Don't mark a as waiting
-
-        let result = resolver.mark_failed("b");
-
-        assert!(result.to_skip.is_empty());
-        assert!(resolver.is_failed_or_skipped("b"));
-    }
-
-    // =========================================================================
-    // compute_initial_state
-    // =========================================================================
-
-    #[test]
-    fn test_compute_initial_state_no_deps() {
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("a", &[]);
-        resolver.add_group("b", &[]);
-
-        let ready_to_start = resolver.compute_initial_state();
-
-        // Both groups should start (no dependencies)
-        assert!(ready_to_start.contains(&"a".to_string()));
-        assert!(ready_to_start.contains(&"b".to_string()));
-    }
-
-    #[test]
-    fn test_compute_initial_state_with_deps() {
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("b", &[]);
-        resolver.add_group("a", &["b".to_string()]);
-
-        let ready_to_start = resolver.compute_initial_state();
-
-        // b should start, a is waiting
-        assert!(ready_to_start.contains(&"b".to_string()));
-        assert!(!ready_to_start.contains(&"a".to_string()));
-        assert!(resolver.is_waiting("a"));
-    }
-
-    #[test]
-    fn test_compute_initial_state_chain() {
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("c", &[]);
-        resolver.add_group("b", &["c".to_string()]);
-        resolver.add_group("a", &["b".to_string()]);
-
-        let ready_to_start = resolver.compute_initial_state();
-
-        // Only c should start
-        assert!(ready_to_start.contains(&"c".to_string()));
-        assert!(!ready_to_start.contains(&"b".to_string()));
-        assert!(!ready_to_start.contains(&"a".to_string()));
-        assert!(resolver.is_waiting("b"));
-        assert!(resolver.is_waiting("a"));
-    }
-
-    // =========================================================================
-    // Edge cases
-    // =========================================================================
-
-    #[test]
-    fn test_nonexistent_group() {
-        let resolver = DependencyResolver::new();
-
-        assert!(resolver.get_dependencies("nonexistent").is_empty());
-        assert!(resolver.get_dependents("nonexistent").is_empty());
-        assert!(resolver.get_status("nonexistent").is_none());
-        assert!(!resolver.is_ready("nonexistent"));
-        assert!(!resolver.is_failed_or_skipped("nonexistent"));
-    }
-
-    #[test]
-    fn test_reset_statuses() {
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("a", &[]);
-        resolver.add_group("b", &["a".to_string()]);
-
-        resolver.set_status("a", GroupStatus::Ready);
-        resolver.mark_waiting("b");
-
-        resolver.reset_statuses();
-
-        assert_eq!(resolver.get_status("a"), Some(GroupStatus::Pending));
-        assert_eq!(resolver.get_status("b"), Some(GroupStatus::Pending));
-        assert!(!resolver.is_waiting("b"));
-    }
-
-    #[test]
-    fn test_clear_waiting() {
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("b", &[]);
-        resolver.add_group("a", &["b".to_string()]);
-        resolver.mark_waiting("a");
-
-        assert!(resolver.is_waiting("a"));
-
-        resolver.clear_waiting();
-
-        assert!(!resolver.is_waiting("a"));
-    }
-
-    // =========================================================================
-    // Complex scenarios
-    // =========================================================================
-
-    #[test]
-    fn test_multiple_dependents_same_dependency() {
-        // b and c both depend on a
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("a", &[]);
-        resolver.add_group("b", &["a".to_string()]);
-        resolver.add_group("c", &["a".to_string()]);
-
-        resolver.mark_waiting("b");
-        resolver.mark_waiting("c");
-
-        let result = resolver.mark_complete("a");
-
-        assert_eq!(result.ready_to_start.len(), 2);
-        assert!(result.ready_to_start.contains(&"b".to_string()));
-        assert!(result.ready_to_start.contains(&"c".to_string()));
-    }
-
-    #[test]
-    fn test_deep_chain_failure() {
-        // e -> d -> c -> b -> a
-        let mut resolver = DependencyResolver::new();
-        resolver.add_group("a", &[]);
-        resolver.add_group("b", &["a".to_string()]);
-        resolver.add_group("c", &["b".to_string()]);
-        resolver.add_group("d", &["c".to_string()]);
-        resolver.add_group("e", &["d".to_string()]);
-
-        resolver.mark_waiting("b");
-        resolver.mark_waiting("c");
-        resolver.mark_waiting("d");
-        resolver.mark_waiting("e");
-
-        let result = resolver.mark_failed("a");
-
-        assert_eq!(result.to_skip.len(), 4);
-        for g in &["b", "c", "d", "e"] {
-            assert!(
-                result.to_skip.contains(&g.to_string()),
-                "{} should be skipped",
-                g
-            );
-            assert_eq!(
-                resolver.get_status(g),
-                Some(GroupStatus::Skipped),
-                "{} should have Skipped status",
-                g
-            );
-        }
+    fn skip_walk_does_not_mark_or_cross_a_stopping_group() {
+        let resolver = resolver(&[("a", &[]), ("s", &["a"]), ("c", &["s"]), ("d", &["a"])]);
+        let standing = view(&[
+            ("a", Standing::Blocked),
+            ("s", Standing::Waiting),
+            ("c", Standing::Waiting),
+            ("d", Standing::Waiting),
+        ]);
+        let names_stopping = names(&["s"]);
+
+        let skipped = resolver.skip_walk("a", &standing, Stopping::new(&names_stopping));
+
+        assert_eq!(skipped, names(&["d"]));
     }
 }

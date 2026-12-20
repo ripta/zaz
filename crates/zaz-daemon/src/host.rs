@@ -217,9 +217,10 @@ impl DaemonHost {
     /// An outcome that arrives after shutdown, or from a run that is no longer in flight, is
     /// discarded.
     ///
-    /// Building and starting services can take as long as their start delays add up to. The
-    /// loop's own `commands` keep being answered meanwhile, from the state as it stood when the
-    /// apply began, so a launcher never sees silence from a daemon that is working.
+    /// An apply can take as long as the stops it waits on. Start delays and cleanup hooks do not
+    /// count, since the services they hold start from the tick. The loop's own `commands` keep
+    /// being answered meanwhile, from the state as it stood when the apply began, so a launcher
+    /// never sees silence from a daemon that is working.
     pub async fn finish_run(
         &mut self,
         outcome: RunOutcome,
@@ -576,13 +577,16 @@ impl DaemonHost {
 
     /// Answer a request while the engine is busy starting or reloading services.
     ///
-    /// The state reads `Running` from the moment the groups are built, which is what the readiness
-    /// contract promises. Service starts that wait out a `delay` finish later, and show in the
-    /// group states as they do.
+    /// The state is the newest one the engine published, so it follows the apply's own stops and
+    /// starts. It reads `Running` from the moment the groups are built, which is what the readiness
+    /// contract promises. Only a reload's stop wait keeps the engine busy. A service start that
+    /// waits out a `delay` is not part of the apply, so a request in that window finds the engine
+    /// free.
     ///
     /// Log requests read the shared log store, so they answer in full during an apply. The loaded
-    /// environment answers from the snapshot taken before the apply began, like the state does.
-    /// Restarts are refused, since the engine that would run them is busy.
+    /// environment answers from the snapshot taken before the apply began, since an apply swaps
+    /// the environment only once it commits. Restarts are refused, since the engine that would
+    /// run them is busy.
     fn answer_busy(
         &mut self,
         command: EngineCommand,
@@ -598,7 +602,7 @@ impl DaemonHost {
             ApiRequest::ReloadConfig => return self.request_reload(response_tx),
             ApiRequest::Shutdown => self.begin_shutdown(snapshot.stop_budget),
             ApiRequest::Status | ApiRequest::ListGroups => ApiResponse::Status {
-                state: snapshot.state.clone(),
+                state: snapshot.state.borrow().clone(),
             },
             ApiRequest::RestartGroup { .. }
             | ApiRequest::RestartProcess { .. }
@@ -655,10 +659,9 @@ impl DaemonHost {
             engine.record_run_at(path.clone(), self.started_at);
         }
 
-        let mut snapshot = engine.busy_snapshot();
-        snapshot.state.status = DaemonStatus::Running;
-        snapshot.env.status = DaemonStatus::Running;
-        let groups = snapshot.state.groups.len();
+        engine.mark_running();
+        let snapshot = engine.busy_snapshot();
+        let groups = snapshot.state.borrow().groups.len();
 
         // A failed startup keeps the daemon up, as it always has.
         let logs = engine.log_handle();
@@ -765,6 +768,7 @@ fn answer_unloaded(
 mod tests {
     use super::*;
     use crate::api::NumberedForm;
+    use crate::state::ProcessStatus;
     use crate::time::testing::ManualClock;
     use std::time::Duration;
 
@@ -1312,9 +1316,6 @@ mod tests {
         assert!(!fixture.host.is_loaded());
     }
 
-    const DELAYED_CONFIG: &str = "[[group]]\nname = \"svc\"\n\n\
-                                  [[group.service]]\nname = \"s\"\ncommand = \"sleep 30\"\ndelay = \"3s\"\n";
-
     /// A delay far longer than any bound a test asserts, for tests that must end the wait early.
     const LONG_DELAYED_CONFIG: &str = "[[group]]\nname = \"svc\"\n\n\
                                        [[group.service]]\nname = \"s\"\ncommand = \"sleep 60\"\ndelay = \"30s\"\n";
@@ -1341,51 +1342,120 @@ mod tests {
         (begun.elapsed(), response)
     }
 
+    /// A reload's apply returns while a service waits out its delay, and status shows that service
+    /// pending in a group that already reads Running. Catches an apply that sleeps through the
+    /// delay, which keeps the daemon busy for as long as the delay lasts.
     #[tokio::test]
-    async fn status_is_answered_while_a_service_start_delay_is_pending() {
+    async fn an_apply_returns_while_a_service_start_delay_is_pending() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("zaz.toml"), DELAYED_CONFIG).unwrap();
+        std::fs::write(dir.path().join("zaz.toml"), LONG_DELAYED_CONFIG).unwrap();
         let mut fixture = Fixture::at_with_clock(dir, ManualClock::at(1_234));
         fixture.host.begin_first_load();
-        let outcome = fixture.outcomes.recv().await.unwrap();
 
-        let (commands_tx, mut commands) = mpsc::channel(8);
         let begun = std::time::Instant::now();
-        let ((), (answered_after, reply)) = tokio::join!(
-            fixture.host.finish_run(outcome, &mut commands),
-            probe(&commands_tx, Duration::from_millis(300), ApiRequest::Status),
+        fixture.next_outcome().await;
+        assert!(
+            begun.elapsed() < Duration::from_secs(10),
+            "the apply waited out the delay: {:?}",
+            begun.elapsed()
         );
 
-        assert!(
-            answered_after < Duration::from_millis(1500),
-            "{answered_after:?}"
-        );
-        assert!(
-            begun.elapsed() >= Duration::from_millis(2500),
-            "the delay should have run"
-        );
-
+        let reply = fixture.request(ApiRequest::Status).await;
         let ApiResponse::Status { state } = reply else {
             panic!("expected a status, got {reply:?}");
         };
         assert_eq!(state.status, DaemonStatus::Running);
-        assert!(state.groups.contains_key("svc"));
+        assert_eq!(state.groups["svc"].status, crate::GroupStatus::Running);
+        assert_eq!(
+            state.groups["svc"].services[0].status,
+            ProcessStatus::Pending
+        );
+        assert_eq!(state.groups["svc"].services[0].pid, None);
         assert_eq!(
             state.daemon_started_at,
             Some(EpochMillis::from_millis(1_234)),
-            "busy"
         );
         assert!(fixture.host.is_loaded());
 
         fixture.host.shutdown().await.unwrap();
     }
 
+    /// A restart is accepted while a service waits out its delay, and replaces the pending start.
+    /// Catches a busy refusal that outlives the apply, and a restart that leaves the old start.
     #[tokio::test]
-    async fn restarts_during_a_delayed_start_are_refused_as_busy() {
+    async fn a_restart_is_accepted_while_a_service_start_delay_is_pending() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("zaz.toml"), DELAYED_CONFIG).unwrap();
+        std::fs::write(dir.path().join("zaz.toml"), LONG_DELAYED_CONFIG).unwrap();
         let mut fixture = Fixture::at(dir);
         fixture.host.begin_first_load();
+        fixture.next_outcome().await;
+
+        let pending = |fixture: &Fixture| match &fixture.host.slot {
+            Slot::Loaded(engine) => engine.pending_start_id("svc", 0),
+            Slot::Unloaded { .. } => panic!("expected a loaded engine"),
+        };
+        let before = pending(&fixture);
+        assert!(before.is_some(), "the delayed start is pending");
+
+        let reply = fixture.request(ApiRequest::RestartAll).await;
+        assert!(
+            matches!(reply, ApiResponse::Ok { .. }),
+            "a restart during a delayed start is accepted: {reply:?}"
+        );
+
+        let after = pending(&fixture);
+        assert!(after.is_some(), "the restart left a start pending");
+        assert_ne!(before, after, "the restart replaced the pending start");
+
+        fixture.host.shutdown().await.unwrap();
+    }
+
+    /// A stopped service that holds the stop wait, in a group the next config drops.
+    ///
+    /// The service touches `trapping` once its trap is in place. It ends on its own after 30s, so
+    /// a failing test cannot leave it behind.
+    fn hold_group(dir: &Path) -> String {
+        format!(
+            "[[group]]\nname = \"hold\"\npatterns = [\"*.never\"]\n\n\
+             [[group.service]]\nname = \"stubborn\"\nno_pty = true\nstop_timeout = \"2s\"\n\
+             command = \"trap '' TERM; : > '{}/trapping'; i=0; while [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done\"\n\n",
+            dir.display()
+        )
+    }
+
+    /// Load `base` plus the holding group, and wait for the holding service to be trapped.
+    ///
+    /// A reload to `base` alone then holds its apply open for the stop wait.
+    async fn held_fixture(base: &str) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("slow.env"), "A=1\n").unwrap();
+        let base = base.replace("{DIR}", &dir.path().display().to_string());
+        let config = format!("{base}\n{}", hold_group(dir.path()));
+        std::fs::write(dir.path().join("zaz.toml"), config).unwrap();
+
+        let mut fixture = Fixture::at(dir);
+        fixture.host.begin_first_load();
+        fixture.next_outcome().await;
+        assert!(fixture.host.is_loaded());
+
+        for _ in 0..200 {
+            if fixture.dir.path().join("trapping").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(fixture.dir.path().join("trapping").exists());
+
+        fixture
+    }
+
+    /// A restart during a reload's stop wait is refused as busy, because the stop wait still holds
+    /// the engine.
+    #[tokio::test]
+    async fn restarts_during_a_reloads_stop_wait_are_refused_as_busy() {
+        let mut fixture = held_fixture(CONFIG).await;
+        std::fs::write(fixture.dir.path().join("zaz.toml"), CONFIG).unwrap();
+        let _waiter = fixture.reload().await;
         let outcome = fixture.outcomes.recv().await.unwrap();
 
         let (commands_tx, mut commands) = mpsc::channel(8);
@@ -1404,23 +1474,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_env_report_answers_from_the_snapshot_during_a_delayed_start() {
+    async fn the_env_report_answers_while_a_service_start_delay_is_pending() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("zaz.toml"), DELAYED_CONFIG).unwrap();
+        std::fs::write(dir.path().join("zaz.toml"), LONG_DELAYED_CONFIG).unwrap();
         let mut fixture = Fixture::at(dir);
         fixture.host.begin_first_load();
-        let outcome = fixture.outcomes.recv().await.unwrap();
+        fixture.next_outcome().await;
 
-        let (commands_tx, mut commands) = mpsc::channel(8);
-        let ((), (_, reply)) = tokio::join!(
-            fixture.host.finish_run(outcome, &mut commands),
-            probe(
-                &commands_tx,
-                Duration::from_millis(300),
-                ApiRequest::GetEnv { project: None }
-            ),
-        );
-
+        let reply = fixture.request(ApiRequest::GetEnv { project: None }).await;
         let ApiResponse::Env { report } = reply else {
             panic!("expected an env report, got {reply:?}");
         };
@@ -1431,37 +1492,57 @@ mod tests {
         fixture.host.shutdown().await.unwrap();
     }
 
+    /// A group whose first service starts at once and whose second waits out a long delay.
+    const TWO_SERVICE_CONFIG: &str = "[[group]]\nname = \"svc\"\n\n\
+                                      [[group.service]]\nname = \"first\"\ncommand = \"sleep 60\"\n\n\
+                                      [[group.service]]\nname = \"second\"\ncommand = \"sleep 60\"\ndelay = \"30s\"\n";
+
+    /// Status after a first start shows the services that have started so far, and the one still
+    /// waiting out its delay as pending.
     #[tokio::test]
-    async fn shutdown_during_a_delayed_start_ends_the_wait_and_stops_the_engine() {
+    async fn status_after_a_first_start_shows_the_services_started_so_far() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("zaz.toml"), TWO_SERVICE_CONFIG).unwrap();
+        let mut fixture = Fixture::at(dir);
+        fixture.host.begin_first_load();
+        fixture.next_outcome().await;
+
+        let reply = fixture.request(ApiRequest::Status).await;
+        let ApiResponse::Status { state } = reply else {
+            panic!("expected a status, got {reply:?}");
+        };
+        assert_eq!(state.status, DaemonStatus::Running);
+        assert!(state.groups["svc"].services[0].pid.is_some());
+        assert_eq!(state.groups["svc"].services[1].pid, None);
+        assert_eq!(
+            state.groups["svc"].services[1].status,
+            ProcessStatus::Pending
+        );
+
+        fixture.host.shutdown().await.unwrap();
+    }
+
+    /// A shutdown while a service waits out its delay stops the engine at once and carries the
+    /// stop budget. Catches a shutdown that waits for the delay.
+    #[tokio::test]
+    async fn shutdown_during_a_delayed_start_stops_the_engine_at_once() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("zaz.toml"), LONG_DELAYED_CONFIG).unwrap();
         let mut fixture = Fixture::at(dir);
         fixture.host.begin_first_load();
-        let outcome = fixture.outcomes.recv().await.unwrap();
+        fixture.next_outcome().await;
 
-        let (commands_tx, mut commands) = mpsc::channel(8);
-        // Building the engine runs synchronously on the first poll and can take seconds on a busy
-        // machine. The bound starts when the shutdown is sent, so it measures only the wait.
-        let (sent, reply) = {
-            let probe = async {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                let sent = std::time::Instant::now();
-                let (_, reply) = probe(&commands_tx, Duration::ZERO, ApiRequest::Shutdown).await;
-                (sent, reply)
-            };
-            let ((), probed) = tokio::join!(fixture.host.finish_run(outcome, &mut commands), probe);
-            probed
-        };
-        let waited = sent.elapsed();
+        let sent = std::time::Instant::now();
+        let reply = fixture.request(ApiRequest::Shutdown).await;
 
         assert_eq!(message(&reply), "shutting down");
         assert!(
-            waited < Duration::from_millis(2500),
-            "the wait should end early, took {waited:?}"
+            sent.elapsed() < Duration::from_millis(2500),
+            "took {:?}",
+            sent.elapsed()
         );
         assert!(fixture.host.is_loaded());
 
-        // The engine is built by then, so the budget covers its service's default 10s stop.
         let budget = stop_budget(&reply);
         assert!(
             budget >= Duration::from_secs(10),
@@ -1471,22 +1552,139 @@ mod tests {
         fixture.host.shutdown().await.unwrap();
     }
 
+    /// Ask for `request` on `commands_tx` and wait for the answer.
+    async fn ask(commands_tx: &mpsc::Sender<EngineCommand>, request: ApiRequest) -> ApiResponse {
+        probe(commands_tx, Duration::ZERO, request).await.1
+    }
+
+    /// Poll `Status` until `ready` accepts the state, and return it with the answers to
+    /// `ListGroups` and `GetEnv` that follow.
+    async fn watch_status(
+        commands_tx: &mpsc::Sender<EngineCommand>,
+        ready: impl Fn(&DaemonState) -> bool,
+    ) -> (DaemonState, ApiResponse, ApiResponse) {
+        let watching = async {
+            loop {
+                let ApiResponse::Status { state } = ask(commands_tx, ApiRequest::Status).await
+                else {
+                    panic!("expected a status");
+                };
+
+                if ready(&state) {
+                    let listed = ask(commands_tx, ApiRequest::ListGroups).await;
+                    let env = ask(commands_tx, ApiRequest::GetEnv { project: None }).await;
+
+                    return (state, listed, env);
+                }
+
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(15), watching)
+            .await
+            .expect("status never showed the state the test waits for")
+    }
+
+    /// A group of two services, one that stops on SIGTERM and one that holds the stop wait.
+    ///
+    /// The second touches `trapping` once its trap is in place. It ends on its own after 30s, so
+    /// a failing test cannot leave it behind.
+    fn stubborn_pair_config(dir: &Path) -> String {
+        format!(
+            "[[group]]\nname = \"svc\"\npatterns = [\"*.never\"]\n\n\
+             [[group.service]]\nname = \"quick\"\ncommand = \"sleep 60\"\nno_pty = true\n\n\
+             [[group.service]]\nname = \"stubborn\"\nno_pty = true\nstop_timeout = \"2s\"\n\
+             command = \"trap '' TERM; : > '{}/trapping'; i=0; while [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done\"\n",
+            dir.display()
+        )
+    }
+
+    /// The same group with its services replaced, plus a second group, as a reload would bring.
+    fn replaced_pair_config() -> &'static str {
+        "[[group]]\nname = \"svc\"\npatterns = [\"*.changed\"]\n\n\
+         [[group.service]]\nname = \"quick\"\ncommand = \"sleep 60\"\nno_pty = true\n\n\
+         [[group.service]]\nname = \"stubborn\"\ncommand = \"sleep 60\"\nno_pty = true\n\n\
+         [[group]]\nname = \"added\"\n\n\
+         [[group.service]]\nname = \"extra\"\ncommand = \"sleep 60\"\nno_pty = true\n"
+    }
+
+    /// Status and `ListGroups` during a reload's stop wait follow the stops, and `GetEnv` stays
+    /// the environment the apply began with. Catches a host that answers from a copy taken before
+    /// the apply, which shows the stopped service running until the reload returns.
     #[tokio::test]
-    async fn a_reload_during_a_delayed_apply_joins_the_pending_run() {
+    async fn status_during_a_reload_follows_the_stops_and_the_env_stays_as_it_began() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("zaz.toml"), CONFIG).unwrap();
-        std::fs::write(dir.path().join("slow.env"), "A=1\n").unwrap();
+        let first = stubborn_pair_config(dir.path());
+        std::fs::write(dir.path().join("zaz.toml"), first).unwrap();
         let mut fixture = Fixture::at(dir);
         fixture.host.begin_first_load();
         fixture.next_outcome().await;
         assert!(fixture.host.is_loaded());
 
-        // A new delayed service makes the reload's apply wait out its delay.
-        std::fs::write(
-            fixture.dir.path().join("zaz.toml"),
-            format!("{CONFIG}{}", DELAYED_CONFIG),
-        )
-        .unwrap();
+        for _ in 0..200 {
+            if fixture.dir.path().join("trapping").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(fixture.dir.path().join("trapping").exists());
+
+        std::fs::write(fixture.dir.path().join("zaz.toml"), replaced_pair_config()).unwrap();
+        let waiter = fixture.reload().await;
+        let outcome = fixture.outcomes.recv().await.unwrap();
+
+        let (commands_tx, mut commands) = mpsc::channel(8);
+        let ((), (state, listed, env)) = tokio::join!(
+            fixture.host.finish_run(outcome, &mut commands),
+            watch_status(&commands_tx, |state| {
+                let Some(group) = state.groups.get("svc") else {
+                    return false;
+                };
+
+                group.services[0].status == ProcessStatus::Pending
+                    && group.services[0].pid.is_none()
+                    && group.services[1].status == ProcessStatus::Running
+                    && group.services[1].pid.is_some()
+            }),
+        );
+
+        let quick = &state.groups["svc"].services[0];
+        assert!(quick.last_finished_at.is_some());
+        assert_eq!(quick.exit_code, None);
+        assert_eq!(state.groups["svc"].services[1].last_finished_at, None);
+        assert!(!state.groups.contains_key("added"));
+
+        let ApiResponse::Status { state: listed } = listed else {
+            panic!("expected a status");
+        };
+        assert_eq!(listed.groups["svc"].services[0].pid, None);
+
+        let ApiResponse::Env { report } = env else {
+            panic!("expected an env report");
+        };
+        let names: Vec<&str> = report.groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["svc"],
+            "the report is the environment as the apply began"
+        );
+        assert!(message(&waiter.await.unwrap()).contains("1 added"));
+
+        let ApiResponse::Env { report } =
+            fixture.request(ApiRequest::GetEnv { project: None }).await
+        else {
+            panic!("expected an env report");
+        };
+        assert_eq!(report.groups.len(), 2, "the report follows the commit");
+
+        fixture.host.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reload_during_a_stop_wait_joins_the_pending_run() {
+        let mut fixture = held_fixture(CONFIG).await;
+        std::fs::write(fixture.dir.path().join("zaz.toml"), CONFIG).unwrap();
         let waiter = fixture.reload().await;
         let outcome = fixture.outcomes.recv().await.unwrap();
 
@@ -1501,7 +1699,7 @@ mod tests {
             "{answered_after:?}"
         );
         assert!(matches!(reply, ApiResponse::Status { .. }));
-        assert!(message(&waiter.await.unwrap()).contains("1 added"));
+        assert!(message(&waiter.await.unwrap()).contains("1 removed"));
 
         fixture.host.shutdown().await.unwrap();
     }
@@ -1575,24 +1773,15 @@ mod tests {
 
     #[tokio::test]
     async fn held_batches_wait_while_a_reload_is_queued_and_run_when_the_chain_drains() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("zaz.toml"), CONFIG).unwrap();
-        std::fs::write(dir.path().join("slow.env"), "A=1\n").unwrap();
-        let mut fixture = Fixture::at(dir);
-        fixture.host.begin_first_load();
-        fixture.next_outcome().await;
+        let mut fixture = held_fixture(CONFIG).await;
         match &mut fixture.host.slot {
             Slot::Loaded(engine) => engine.hold_batch_for_test("app"),
             Slot::Unloaded { .. } => panic!("expected a loaded engine"),
         }
 
-        // A new delayed service makes the reload's apply wait out its delay. A reload that
+        // Dropping the holding group makes the reload's apply wait out its stop. A reload that
         // arrives meanwhile joins the pending run.
-        std::fs::write(
-            fixture.dir.path().join("zaz.toml"),
-            format!("{CONFIG}{}", DELAYED_CONFIG),
-        )
-        .unwrap();
+        std::fs::write(fixture.dir.path().join("zaz.toml"), CONFIG).unwrap();
         let _first = fixture.reload().await;
         let outcome = fixture.outcomes.recv().await.unwrap();
 
@@ -1694,14 +1883,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_shutdown_during_the_apply_keeps_the_previous_node_cache() {
-        let mut fixture = loaded_fixture().await;
+        let mut fixture = held_fixture(CONFIG).await;
         let before = Arc::clone(&fixture.host.cache);
 
-        std::fs::write(
-            fixture.dir.path().join("zaz.toml"),
-            format!("{CONFIG}{LONG_DELAYED_CONFIG}"),
-        )
-        .unwrap();
+        std::fs::write(fixture.dir.path().join("zaz.toml"), CONFIG).unwrap();
         let _reply = fixture.reload().await;
         let outcome = fixture.outcomes.recv().await.unwrap();
 
@@ -1736,21 +1921,12 @@ mod tests {
         Duration::from_millis(stop_budget_ms.expect("a shutdown reports its budget"))
     }
 
-    /// Load `running`, reload into `incoming` with a group whose start delay holds the apply
-    /// open, and shut down while it applies. Returns the budget the shutdown answered with.
+    /// Load `running` beside a group that holds the stop wait, reload into `incoming` without it,
+    /// and shut down while the reload applies. Returns the budget the shutdown answered with.
     async fn stop_budget_of_a_shutdown_during_a_reload(running: &str, incoming: &str) -> Duration {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("zaz.toml"), running).unwrap();
-        let mut fixture = Fixture::at(dir);
-        fixture.host.begin_first_load();
-        fixture.next_outcome().await;
-        assert!(fixture.host.is_loaded());
+        let mut fixture = held_fixture(running).await;
 
-        std::fs::write(
-            fixture.dir.path().join("zaz.toml"),
-            format!("{incoming}{LONG_DELAYED_CONFIG}"),
-        )
-        .unwrap();
+        std::fs::write(fixture.dir.path().join("zaz.toml"), incoming).unwrap();
         let _reply = fixture.reload().await;
         let outcome = fixture.outcomes.recv().await.unwrap();
 
@@ -1878,104 +2054,90 @@ mod tests {
         fixture.host.shutdown().await.unwrap();
     }
 
-    const LOGGING_CONFIG: &str = "[[group]]\nname = \"chatty\"\n\n\
-                                  [[group.task]]\nname = \"say\"\ncommand = \"echo hello-from-task\"\n\n\
-                                  [[group]]\nname = \"svc\"\n\n\
-                                  [[group.service]]\nname = \"s\"\ncommand = \"sleep 30\"\ndelay = \"3s\"\n";
+    /// A kept service that prints once `go` exists, beside a task that has already printed.
+    const TALKER_CONFIG: &str = "[[group]]\nname = \"talker\"\npatterns = [\"*.never\"]\n\n\
+        [[group.service]]\nname = \"s\"\nno_pty = true\n\
+        command = \"i=0; while [ ! -f '{DIR}/go' ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; echo kept-line-from-service; sleep 30\"\n";
 
-    #[tokio::test]
-    async fn logs_answer_in_full_while_the_first_startup_applies() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("zaz.toml"), LOGGING_CONFIG).unwrap();
-        let mut fixture = Fixture::at(dir);
-        fixture.host.begin_first_load();
+    /// Hold a reload's stop wait, let the kept service print inside it, and ask `request` until
+    /// `found` accepts the answer. Returns whether it did while the apply was still running.
+    async fn answered_in_full_during_a_stop_wait(
+        request: fn() -> ApiRequest,
+        found: fn(&ApiResponse) -> bool,
+    ) -> bool {
+        let mut fixture = held_fixture(&format!("{CONFIG}\n{TALKER_CONFIG}")).await;
+        let kept = format!("{CONFIG}\n{TALKER_CONFIG}")
+            .replace("{DIR}", &fixture.dir.path().display().to_string());
+        std::fs::write(fixture.dir.path().join("zaz.toml"), kept).unwrap();
+        let _waiter = fixture.reload().await;
         let outcome = fixture.outcomes.recv().await.unwrap();
+        let go = fixture.dir.path().join("go");
 
         let (commands_tx, mut commands) = mpsc::channel(8);
-        let poll = async {
-            for _ in 0..20 {
-                let (_, reply) = probe(
-                    &commands_tx,
-                    Duration::from_millis(100),
-                    ApiRequest::GetLogs {
-                        name: "*".to_string(),
-                        project: None,
-                        lines: None,
-                        offset: None,
-                        limit: None,
-                        search: None,
-                        exclude_silenced: None,
-                    },
-                )
-                .await;
-
-                if let ApiResponse::Logs { lines, .. } = reply {
-                    if lines.iter().any(|l| l.content.contains("hello-from-task")) {
-                        return true;
-                    }
+        let ((), seen) = tokio::join!(fixture.host.finish_run(outcome, &mut commands), async {
+            std::fs::write(&go, "").unwrap();
+            for _ in 0..12 {
+                let (_, reply) = probe(&commands_tx, Duration::from_millis(100), request()).await;
+                if found(&reply) {
+                    return true;
                 }
             }
 
             false
-        };
-        let ((), seen) = tokio::join!(fixture.host.finish_run(outcome, &mut commands), poll);
-
-        assert!(
-            seen,
-            "the task's output should be readable during the apply"
-        );
+        });
 
         fixture.host.shutdown().await.unwrap();
+
+        seen
     }
 
     #[tokio::test]
-    async fn numbered_reads_answer_in_full_while_the_first_startup_applies() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("zaz.toml"), LOGGING_CONFIG).unwrap();
-        let mut fixture = Fixture::at(dir);
-        fixture.host.begin_first_load();
-        let outcome = fixture.outcomes.recv().await.unwrap();
-
-        let (commands_tx, mut commands) = mpsc::channel(8);
-        let poll = async {
-            for _ in 0..20 {
-                let (_, reply) = probe(
-                    &commands_tx,
-                    Duration::from_millis(100),
-                    ApiRequest::GetLogsByNumber {
-                        form: NumberedForm::Follow,
-                        name: "*".to_string(),
-                        after: None,
-                        before: None,
-                        limit: 100,
-                        exclude_silenced: None,
-                    },
-                )
-                .await;
-
-                if let ApiResponse::NumberedLogs {
-                    lines, store_token, ..
-                } = reply
-                {
-                    if lines
-                        .iter()
-                        .any(|l| l.line.content.contains("hello-from-task"))
-                    {
-                        return store_token;
-                    }
-                }
-            }
-
-            None
-        };
-        let ((), token) = tokio::join!(fixture.host.finish_run(outcome, &mut commands), poll);
+    async fn logs_answer_in_full_while_a_reload_waits_for_a_stop() {
+        let seen = answered_in_full_during_a_stop_wait(
+            || ApiRequest::GetLogs {
+                name: "*".to_string(),
+                project: None,
+                lines: None,
+                offset: None,
+                limit: None,
+                search: None,
+                exclude_silenced: None,
+            },
+            |reply| {
+                matches!(reply, ApiResponse::Logs { lines, .. }
+                    if lines.iter().any(|l| l.content.contains("kept-line-from-service")))
+            },
+        )
+        .await;
 
         assert!(
-            token.is_some(),
-            "the task's output should be readable by number during the apply, with a token"
+            seen,
+            "a kept service's line should be readable during the stop wait"
         );
+    }
 
-        fixture.host.shutdown().await.unwrap();
+    #[tokio::test]
+    async fn numbered_reads_answer_in_full_while_a_reload_waits_for_a_stop() {
+        let seen = answered_in_full_during_a_stop_wait(
+            || ApiRequest::GetLogsByNumber {
+                form: NumberedForm::Follow,
+                name: "*".to_string(),
+                after: None,
+                before: None,
+                limit: 100,
+                exclude_silenced: None,
+            },
+            |reply| {
+                matches!(reply, ApiResponse::NumberedLogs { lines, store_token: Some(_), .. }
+                    if lines.iter().any(|l| l.line.content.contains("kept-line-from-service")))
+            },
+        )
+        .await;
+
+        assert!(
+            seen,
+            "a kept service's line should be readable by number during the stop wait"
+        );
     }
 
     #[tokio::test]
