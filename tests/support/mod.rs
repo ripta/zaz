@@ -11,13 +11,13 @@
 #![allow(dead_code)]
 
 use std::ffi::OsStr;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
-use zaz_daemon::{ApiRequest, ApiResponse, LogLine};
+use zaz_daemon::{is_unknown_request_error, ApiRequest, ApiResponse, LogLine};
 
 pub fn zaz_bin() -> &'static str {
     env!("CARGO_BIN_EXE_zaz")
@@ -209,30 +209,78 @@ pub fn get_logs_response(
         limit,
         search: search.map(str::to_string),
     };
+    let payload = serde_json::to_string(&request).expect("serialize ApiRequest");
+    send_raw_lines(socket, &[&payload])
+        .pop()
+        .expect("one response per request")
+}
+
+/// Send raw JSON lines over one connection and return one parsed reply per line.
+///
+/// A line is written only after the previous reply arrived, so a reply is never mistaken for
+/// another line's.
+///
+/// Raw text lets a test send a request type the protocol no longer defines.
+pub fn send_raw_lines(socket: &Path, lines: &[&str]) -> Vec<ApiResponse> {
     let mut stream = UnixStream::connect(socket).expect("connect daemon socket");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("set read timeout");
-    let mut payload = serde_json::to_string(&request).expect("serialize ApiRequest");
-    payload.push('\n');
-    stream
-        .write_all(payload.as_bytes())
-        .expect("write GetLogs request");
-    let mut response = String::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        let n = stream.read(&mut buf).expect("read daemon response");
-        if n == 0 {
-            break;
-        }
-        response.push_str(std::str::from_utf8(&buf[..n]).expect("utf-8 response"));
-        if response.contains('\n') {
-            break;
+    let mut reader = BufReader::new(stream.try_clone().expect("clone daemon stream"));
+    let mut replies = Vec::with_capacity(lines.len());
+    for line in lines {
+        let mut payload = (*line).to_string();
+        payload.push('\n');
+        stream
+            .write_all(payload.as_bytes())
+            .unwrap_or_else(|e| panic!("write request {line}: {e}"));
+        let mut response = String::new();
+        let n = reader
+            .read_line(&mut response)
+            .unwrap_or_else(|e| panic!("read daemon response to {line}: {e}"));
+        assert!(
+            n > 0,
+            "daemon closed the connection before answering {line}"
+        );
+        let trimmed = response.trim_end_matches('\n');
+        replies.push(
+            serde_json::from_str(trimmed)
+                .unwrap_or_else(|e| panic!("parse ApiResponse failed ({e}): {trimmed}")),
+        );
+    }
+    replies
+}
+
+/// Assert that the daemon at `socket` rejects the removed `subscribe` and `subscribe_logs`
+/// request types with an unknown-variant error, and that the same connection then answers
+/// `status`.
+///
+/// The rejection happens when the request line is parsed, before the daemon phase matters. So one
+/// check covers starting, reloading, and `load_error`.
+pub fn assert_subscribe_requests_are_rejected(socket: &Path) {
+    let replies = send_raw_lines(
+        socket,
+        &[
+            r#"{"type":"subscribe"}"#,
+            r#"{"type":"subscribe_logs","name":"d"}"#,
+            r#"{"type":"status"}"#,
+        ],
+    );
+    assert_eq!(replies.len(), 3);
+    for (reply, request_type) in replies.iter().zip(["subscribe", "subscribe_logs"]) {
+        match reply {
+            ApiResponse::Error { message } => assert!(
+                is_unknown_request_error(message, request_type),
+                "`{request_type}` should be an unknown request type: {message}"
+            ),
+            other => panic!("`{request_type}` should be rejected, got {other:?}"),
         }
     }
-    let trimmed = response.trim_end_matches('\n');
-    serde_json::from_str(trimmed)
-        .unwrap_or_else(|e| panic!("parse ApiResponse failed ({e}): {trimmed}"))
+    assert!(
+        matches!(replies[2], ApiResponse::Status { .. }),
+        "the connection should still answer status after a rejected request: {:?}",
+        replies[2]
+    );
 }
 
 pub fn get_logs(

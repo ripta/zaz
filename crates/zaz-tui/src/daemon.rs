@@ -20,11 +20,7 @@ pub enum ClientCommand {
     RestartProcess { group: String, process: String },
     /// Restart all groups.
     RestartAll,
-    /// Subscribe to logs for a process.
-    SubscribeLogs(String),
-    /// Unsubscribe from logs for a process.
-    UnsubscribeLogs(String),
-    /// Request current status (one-shot).
+    /// Request current status.
     RefreshStatus,
     /// Fetch a page of historical logs.
     FetchPage {
@@ -112,8 +108,6 @@ fn command_name(cmd: &ClientCommand) -> &'static str {
         ClientCommand::RestartGroup(_) => "RestartGroup",
         ClientCommand::RestartProcess { .. } => "RestartProcess",
         ClientCommand::RestartAll => "RestartAll",
-        ClientCommand::SubscribeLogs(_) => "SubscribeLogs",
-        ClientCommand::UnsubscribeLogs(_) => "UnsubscribeLogs",
         ClientCommand::RefreshStatus => "Status",
         ClientCommand::FetchPage { .. } => "GetLogs",
     }
@@ -472,11 +466,6 @@ async fn handle_command(
         },
         ClientCommand::RestartAll => ApiRequest::RestartAll,
         ClientCommand::RefreshStatus => ApiRequest::Status,
-        ClientCommand::SubscribeLogs(name) => ApiRequest::SubscribeLogs { name },
-        ClientCommand::UnsubscribeLogs(_) => {
-            // TODO: implement unsubscribe
-            return Ok(());
-        }
         ClientCommand::FetchPage { .. } => unreachable!(),
     };
 

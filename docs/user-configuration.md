@@ -116,15 +116,14 @@ on_group_complete = true
 Controls how the daemon stores the API-visible log stream. Two backends
 are available. `memory` keeps every retained line in a bounded in-process
 buffer and loses history when the daemon exits. `sqlite` keeps the same
-hot buffer for the live TUI and broadcast subscribers, but routes
-historical pagination, search, and total counts through a persistent
-SQLite database so `zaz_logs` and the daemon API return pre-restart
-lines. The query shape (`name`, `offset`, `limit`, `search`) is identical
-across both modes.
+hot buffer for the live TUI, but routes historical pagination, search,
+and total counts through a persistent SQLite database so `zaz_logs` and
+the daemon API return pre-restart lines. The query shape (`name`,
+`offset`, `limit`, `search`) is identical across both modes.
 
 The hot buffer is always present. Under `sqlite`, the hot buffer covers
-the recent tail served by `get(name, limit)` and the broadcast channel
-that drives the TUI; SQLite serves everything else.
+the recent tail served by `get(name, limit)`, which the TUI polls;
+SQLite serves everything else.
 
 | Field | Type | Default | Notes |
 |-------|------|---------|-------|
@@ -215,10 +214,10 @@ that hits a constraint — the failure surfaces as a
 `LogStorageError` through the trait. Query errors reach the API as
 `log query failed: …`; write errors are logged via `tracing::error!`
 from the daemon's drain sites. The daemon does not exit. The hot
-buffer and broadcast subscribers remain authoritative for the live
-path, so the TUI and recent-tail `get(name, limit)` keep working
-while persistence is degraded. Once the underlying issue clears, the
-next batch write or query succeeds with no operator restart needed.
+buffer remains authoritative for the live path, so the TUI and
+recent-tail `get(name, limit)` keep working while persistence is
+degraded. Once the underlying issue clears, the next batch write or
+query succeeds with no operator restart needed.
 
 #### Distinction from debug log files
 

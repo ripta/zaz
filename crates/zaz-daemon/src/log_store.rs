@@ -16,7 +16,7 @@ use crate::log_storage_sqlite::SqliteLogStorage;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 
 /// Default maximum log lines to keep per process.
 const DEFAULT_MAX_LINES_PER_PROCESS: usize = 100_000;
@@ -39,9 +39,6 @@ pub struct LogStore {
     /// Channel sender (cloned for spawned tasks).
     tx: mpsc::Sender<LogLine>,
 
-    /// Broadcast channel for real-time log streaming to subscribers.
-    broadcast_tx: broadcast::Sender<LogLine>,
-
     /// Maximum lines per process.
     max_lines_per_process: usize,
 
@@ -55,11 +52,10 @@ pub struct LogStore {
     #[allow(clippy::type_complexity)]
     verbose_callback: Option<Box<dyn Fn(&LogLine) + Send>>,
 
-    /// Optional persistent SQLite backend. When attached, drained
-    /// batches are also written through to disk and historical queries
-    /// route to SQLite; the hot buffer continues to back broadcast and
-    /// the simple `get(name, limit)` recent-tail path so live UI stays
-    /// responsive even when the disk backend is slow or degraded.
+    /// Optional persistent SQLite backend. When attached, drained batches are also written through
+    /// to disk and historical queries route to SQLite; the hot buffer continues to back the simple
+    /// `get(name, limit)` recent-tail path so the live UI stays responsive even when the disk
+    /// backend is slow or degraded.
     sqlite: Option<Box<SqliteLogStorage>>,
 
     /// Wall-clock instant the persistent retention sweep last ran.
@@ -78,13 +74,11 @@ impl LogStore {
     /// Create a new log store with specified channel capacity.
     pub fn with_capacity(capacity: usize) -> Self {
         let (tx, rx) = mpsc::channel(capacity);
-        let (broadcast_tx, _) = broadcast::channel(256);
 
         Self {
             buffers: HashMap::new(),
             rx,
             tx,
-            broadcast_tx,
             max_lines_per_process: DEFAULT_MAX_LINES_PER_PROCESS,
             memory_limit: Some(DEFAULT_MEMORY_LIMIT),
             estimated_memory: 0,
@@ -127,11 +121,6 @@ impl LogStore {
     /// Get a sender for spawned tasks to submit logs.
     pub fn sender(&self) -> mpsc::Sender<LogLine> {
         self.tx.clone()
-    }
-
-    /// Subscribe to real-time log broadcasts.
-    pub fn subscribe(&self) -> broadcast::Receiver<LogLine> {
-        self.broadcast_tx.subscribe()
     }
 
     /// Drain logs from the channel into the buffer.
@@ -191,7 +180,7 @@ impl LogStore {
         Ok(())
     }
 
-    /// Internal push that handles storage, trimming, and broadcast.
+    /// Internal push that handles storage and trimming.
     fn push_internal(&mut self, log: LogLine) {
         // Verbose callback
         if let Some(ref callback) = self.verbose_callback {
@@ -206,7 +195,7 @@ impl LogStore {
 
         // Store in per-process buffer
         let buffer = self.buffers.entry(log.process.clone()).or_default();
-        buffer.push_back(log.clone());
+        buffer.push_back(log);
 
         // Per-process eviction: trim to max size
         while buffer.len() > self.max_lines_per_process {
@@ -219,9 +208,6 @@ impl LogStore {
 
         // Global memory eviction
         self.maybe_evict_for_memory();
-
-        // Broadcast to subscribers (ignore errors if no subscribers)
-        let _ = self.broadcast_tx.send(log);
     }
 
     /// Estimate the memory size of a log line in bytes.
@@ -386,11 +372,6 @@ impl SharedLogStore {
         self.lock().sender()
     }
 
-    /// Subscribe to real-time log broadcasts.
-    pub fn subscribe(&self) -> broadcast::Receiver<LogLine> {
-        self.lock().subscribe()
-    }
-
     /// Drain logs from the channel into the buffer.
     pub fn drain(&self) -> Result<(), LogStorageError> {
         self.lock().drain()
@@ -406,7 +387,7 @@ impl SharedLogStore {
         self.lock().maybe_enforce_retention_tick(cadence)
     }
 
-    /// Add a log line to storage and broadcast.
+    /// Add a log line to storage.
     pub fn push(&self, log: LogLine) -> Result<(), LogStorageError> {
         self.lock().push(log)
     }
@@ -431,9 +412,9 @@ impl LogStorage for LogStore {
     }
 
     fn push_batch(&mut self, logs: Vec<LogLine>) -> Result<(), LogStorageError> {
-        // Hot buffer is authoritative for broadcast and recent-tail,
-        // so it always lands first. SQLite write failures surface to
-        // the caller without dropping what the live UI already saw.
+        // Hot buffer is authoritative for the live path and recent-tail, so it always lands first.
+        // SQLite write failures surface to the caller without dropping what the live UI already
+        // saw.
         let persisted = logs.clone();
         for log in logs {
             self.push_internal(log);
@@ -451,10 +432,9 @@ impl LogStorage for LogStore {
     }
 
     fn get(&self, name: &str, limit: Option<usize>) -> Result<Vec<LogLine>, LogStorageError> {
-        // Hot buffer is the source for the simple recent-tail path; this
-        // keeps the broadcast snapshot and the immediate post-restart
-        // view aligned with what subscribers just saw. Historical reads
-        // beyond the hot buffer's window go through `query`.
+        // Hot buffer is the source for the simple recent-tail path; this keeps the immediate
+        // post-restart view aligned with what the live UI just saw. Historical reads beyond the
+        // hot buffer's window go through `query`.
         let logs = if name == "*" {
             self.get_all_internal(limit)
         } else {
@@ -832,44 +812,6 @@ mod tests {
         assert_eq!(all[2].timestamp, 150); // task2
     }
 
-    #[tokio::test]
-    async fn test_broadcast_subscriber_receives_logs() {
-        let mut store = LogStore::new();
-        let mut subscriber = store.subscribe();
-
-        // Push a log
-        store
-            .push(make_log("task1", "broadcast test", 100))
-            .unwrap();
-
-        // Subscriber should receive it
-        let received = subscriber.try_recv().unwrap();
-        assert_eq!(received.content, "broadcast test");
-    }
-
-    #[tokio::test]
-    async fn test_channel_logs_broadcast_on_drain() {
-        let mut store = LogStore::new();
-        let sender = store.sender();
-        let mut subscriber = store.subscribe();
-
-        // Send via channel
-        sender
-            .send(make_log("task1", "channel broadcast", 100))
-            .await
-            .unwrap();
-
-        // Not broadcast yet (still in channel)
-        assert!(subscriber.try_recv().is_err());
-
-        // Drain moves to buffer AND broadcasts
-        store.drain().unwrap();
-
-        // Now subscriber should have it
-        let received = subscriber.try_recv().unwrap();
-        assert_eq!(received.content, "channel broadcast");
-    }
-
     #[test]
     fn test_query_pagination() {
         let mut store = LogStore::new();
@@ -1128,8 +1070,7 @@ mod tests {
         store.push(make_log("task1", "two", 200)).unwrap();
         store.push(make_log("task1", "three", 300)).unwrap();
 
-        // Recent-tail path stays in memory; the broadcast snapshot uses
-        // this path, so persisted history shouldn't perturb it.
+        // Recent-tail path stays in memory, so persisted history shouldn't perturb it.
         let logs = store.get("task1", Some(2)).unwrap();
         assert_eq!(logs.len(), 2);
         assert_eq!(logs[0].content, "two");
@@ -1156,22 +1097,23 @@ mod tests {
         assert_eq!(result.logs[4].content, "line 4");
     }
 
-    #[tokio::test]
-    async fn hybrid_broadcast_delivers_every_line() {
+    #[test]
+    fn hybrid_push_keeps_every_line_in_the_hot_buffer() {
         let mut store = hybrid_store();
-        let mut subscriber = store.subscribe();
 
         store.push(make_log("task1", "alpha", 100)).unwrap();
         store.push(make_log("task1", "beta", 200)).unwrap();
         store.push(make_log("task1", "gamma", 300)).unwrap();
 
-        // Broadcast lands inside push_internal before the SQLite write,
-        // so subscribers see every line regardless of what SQLite does.
-        let mut received = Vec::new();
-        while let Ok(line) = subscriber.try_recv() {
-            received.push(line.content);
-        }
-        assert_eq!(received, vec!["alpha", "beta", "gamma"]);
+        // The hot buffer fills inside push_internal before the SQLite write, so the live path sees
+        // every line in order.
+        let contents: Vec<String> = store
+            .get("task1", None)
+            .unwrap()
+            .into_iter()
+            .map(|line| line.content)
+            .collect();
+        assert_eq!(contents, vec!["alpha", "beta", "gamma"]);
     }
 
     #[tokio::test]
@@ -1262,9 +1204,8 @@ mod tests {
             max_lines_per_process: 3,
         });
 
-        // Ten rows into the same process; the after-batch retention sweep
-        // should trim the persisted side back to the policy limit while
-        // the broadcast and hot-buffer paths still see everything.
+        // Ten rows into the same process; the after-batch retention sweep should trim the persisted
+        // side back to the policy limit while the hot-buffer path still sees everything.
         let batch: Vec<LogLine> = (0..10)
             .map(|i| make_log("task1", &format!("l{i}"), i as u64))
             .collect();
@@ -1396,13 +1337,11 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_sqlite_write_failure_does_not_drop_broadcast() {
+    fn hybrid_sqlite_write_failure_does_not_drop_hot_buffer_line() {
         let mut store = hybrid_store();
-        let mut subscriber = store.subscribe();
 
-        // Install a trigger that aborts inserts whose content matches the
-        // sentinel, so the next push_batch hits a SQLite write error
-        // while the hot-buffer + broadcast path has already succeeded.
+        // Install a trigger that aborts inserts whose content matches the sentinel, so the next
+        // push_batch hits a SQLite write error while the hot-buffer path has already succeeded.
         let sentinel = "__POISON__";
         let install_sql = format!(
             "CREATE TRIGGER abort_on_poison
@@ -1428,9 +1367,6 @@ mod tests {
             other => panic!("expected Write, got {other:?}"),
         }
 
-        // Broadcast subscriber saw the line.
-        let delivered = subscriber.try_recv().expect("broadcast delivered");
-        assert_eq!(delivered.content, sentinel);
         // Hot buffer kept the line so live UI does not silently drop it
         // even though SQLite refused to persist it.
         let mem = store.get("task1", None).unwrap();
@@ -1439,9 +1375,9 @@ mod tests {
     }
 
     // =========================================================================
-    // Degraded-mode contract: SQLite errors surface through the trait while
-    // the hot buffer and broadcast keep the live path alive, and subsequent
-    // operations resume durable storage once the underlying issue clears.
+    // Degraded-mode contract: SQLite errors surface through the trait while the hot buffer keeps
+    // the live path alive, and subsequent operations resume durable storage once the underlying
+    // issue clears.
     //
     // ZAZ-012 milestone 6 pinned the contract via these three scenarios:
     // (1) write failure mid-batch, (2) query failure, (3) lock timeout
@@ -1451,7 +1387,6 @@ mod tests {
     #[test]
     fn degraded_mode_write_failure_mid_batch_keeps_live_path_alive_and_recovers() {
         let mut store = hybrid_store();
-        let mut subscriber = store.subscribe();
 
         // Seed two persisted rows so the rollback assertion has a positive
         // pre-existing set to compare against.
@@ -1491,18 +1426,9 @@ mod tests {
             other => panic!("expected Write, got {other:?}"),
         }
 
-        // Live path survives: broadcast received every batch line because
-        // push_internal landed them before the SQLite transaction ran.
-        let mut delivered = Vec::new();
-        while let Ok(line) = subscriber.try_recv() {
-            delivered.push(line.content);
-        }
-        assert_eq!(
-            delivered,
-            vec!["seed-a", "seed-b", "batch-1", sentinel, "batch-3"],
-        );
-
-        // Hot buffer holds the full sequence including the poisoned line.
+        // Live path survives: push_internal landed every batch line in the hot buffer before the
+        // SQLite transaction ran. The hot buffer holds the full sequence including the poisoned
+        // line.
         let mem = store.get("task1", None).unwrap();
         let mem_contents: Vec<&str> = mem.iter().map(|l| l.content.as_str()).collect();
         assert_eq!(
@@ -1551,7 +1477,6 @@ mod tests {
     #[test]
     fn degraded_mode_query_failure_keeps_hot_buffer_get_serving() {
         let mut store = hybrid_store();
-        let mut subscriber = store.subscribe();
 
         store.push(make_log("task1", "alpha", 100)).unwrap();
         store.push(make_log("task1", "beta", 200)).unwrap();
@@ -1612,11 +1537,10 @@ mod tests {
             .push(make_log("task1", "gamma", 300))
             .expect("post-recovery push persists");
 
-        let mut delivered = Vec::new();
-        while let Ok(line) = subscriber.try_recv() {
-            delivered.push(line.content);
-        }
-        assert_eq!(delivered, vec!["alpha", "beta", "gamma"]);
+        // The hot buffer served the whole sequence through the outage and the recovery.
+        let mem = store.get("task1", None).unwrap();
+        let mem_contents: Vec<&str> = mem.iter().map(|l| l.content.as_str()).collect();
+        assert_eq!(mem_contents, vec!["alpha", "beta", "gamma"]);
 
         // Persisted set only contains the post-recovery row; the dropped
         // rows are gone, but the query surface works again.
@@ -1641,7 +1565,6 @@ mod tests {
             .busy_timeout(std::time::Duration::from_millis(50))
             .expect("shorten busy timeout");
         let mut store = LogStore::new().with_sqlite(sqlite);
-        let mut subscriber = store.subscribe();
 
         store
             .push(make_log("task1", "before", 100))
@@ -1687,12 +1610,6 @@ mod tests {
             }
             other => panic!("expected Write, got {other:?}"),
         }
-
-        let mut delivered = Vec::new();
-        while let Ok(line) = subscriber.try_recv() {
-            delivered.push(line.content);
-        }
-        assert_eq!(delivered, vec!["before", "during"]);
 
         let mem = store.get("task1", None).unwrap();
         let mem_contents: Vec<&str> = mem.iter().map(|l| l.content.as_str()).collect();

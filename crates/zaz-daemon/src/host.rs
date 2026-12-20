@@ -597,11 +597,9 @@ impl DaemonHost {
         let response = match request {
             ApiRequest::ReloadConfig => return self.request_reload(response_tx),
             ApiRequest::Shutdown => self.begin_shutdown(snapshot.stop_budget),
-            ApiRequest::Status | ApiRequest::ListGroups | ApiRequest::Subscribe => {
-                ApiResponse::Status {
-                    state: snapshot.state.clone(),
-                }
-            }
+            ApiRequest::Status | ApiRequest::ListGroups => ApiResponse::Status {
+                state: snapshot.state.clone(),
+            },
             ApiRequest::RestartGroup { .. }
             | ApiRequest::RestartProcess { .. }
             | ApiRequest::RestartAll => ApiResponse::error(
@@ -610,7 +608,7 @@ impl DaemonHost {
             ApiRequest::GetEnv { .. } => ApiResponse::Env {
                 report: snapshot.env.clone(),
             },
-            request @ (ApiRequest::GetLogs { .. } | ApiRequest::SubscribeLogs { .. }) => {
+            request @ ApiRequest::GetLogs { .. } => {
                 if let Err(e) = logs.drain() {
                     tracing::error!(error = %e, "log drain error");
                 }
@@ -712,25 +710,21 @@ fn answer_unloaded(
     started_at: EpochMillis,
 ) -> ApiResponse {
     match request {
-        ApiRequest::Status | ApiRequest::ListGroups | ApiRequest::Subscribe => {
-            ApiResponse::Status {
-                state: DaemonState {
-                    status: DaemonStatus::Starting,
-                    load_error: error.cloned(),
-                    daemon_started_at: Some(started_at),
-                    ..Default::default()
-                },
-            }
-        }
-        ApiRequest::GetLogs { name, .. } | ApiRequest::SubscribeLogs { name } => {
-            ApiResponse::Logs {
-                name,
-                lines: Vec::new(),
-                total_count: None,
-                has_more: None,
-                offset: None,
-            }
-        }
+        ApiRequest::Status | ApiRequest::ListGroups => ApiResponse::Status {
+            state: DaemonState {
+                status: DaemonStatus::Starting,
+                load_error: error.cloned(),
+                daemon_started_at: Some(started_at),
+                ..Default::default()
+            },
+        },
+        ApiRequest::GetLogs { name, .. } => ApiResponse::Logs {
+            name,
+            lines: Vec::new(),
+            total_count: None,
+            has_more: None,
+            offset: None,
+        },
         ApiRequest::GetEnv { .. } => ApiResponse::Env {
             report: EnvReport {
                 status: DaemonStatus::Starting,
@@ -957,16 +951,6 @@ mod tests {
             })
             .await;
         assert!(matches!(logs, ApiResponse::Logs { ref lines, .. } if lines.is_empty()));
-
-        let subscribe_logs = fixture
-            .request(ApiRequest::SubscribeLogs {
-                name: "*".to_string(),
-            })
-            .await;
-        assert!(matches!(subscribe_logs, ApiResponse::Logs { .. }));
-
-        let subscribe = fixture.request(ApiRequest::Subscribe).await;
-        assert!(matches!(subscribe, ApiResponse::Status { .. }));
 
         let ApiResponse::Env { report } =
             fixture.request(ApiRequest::GetEnv { project: None }).await

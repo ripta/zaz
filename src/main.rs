@@ -2418,8 +2418,10 @@ mod tests {
 
     #[test]
     fn handle_daemon_response_unexpected_uses_verb_returned_unexpected_template() {
-        let result =
-            handle_daemon_response(ApiResponse::EndOfStream, "reload", "Configuration reloaded");
+        let identity = ApiResponse::Identity {
+            config_path: "/tmp/zaz.toml".into(),
+        };
+        let result = handle_daemon_response(identity, "reload", "Configuration reloaded");
         let err = result.expect_err("unexpected arm should bail");
         assert_eq!(err.to_string(), "reload returned unexpected response");
     }

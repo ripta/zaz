@@ -667,9 +667,7 @@ impl Supervisor {
     /// names. A reload is not handled here, since it runs off the supervisor loop.
     async fn handle_request(&self, request: ApiRequest) -> (ApiResponse, bool) {
         match request {
-            ApiRequest::Status | ApiRequest::ListGroups | ApiRequest::Subscribe => {
-                (self.aggregate_status().await, false)
-            }
+            ApiRequest::Status | ApiRequest::ListGroups => (self.aggregate_status().await, false),
             ApiRequest::Shutdown => (
                 ApiResponse::ok_with_message("shutting down workspace"),
                 true,
@@ -707,7 +705,7 @@ impl Supervisor {
                 false,
             ),
             ApiRequest::GetEnv { project } => (self.route_env(project).await, false),
-            ApiRequest::SubscribeLogs { .. } | ApiRequest::Identify => (
+            ApiRequest::Identify => (
                 ApiResponse::error("not supported in workspace mode yet"),
                 false,
             ),
@@ -1641,12 +1639,10 @@ mod tests {
         let mut sup = test_supervisor();
         sup.booting = true;
 
-        for request in [ApiRequest::Status, ApiRequest::Subscribe] {
-            let (response, _) = sup.handle_request(request).await;
-            match response {
-                ApiResponse::Status { state } => assert_eq!(state.status, DaemonStatus::Starting),
-                other => panic!("expected Status response, got {:?}", other),
-            }
+        let (response, _) = sup.handle_request(ApiRequest::Status).await;
+        match response {
+            ApiResponse::Status { state } => assert_eq!(state.status, DaemonStatus::Starting),
+            other => panic!("expected Status response, got {:?}", other),
         }
     }
 

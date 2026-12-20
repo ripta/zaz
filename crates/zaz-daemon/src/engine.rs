@@ -20,7 +20,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 use zaz_config::{Config, Group, LogStorageBackend};
 use zaz_process::{
     CancelHandle, CommandOutput, Executor, ExpiredDeadline, GroupRegistry, HookRun, KillAction,
@@ -1165,9 +1165,6 @@ pub struct Engine {
     /// Topologically sorted group names for dependency ordering.
     execution_order: Vec<String>,
 
-    /// Broadcast channel for status updates (for streaming subscribers).
-    status_tx: broadcast::Sender<ApiResponse>,
-
     /// Log storage with channel-based ingestion from spawned tasks.
     log_store: crate::log_store::SharedLogStore,
 
@@ -1327,7 +1324,7 @@ struct ManagedGroup {
     pending_ready: Option<PendingReady>,
 }
 
-/// Answer a `GetLogs` or `SubscribeLogs` request from a log store.
+/// Answer a `GetLogs` request from a log store.
 ///
 /// The engine and the daemon host share this, so logs read the same whether or not the engine is
 /// busy applying a config. The caller drains the store first when it needs fresh lines.
@@ -1390,17 +1387,6 @@ pub(crate) fn answer_log_request(
                 }
             }
         }
-        // The caller streams from `subscribe_logs`. This returns the lines so far.
-        ApiRequest::SubscribeLogs { name } => match store.get(&name, Some(100)) {
-            Ok(logs) => ApiResponse::Logs {
-                name,
-                lines: logs,
-                total_count: None,
-                has_more: None,
-                offset: None,
-            },
-            Err(e) => ApiResponse::error(format!("log query failed: {}", e)),
-        },
         _ => ApiResponse::error("not a log request"),
     }
 }
@@ -1563,9 +1549,6 @@ impl Engine {
             ..Default::default()
         };
 
-        // Create broadcast channel for status updates (capacity 16)
-        let (status_tx, _) = broadcast::channel(16);
-
         // Create log store with user config settings
         let log_store = {
             let mut store = crate::log_store::LogStore::new()
@@ -1617,7 +1600,6 @@ impl Engine {
             groups,
             state,
             execution_order,
-            status_tx,
             log_store,
             running_tasks: std::collections::HashSet::new(),
             task_groups: GroupRegistry::new(),
@@ -1741,16 +1723,6 @@ impl Engine {
         }
     }
 
-    /// Subscribe to status updates.
-    pub fn subscribe(&self) -> broadcast::Receiver<ApiResponse> {
-        self.status_tx.subscribe()
-    }
-
-    /// Subscribe to log stream.
-    pub fn subscribe_logs(&self) -> broadcast::Receiver<LogLine> {
-        self.log_store.subscribe()
-    }
-
     /// A handle to the log store that outlives a borrow of the engine.
     pub(crate) fn log_handle(&self) -> crate::log_store::SharedLogStore {
         self.log_store.clone()
@@ -1761,7 +1733,7 @@ impl Engine {
         self.log_store.sender()
     }
 
-    /// Add a log line to storage and broadcast.
+    /// Add a log line to storage.
     pub fn push_log(&mut self, log: LogLine) -> Result<(), DaemonError> {
         self.log_store.push(log)?;
         Ok(())
@@ -1841,7 +1813,7 @@ impl Engine {
                             if let Some(ref g) = group {
                                 log_line = log_line.with_group(g.clone());
                             }
-                            // Send to engine for storage and broadcast
+                            // Send to engine for storage
                             if log_tx.blocking_send(log_line).is_err() {
                                 // Channel closed, engine is shutting down
                                 break;
@@ -3228,7 +3200,7 @@ impl Engine {
     /// 2. Stops services in removed/modified groups
     /// 3. Updates group configurations
     /// 4. Starts services in new/modified groups
-    /// 5. Broadcasts reload status
+    /// 5. Records the reload result in the log and the status
     pub(crate) async fn apply_prepared(&mut self, prepared: Prepared) -> ReloadResult {
         self.apply_with(prepared, ApplyTrigger::Reload).await
     }
@@ -3412,7 +3384,7 @@ impl Engine {
         };
         self.execute_groups(&reload_targets, &trigger_ctx).await;
 
-        // 5. Broadcast reload complete
+        // 5. Record reload complete
         if let Err(e) = self.push_log(LogLine::daemon("zaz", message)) {
             tracing::error!(error = %e, "failed to record reload-complete log line");
         }
@@ -3673,9 +3645,6 @@ impl Engine {
     }
 
     /// Handle an API request and return a response.
-    ///
-    /// For Subscribe/SubscribeLogs requests, returns Ok to acknowledge,
-    /// then the caller should use `subscribe()` to get the broadcast receiver.
     pub async fn handle_request(&mut self, request: crate::ApiRequest) -> crate::ApiResponse {
         use crate::{ApiRequest, ApiResponse};
 
@@ -3686,16 +3655,7 @@ impl Engine {
                     state: self.state.clone(),
                 }
             }
-            ApiRequest::Subscribe => {
-                // Caller should use engine.subscribe() to get broadcast receiver
-                self.update_state();
-                ApiResponse::Status {
-                    state: self.state.clone(),
-                }
-            }
-            request @ (ApiRequest::GetLogs { .. } | ApiRequest::SubscribeLogs { .. }) => {
-                answer_log_request(&self.log_store, request)
-            }
+            request @ ApiRequest::GetLogs { .. } => answer_log_request(&self.log_store, request),
             ApiRequest::RestartGroup { name, .. } => match self.restart_group(&name).await {
                 Ok(()) => {
                     ApiResponse::ok_with_message(format!("restart initiated for group '{}'", name))
@@ -4236,18 +4196,13 @@ impl Engine {
         Ok(())
     }
 
-    /// Update the internal state from group states and broadcast to subscribers.
+    /// Update the internal state from group states.
     fn update_state(&mut self) {
         self.state.groups = self
             .groups
             .iter()
             .map(|(k, v)| (k.clone(), v.state.clone()))
             .collect();
-
-        // Broadcast status update to subscribers (ignore send errors - no subscribers)
-        let _ = self.status_tx.send(ApiResponse::StatusUpdate {
-            state: self.state.clone(),
-        });
     }
 }
 
