@@ -30,6 +30,29 @@ impl Standing {
     }
 }
 
+/// The groups an apply is stopping, which no cascade may reach until the commit.
+///
+/// It is a parameter of every route a poll can cascade through, never a mode of the engine, so
+/// each route chooses what to do with a group in it. A group's standing says how it reads to its
+/// dependents. This set says what may be done to the group itself.
+#[derive(Debug, Clone, Copy)]
+pub struct Stopping<'a>(&'a [String]);
+
+impl<'a> Stopping<'a> {
+    /// No group is being stopped.
+    pub const NONE: Stopping<'static> = Stopping(&[]);
+
+    /// The groups an apply is stopping.
+    pub fn new(groups: &'a [String]) -> Self {
+        Self(groups)
+    }
+
+    /// Whether an apply is stopping `group`.
+    pub fn contains(&self, group: &str) -> bool {
+        self.0.iter().any(|name| name == group)
+    }
+}
+
 /// What a group about to start must do, given the standing of its dependencies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Gate {
@@ -190,14 +213,22 @@ impl DependencyResolver {
     /// `standing` must already read `group` as blocked. A waiting dependent is skipped once none
     /// of its dependencies is unresolved, and a group skipped here counts as blocked for the
     /// groups behind it.
-    pub fn skip_walk(&self, group: &str, standing: &impl Fn(&str) -> Standing) -> Vec<String> {
+    ///
+    /// A group in `stopping` is neither skipped nor walked through, so the groups behind it keep
+    /// waiting for the group the apply rebuilds.
+    pub fn skip_walk(
+        &self,
+        group: &str,
+        standing: &impl Fn(&str) -> Standing,
+        stopping: Stopping<'_>,
+    ) -> Vec<String> {
         let mut skipped: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut pending = vec![group.to_string()];
 
         while let Some(current) = pending.pop() {
             for dependent in self.get_dependents(&current) {
-                if seen.contains(&dependent) {
+                if seen.contains(&dependent) || stopping.contains(&dependent) {
                     continue;
                 }
 
@@ -385,7 +416,10 @@ mod tests {
             ("c", Standing::Waiting),
         ]);
 
-        assert_eq!(resolver.skip_walk("a", &standing), names(&["b", "c"]));
+        assert_eq!(
+            resolver.skip_walk("a", &standing, Stopping::NONE),
+            names(&["b", "c"])
+        );
     }
 
     #[test]
@@ -398,7 +432,7 @@ mod tests {
             ("d", Standing::Waiting),
         ]);
 
-        let mut skipped = resolver.skip_walk("a", &standing);
+        let mut skipped = resolver.skip_walk("a", &standing, Stopping::NONE);
         skipped.sort();
 
         assert_eq!(skipped, names(&["b", "c", "d"]));
@@ -414,7 +448,9 @@ mod tests {
             ("c", Standing::Waiting),
         ]);
 
-        assert!(resolver.skip_walk("a", &standing).is_empty());
+        assert!(resolver
+            .skip_walk("a", &standing, Stopping::NONE)
+            .is_empty());
     }
 
     #[test]
@@ -426,6 +462,26 @@ mod tests {
             ("c", Standing::Waiting),
         ]);
 
-        assert!(resolver.skip_walk("a", &standing).is_empty());
+        assert!(resolver
+            .skip_walk("a", &standing, Stopping::NONE)
+            .is_empty());
+    }
+
+    /// A stopping group is neither skipped nor walked through, even when the view reads it as
+    /// waiting. Catches a walk that marks `s` or carries on to `c` behind it.
+    #[test]
+    fn skip_walk_does_not_mark_or_cross_a_stopping_group() {
+        let resolver = resolver(&[("a", &[]), ("s", &["a"]), ("c", &["s"]), ("d", &["a"])]);
+        let standing = view(&[
+            ("a", Standing::Blocked),
+            ("s", Standing::Waiting),
+            ("c", Standing::Waiting),
+            ("d", Standing::Waiting),
+        ]);
+        let names_stopping = names(&["s"]);
+
+        let skipped = resolver.skip_walk("a", &standing, Stopping::new(&names_stopping));
+
+        assert_eq!(skipped, names(&["d"]));
     }
 }

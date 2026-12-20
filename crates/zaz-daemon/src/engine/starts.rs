@@ -140,6 +140,24 @@ pub(super) fn group_holds(group: &ManagedGroup) -> bool {
     checked_crash && !group.reached_ready && !failed
 }
 
+/// Whether a group was released to start and has begun nothing.
+///
+/// It holds a queued start and no pending start. No task of it has run, none runs now, and no
+/// service of it ever spawned. Such a group can go back to waiting and lose no work.
+pub(super) fn released_but_unbegun(group: &ManagedGroup) -> bool {
+    let nothing_ran = group
+        .state
+        .services
+        .iter()
+        .chain(group.state.tasks.iter())
+        .all(|process| process.last_started_at.is_none());
+
+    !group.reached_ready
+        && group.queued_start.is_some()
+        && group.pending_starts.iter().all(Option::is_none)
+        && nothing_ran
+}
+
 /// The state change an exit makes, and the log line that reports it.
 ///
 /// The exit becomes a pending start in the same step that sees it, so nothing that follows can
@@ -642,13 +660,28 @@ impl Engine {
     /// Groups go in execution order until nothing moves, so a start chained behind another group's
     /// spawns in the same call. It takes the time as an argument, so a test drives delays without
     /// sleeping.
+    #[cfg(test)]
     pub(crate) fn advance_starts(&mut self, now: Instant) {
+        self.advance_starts_outside(now, Stopping::NONE);
+    }
+
+    /// [`Engine::advance_starts`] for every group a poll may touch.
+    ///
+    /// A start of a group in `stopping` stays pending. The apply that is stopping the group
+    /// cancels it, and a start spawned now would run beside the service being stopped. A start of
+    /// a held group stays pending too, and neither begins its cleanup hook nor spawns. A hook
+    /// already running is left to finish.
+    pub(super) fn advance_starts_outside(&mut self, now: Instant, stopping: Stopping<'_>) {
         const MAX_PASSES: usize = 64;
 
         for _ in 0..MAX_PASSES {
             let mut moved = false;
 
             for group_name in self.execution_order.clone() {
+                if self.held_by(&group_name, stopping) {
+                    continue;
+                }
+
                 moved |= self.advance_group(&group_name, now);
             }
 
@@ -1095,24 +1128,29 @@ impl Engine {
 
         while self.cleanups_running(only) {
             if Instant::now() >= settle_by {
-                for (group_name, group) in &self.groups {
-                    if only.is_some_and(|names| !names.contains(group_name)) {
-                        continue;
-                    }
-
-                    for service in group.services.iter().filter(|s| s.cleanup_running()) {
-                        tracing::warn!(
-                            service = %service.name(),
-                            group = %group_name,
-                            "cleanup command outlived its kill and is left running"
-                        );
-                    }
-                }
+                self.warn_cleanups_left(only);
 
                 return;
             }
 
             tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    /// Report each cleanup hook of the groups that is still running past its kill.
+    pub(super) fn warn_cleanups_left(&self, only: Option<&[String]>) {
+        for (group_name, group) in &self.groups {
+            if only.is_some_and(|names| !names.contains(group_name)) {
+                continue;
+            }
+
+            for service in group.services.iter().filter(|s| s.cleanup_running()) {
+                tracing::warn!(
+                    service = %service.name(),
+                    group = %group_name,
+                    "cleanup command outlived its kill and is left running"
+                );
+            }
         }
     }
 
@@ -1126,6 +1164,7 @@ impl Engine {
         group_name: &str,
         phase: LifecyclePhase,
         cascade: bool,
+        stopping: Stopping<'_>,
     ) {
         let Some(group) = self.groups.get_mut(group_name) else {
             return;
@@ -1149,11 +1188,13 @@ impl Engine {
 
         if failed {
             group.pending_ready = Some(PendingReady { phase, cascade });
-            self.settle_group_readiness(group_name, false).await;
+            self.settle_group_readiness(group_name, false, stopping)
+                .await;
 
             return;
         }
 
-        self.finish_ready(group_name, phase, cascade).await;
+        self.finish_ready(group_name, phase, cascade, stopping)
+            .await;
     }
 }

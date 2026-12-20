@@ -301,8 +301,16 @@ ones are gone. So a reload can take as long as its slowest stop:
 kill. The daemon answers status and log requests meanwhile, and refuses a
 restart as `daemon_busy`. Status shows the reload's progress as it goes. A
 service being stopped reads as running until it exits. After that it shows no
-pid and the time it finished. The reload does not poll the services of the
-other groups during the wait. An exit there is noticed once the reload returns.
+pid and the time it finished.
+
+The reload keeps checking the groups it leaves alone. An exit there is
+recorded within a poll interval, and a crashed service restarts when its
+backoff falls due. A group whose checks pass reaches `Ready` and starts the
+groups waiting on it. A group that depends on one being stopped does not start
+during the wait. A group that has not begun waits for the rebuilt group to be
+`Ready`. A group that has begun a task or a delayed start finishes it after the
+reload commits. A group that already started a service carries on, and a crash
+there restarts as usual. A file change is acted on once the reload returns.
 
 The reply comes once the stops are done. It does not wait for a service's
 `delay` or `cleanup_command`. A rebuilt group reads `Running`, and a service
@@ -372,12 +380,11 @@ overlap. A check slower than its own interval simply runs back to back.
 least once, so a timeout too short to contain a poll tick, zero included,
 means run the check and give up rather than give up without running it.
 
-The daemon can go a while without running checks, such as during a config
-reload that waits on a slow stop. A check that fell due inside the window
-and did not run then still runs once before the window closes. So a service
-that became ready during the pause is not marked `Failed`. A service that
-became ready only after its `ready_timeout`, but before that late check, is
-treated as ready too.
+The daemon can go a while without running checks. A check that fell due
+inside the window and did not run then still runs once before the window
+closes. So a service that became ready during the pause is not marked
+`Failed`. A service that became ready only after its `ready_timeout`, but
+before that late check, is treated as ready too.
 
 A service reads `Starting` while its window is open. A zero exit promotes it
 to `Running`. A window that closes without one marks it `Failed` and leaves
