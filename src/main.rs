@@ -7,7 +7,7 @@ use std::fmt;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use zaz::cli::{Cli, Commands};
 use zaz_config::{load_user_config, ConfigError, TuiStylePreference, UserConfig};
 use zaz_daemon::{
@@ -1094,7 +1094,7 @@ async fn run_daemon(
     config_path: &Path,
     socket_path: &Path,
     quiet: bool,
-    mut lifeline: Lifeline,
+    lifeline: Lifeline,
 ) -> Result<()> {
     // Check if a daemon is already running by trying to connect and send a request
     let check_timeout = Duration::from_secs(1);
@@ -1136,8 +1136,8 @@ async fn run_daemon(
     );
 
     // Installed before anything is spawned, so a signal during the first load is held until the
-    // loop below reads it.
-    let mut signals = ShutdownSignals::install()?;
+    // forwarder below reads it.
+    let signals = ShutdownSignals::install()?;
 
     // The daemon binds knowing only its config path. The config loads and evaluates off the loop,
     // so launchers get a `Starting` reply however long that takes, and a config that fails to load
@@ -1145,6 +1145,14 @@ async fn run_daemon(
     let (mut host, mut outcomes) = DaemonHost::new(config_path, !quiet)?;
     let (command_tx, mut command_rx) = mpsc::channel::<EngineCommand>(32);
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
+    let (triggered_tx, mut triggered_rx) = mpsc::channel::<()>(1);
+
+    let triggers = tokio::spawn(forward_shutdown_triggers(
+        signals,
+        lifeline,
+        command_tx.clone(),
+        triggered_tx,
+    ));
 
     // Start API server
     let server = Server::bind(socket_path, command_tx, shutdown_tx).await?;
@@ -1167,15 +1175,8 @@ async fn run_daemon(
     tracing::info!("watching for file changes...");
     loop {
         tokio::select! {
-            signal = signals.recv() => {
-                tracing::info!(%signal, "shutting down: received a signal");
-                break;
-            }
-
-            _ = lifeline.closed() => {
-                tracing::warn!("shutting down: the supervisor that launched this daemon is gone");
-                break;
-            }
+            // A signal or the loss of the supervisor, once the host has answered its shutdown
+            _ = triggered_rx.recv() => break,
 
             // Handle API commands
             Some(cmd) = command_rx.recv() => {
@@ -1203,11 +1204,47 @@ async fn run_daemon(
 
     // Cleanup
     server_handle.abort();
+    triggers.abort();
     host.shutdown().await?;
 
     tracing::info!("shutdown complete");
 
     Ok(())
+}
+
+/// Turn the first shutdown signal, or the loss of the supervisor, into a shutdown request.
+///
+/// The request goes through the host's command channel, so a start or reload that is applying
+/// answers it the way it answers a socket `Shutdown`, and stops waiting. The main loop may be
+/// awaiting that apply, so it cannot watch the signals itself.
+///
+/// `triggered` fires only once the host has answered the request. The main loop then breaks with
+/// the host already shutting down, whether it was idle or applying.
+async fn forward_shutdown_triggers(
+    mut signals: ShutdownSignals,
+    mut lifeline: Lifeline,
+    commands: mpsc::Sender<EngineCommand>,
+    triggered: mpsc::Sender<()>,
+) {
+    tokio::select! {
+        signal = signals.recv() => {
+            tracing::info!(%signal, "shutting down: received a signal");
+        }
+        _ = lifeline.closed() => {
+            tracing::warn!("shutting down: the supervisor that launched this daemon is gone");
+        }
+    }
+
+    let (response_tx, response_rx) = oneshot::channel();
+    let request = EngineCommand {
+        request: ApiRequest::Shutdown,
+        response_tx,
+    };
+    if commands.send(request).await.is_ok() {
+        let _ = response_rx.await;
+    }
+
+    let _ = triggered.send(()).await;
 }
 
 async fn start_daemon_command(

@@ -203,6 +203,123 @@ fn daemon_stops_its_services_on_sighup() {
     assert_daemon_shuts_down_on("HUP");
 }
 
+/// Two groups. The second one's service ignores SIGTERM, so a reload that removes the group waits
+/// out its whole stop timeout.
+const STUBBORN_CONFIG: &str = r#"
+[[group]]
+name = "keep"
+patterns = ["*.never-matches"]
+
+[[group.service]]
+name = "kept"
+command = "echo $$ > '{dir}/kept.pid'; exec sleep 600"
+no_pty = true
+
+[[group]]
+name = "stubborn"
+patterns = ["*.never-matches"]
+
+[[group.service]]
+name = "stubborn"
+command = "trap '' TERM; echo $$ > '{dir}/stubborn.pid'; while true; do sleep 1; done"
+no_pty = true
+stop_timeout = "30s"
+"#;
+
+const KEPT_ONLY_CONFIG: &str = r#"
+[[group]]
+name = "keep"
+patterns = ["*.never-matches"]
+
+[[group.service]]
+name = "kept"
+command = "echo $$ > '{dir}/kept.pid'; exec sleep 600"
+no_pty = true
+"#;
+
+/// What tells the daemon to shut down.
+enum Trigger {
+    Sigterm,
+    LostSupervisor,
+}
+
+/// Shut the daemon down while a reload waits on a stop, and check that it acts at once.
+///
+/// Catches a main loop that awaits the reload's apply inside one of its arms, so a signal or the
+/// loss of the supervisor is not seen until the stop timeout ends the wait.
+fn assert_shutdown_interrupts_a_reload(trigger: Trigger) {
+    let project = Project::new(STUBBORN_CONFIG);
+    let log = project.path().join("zaz.log");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+        .unwrap();
+
+    let mut daemon = project
+        .command(&["daemon", "--quiet", "--exit-when-stdin-closes"])
+        .stdin(Stdio::piped())
+        .stdout(file.try_clone().unwrap())
+        .stderr(file)
+        .spawn()
+        .expect("spawn zaz");
+    let _reap_daemon = Reap(daemon.id().to_string());
+    let kept = wait_for_pid(&project.path().join("kept.pid"));
+    let _reap_kept = Reap(kept.clone());
+    let stubborn = wait_for_pid(&project.path().join("stubborn.pid"));
+    let _reap_stubborn = Reap(stubborn.clone());
+
+    let config = KEPT_ONLY_CONFIG.replace("{dir}", &project.path().display().to_string());
+    std::fs::write(project.path().join("zaz.toml"), config).unwrap();
+    let reload = project
+        .command(&["reload"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn zaz reload");
+
+    wait_for_log(&log, "stopping service name=stubborn");
+
+    let needle = match trigger {
+        Trigger::Sigterm => {
+            signal(&daemon.id().to_string(), "TERM");
+            "shutting down: received a signal"
+        }
+        Trigger::LostSupervisor => {
+            drop(daemon.stdin.take());
+            "shutting down: the supervisor that launched this daemon is gone"
+        }
+    };
+    wait_for_log(&log, needle);
+
+    let reply = reload.wait_with_output().unwrap();
+    let reply = format!(
+        "{}{}",
+        String::from_utf8_lossy(&reply.stdout),
+        String::from_utf8_lossy(&reply.stderr)
+    );
+    assert!(
+        reply.contains("shutting down"),
+        "the reload was not told the daemon is shutting down: {reply}"
+    );
+
+    signal(&stubborn, "KILL");
+    let status = wait_exit(daemon, Duration::from_secs(20));
+
+    assert_eq!(status.code(), Some(0), "the daemon did not exit cleanly");
+    assert!(!is_alive(&kept), "service {kept} was left running");
+}
+
+#[test]
+fn sigterm_interrupts_a_reload_waiting_on_a_stop() {
+    assert_shutdown_interrupts_a_reload(Trigger::Sigterm);
+}
+
+#[test]
+fn a_lost_supervisor_interrupts_a_reload_waiting_on_a_stop() {
+    assert_shutdown_interrupts_a_reload(Trigger::LostSupervisor);
+}
+
 const TASK_CONFIG: &str = r#"
 [[group]]
 name = "app"
