@@ -1278,6 +1278,14 @@ impl Service {
         matches!(child.try_wait(), Ok(None))
     }
 
+    /// Whether this service has ever spawned a process, running now or not.
+    ///
+    /// A service whose process has exited may still have left something running, such as a
+    /// container, so this answers "is there anything to stop" where `is_running` cannot.
+    pub fn has_started(&self) -> bool {
+        self.last_start.is_some()
+    }
+
     /// Check if the service has exited and handle restart logic.
     ///
     /// Returns `Some(ServiceExitInfo)` if the service has exited, `None` if still running.

@@ -454,6 +454,9 @@ enum StopFallback {
 /// The stop timeout is armed either way, so the escalation bounds the stop whichever path
 /// ran. The hook itself is driven detached, since the poll branch that starts it is
 /// cancelled whenever an API command arrives.
+///
+/// A service this daemon never spawned is left alone. Its `stop_command` would act on
+/// whatever already answers to it, such as a container something else started.
 async fn stop_service(
     service: &mut Service,
     group_name: &str,
@@ -461,6 +464,10 @@ async fn stop_service(
     expander: &zaz_vars::Expander<'_>,
     log_tx: &LogSender,
 ) -> Result<(), ProcessError> {
+    if !service.has_started() {
+        return Ok(());
+    }
+
     let Some(template) = service.stop_command_template().map(str::to_string) else {
         return signal_service(service, fallback);
     };
@@ -9148,6 +9155,122 @@ stop_timeout = "{timeout}"
             "shutdown waited out the stop timeout instead of the hook's own exit, taking {:?}",
             elapsed
         );
+    }
+
+    /// Writes a config where group `b` waits behind a 30 s task in `a`, so its service never
+    /// spawns, and group `c` runs a service at once. Both services' `stop_command`s append their
+    /// group's name to `trace`. `variant` lands in both service commands, so changing it rebuilds
+    /// `b` and `c` on a reload.
+    fn write_unstarted_service_config(config: &Path, trace: &Path, variant: &str) {
+        let config_text = format!(
+            r#"
+[[group]]
+name = "a"
+patterns = ["*.never-matches"]
+
+[[group.task]]
+name = "slow"
+command = "sleep 30"
+
+[[group]]
+name = "b"
+depends_on = ["a"]
+patterns = ["*.never-matches"]
+
+[[group.service]]
+name = "b-srv"
+command = "sleep 60 # {variant}"
+stop_command = "echo b >> '{trace}'"
+stop_timeout = "1s"
+
+[[group]]
+name = "c"
+patterns = ["*.never-matches"]
+
+[[group.service]]
+name = "c-srv"
+command = "sleep 60 # {variant}"
+stop_command = "echo c >> '{trace}'"
+stop_timeout = "1s"
+"#,
+            trace = trace.display(),
+        );
+        std::fs::write(config, config_text).unwrap();
+    }
+
+    /// Starts the engine and returns once `c`'s service runs while `b` still waits.
+    async fn start_with_unstarted_service(config: &Path) -> Engine {
+        let mut engine = Engine::new(config).unwrap();
+        engine.startup().await.unwrap();
+
+        for _ in 0..200 {
+            if engine.groups["c"].state.services[0].pid.is_some() {
+                break;
+            }
+            engine.check_services().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        assert!(engine.groups["c"].state.services[0].pid.is_some());
+        assert_eq!(group_status(&engine, "b"), GroupStatus::Waiting);
+        engine
+    }
+
+    /// A shutdown runs `stop_command` only for a service the daemon spawned. Catches a shutdown
+    /// that runs the hook of a service still waiting on its dependency, which could stop a
+    /// container something else started. `c`'s hook, run in the same pass, shows the pass ran.
+    #[tokio::test]
+    async fn test_shutdown_runs_no_stop_command_for_a_service_that_never_started() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let config = temp_dir.path().join("zaz.toml");
+        let trace = temp_dir.path().join("trace");
+        write_unstarted_service_config(&config, &trace, "one");
+
+        let mut engine = start_with_unstarted_service(&config).await;
+        engine.shutdown().await.unwrap();
+
+        assert_eq!(read_trace(&trace), vec!["c".to_string()]);
+    }
+
+    /// A reload that rebuilds a group runs `stop_command` only for the services it spawned.
+    /// Catches the reload path stopping a service of a waiting group. `c`'s respawn shows its
+    /// stop, from the same pass, finished.
+    #[tokio::test]
+    async fn test_reload_runs_no_stop_command_for_a_service_that_never_started() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let config = temp_dir.path().join("zaz.toml");
+        let trace = temp_dir.path().join("trace");
+        write_unstarted_service_config(&config, &trace, "one");
+
+        let mut engine = start_with_unstarted_service(&config).await;
+        let first_pid = engine.groups["c"].state.services[0].pid;
+
+        write_unstarted_service_config(&config, &trace, "two");
+        let result = engine.reload_config().await;
+        assert!(
+            matches!(result, ReloadResult::Success { .. }),
+            "reload failed: {:?}",
+            result
+        );
+
+        for _ in 0..400 {
+            let pid = engine.groups["c"].state.services[0].pid;
+            if pid.is_some() && pid != first_pid {
+                break;
+            }
+            engine.check_services().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let respawned = engine.groups["c"].state.services[0].pid;
+        let lines = read_trace(&trace);
+        engine.shutdown().await.unwrap();
+
+        assert!(
+            respawned.is_some() && respawned != first_pid,
+            "c never respawned after the reload"
+        );
+        assert_eq!(lines, vec!["c".to_string()]);
     }
 
     /// The console echo runs inside a drain, which can be on a reader's thread. Catches a closed
