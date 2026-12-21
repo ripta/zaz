@@ -8982,6 +8982,35 @@ command = "{body}"
         );
     }
 
+    /// The survivor above holds the task's output open, which is how the shutdown knows to wait
+    /// for it. This one has closed its output. Catches a run that takes closed output to mean
+    /// an empty group, and reaps the leader without the last signal.
+    #[tokio::test]
+    async fn test_shutdown_kills_a_quiet_task_member_that_outlives_its_leader() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        let pid_path = temp_dir.path().join("pid");
+
+        write_long_task_config(
+            &config_path,
+            &pid_path,
+            "(trap '' TERM; echo $$ > '{pid}'; exec sleep 60) > /dev/null 2>&1 & exec sleep 60",
+        );
+
+        let mut engine = stubborn_engine(&config_path);
+        engine.startup().await.unwrap();
+        let pgid = wait_for_task_group(&pid_path).await;
+
+        engine.shutdown().await.unwrap();
+
+        assert!(
+            !zaz_process::SignalHandler::group_is_alive(pgid),
+            "a member of task group {pgid} closed its output and outlived the shutdown"
+        );
+    }
+
     /// A service whose stop signal fails does not keep the shutdown from stopping the rest.
     ///
     /// The first service has exited and has not been reaped, so its group holds only a zombie.
