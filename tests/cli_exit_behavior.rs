@@ -88,7 +88,7 @@ patterns = ["**/*.rs"]
 
 [[group.task]]
 name = "unset"
-command = "echo ${{ZAZ_TEST_UNSET_VARIABLE}}"
+command = "echo ${{ZAZ_TEST_UNCLOSED_REFERENCE"
 
 [[group]]
 name = "second"

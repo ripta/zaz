@@ -8196,13 +8196,13 @@ no_pty = true
         let config_path = temp_dir.path().join("zaz.toml");
         let trace_path = temp_dir.path().join("trace");
 
-        // `${missing}` is undefined, and config load does not reject undefined variables, so
-        // the hook can only fail at spawn time.
+        // An unclosed `${` loads, since only undefined names are rejected at load, so the hook
+        // can only fail at spawn time.
         write_hook_trace_config(
             &config_path,
             &trace_path,
             "; sleep 30",
-            &format!("echo cleanup-${{missing}} >> '{}'", trace_path.display()),
+            &format!("echo cleanup-${{missing >> '{}'", trace_path.display()),
             "",
         );
 
@@ -8226,7 +8226,7 @@ no_pty = true
         );
         assert!(
             logs.iter()
-                .any(|line| line == "cleanup skipped: undefined variable: ${missing}"),
+                .any(|line| line.starts_with("cleanup skipped: malformed variable syntax")),
             "expansion failure was not reported: {:?}",
             logs
         );
@@ -9366,15 +9366,15 @@ stop_timeout = "{timeout}"
         let temp_dir = TempDir::new().unwrap();
         let paths = hook_paths(temp_dir.path());
 
-        // `${missing}` is undefined, and config load does not reject undefined variables, so
-        // the hook can only fail at stop time. The service does not trap SIGTERM, so the
-        // fallback signal is enough to stop it.
+        // An unclosed `${` loads, since only undefined names are rejected at load, so the hook
+        // can only fail at stop time. The service does not trap SIGTERM, so the fallback signal
+        // is enough to stop it.
         write_stop_hook_config(
             &paths,
             "5s",
             false,
             &format!(
-                r#"stop_command = "echo stop-${{missing}} >> '{}'""#,
+                r#"stop_command = "echo stop-${{missing >> '{}'""#,
                 paths.trace.display()
             ),
         );
@@ -9398,7 +9398,7 @@ stop_timeout = "{timeout}"
         );
         assert!(
             logs.iter()
-                .any(|line| line == "stop skipped: undefined variable: ${missing}"),
+                .any(|line| line.starts_with("stop skipped: malformed variable syntax")),
             "expansion failure was not reported: {:?}",
             logs
         );
@@ -9992,7 +9992,7 @@ no_pty = true
 
         write_ready_check_config(
             &config_path,
-            "ready_check = \"test -f ${no_such_variable}\"\n\
+            "ready_check = \"test -f ${no_such_variable\"\n\
              ready_poll_interval = \"20ms\"\n\
              ready_timeout = \"10s\"",
         );
@@ -12675,7 +12675,7 @@ no_pty = true
         write_service_config(
             &config_path,
             "",
-            "[[group.service]]\nname = \"s\"\nno_pty = true\ncommand = \"echo ${NOPE_UNSET}; sleep 30\"\n",
+            "[[group.service]]\nname = \"s\"\nno_pty = true\ncommand = \"echo ${NOPE_UNSET; sleep 30\"\n",
         );
 
         let mut engine = stubborn_engine(&config_path);
@@ -12697,8 +12697,9 @@ no_pty = true
         assert_eq!(group, GroupStatus::Failed);
         assert_eq!(service, ProcessStatus::Failed);
         assert!(
-            logs.iter().any(|line| line.contains("NOPE_UNSET")),
-            "the log names the variable: {logs:?}"
+            logs.iter()
+                .any(|line| line.contains("malformed variable syntax")),
+            "the log names the cause: {logs:?}"
         );
     }
 
@@ -12935,7 +12936,7 @@ no_pty = true
         write_service_config(
             &config_path,
             "",
-            "[[group.service]]\nname = \"broken\"\ncommand = \"echo ${undefined_var}\"\n\n\
+            "[[group.service]]\nname = \"broken\"\ncommand = \"echo ${undefined_var\"\n\n\
              [[group.service]]\nname = \"loop\"\nno_pty = true\ncommand = \"exit 1\"\n",
         );
 
