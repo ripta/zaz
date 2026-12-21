@@ -107,6 +107,10 @@ test_flags = "-v --race"
 Substitutions use `${name}` syntax. Use `\$` to write a literal `$` that
 is not treated as the start of a substitution.
 
+A `zaz reload` that adds, removes, or changes a variable rebuilds every group
+whose config names it, so its running services restart with the new value.
+Groups that never name it keep running.
+
 ### Built-in variables
 
 In addition to user-defined variables, zaz expands the following names

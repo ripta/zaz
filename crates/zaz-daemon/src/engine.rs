@@ -5131,9 +5131,10 @@ fn calculate_group_status_from_tasks(
 
 /// Compute changes between the current and new configurations.
 ///
-/// A group is modified when its config changed, when any setting changed, or when the values
-/// evaluated from its sources changed. The unchanged groups keep their executors, so an edited
-/// `env_file` must mark its groups modified or they would keep stale values.
+/// A group is modified when its config changed, when any setting changed, when the values
+/// evaluated from its sources changed, or when a variable it names changed. The unchanged groups
+/// keep their executors and their running processes, so each of those must mark its groups
+/// modified or they would keep stale values.
 fn compute_config_diff(
     old_config: &Config,
     old_evaluated: &EvaluatedEnv,
@@ -5159,13 +5160,16 @@ fn compute_config_diff(
     let mut modified = Vec::new();
     let mut unchanged = Vec::new();
     let all_groups_modified = old_config.settings != new_config.settings;
+    let changed_variables = changed_variables(&old_config.variables, &new_config.variables);
 
     for new_group in new_groups {
         if let Some(old_group) = old_groups.iter().find(|g| g.name == new_group.name) {
             let env_changed =
                 old_evaluated.group(&new_group.name) != new_evaluated.group(&new_group.name);
+            let variables_changed =
+                !changed_variables.is_empty() && names_any_variable(new_group, &changed_variables);
 
-            if all_groups_modified || old_group != new_group || env_changed {
+            if all_groups_modified || old_group != new_group || env_changed || variables_changed {
                 modified.push(new_group.name.clone());
             } else {
                 unchanged.push(new_group.name.clone());
@@ -5178,6 +5182,44 @@ fn compute_config_diff(
         removed,
         modified,
         unchanged,
+    }
+}
+
+/// The variables a reload added, removed, or gave a new value.
+fn changed_variables<'a>(
+    old: &'a HashMap<String, String>,
+    new: &'a HashMap<String, String>,
+) -> std::collections::HashSet<&'a str> {
+    old.keys()
+        .chain(new.keys())
+        .filter(|name| old.get(*name) != new.get(*name))
+        .map(String::as_str)
+        .collect()
+}
+
+/// Whether any string in `group` references one of `names` as `${name}`.
+///
+/// Every string is scanned, not only the fields that expand, so a field added later cannot be
+/// missed. A reference in a field that never expands costs one needless rebuild. Variable values
+/// are inserted as written, never expanded again, so a group depends only on the names it holds.
+fn names_any_variable(group: &Group, names: &std::collections::HashSet<&str>) -> bool {
+    fn visit(value: &serde_json::Value, names: &std::collections::HashSet<&str>) -> bool {
+        match value {
+            serde_json::Value::String(text) => zaz_vars::references(text)
+                .iter()
+                .any(|name| names.contains(name)),
+            serde_json::Value::Array(items) => items.iter().any(|item| visit(item, names)),
+            serde_json::Value::Object(fields) => fields.iter().any(|(key, item)| {
+                visit(&serde_json::Value::String(key.clone()), names) || visit(item, names)
+            }),
+            _ => false,
+        }
+    }
+
+    match serde_json::to_value(group) {
+        Ok(value) => visit(&value, names),
+        // A group that cannot be inspected is rebuilt, since a stale one is the worse outcome.
+        Err(_) => true,
     }
 }
 
@@ -6257,6 +6299,64 @@ mod tests {
         assert!(diff.removed.is_empty());
         assert!(diff.modified.is_empty());
         assert_eq!(diff.unchanged, vec!["a", "b"]);
+    }
+
+    fn config_with_greeting(greeting: Option<&str>) -> Config {
+        let mut config = test_config(vec![
+            test_group_with_command("greets", &["say"], "echo ${greeting}"),
+            test_group_with_command("plain", &["say"], "echo plain"),
+        ]);
+        if let Some(greeting) = greeting {
+            config
+                .variables
+                .insert("greeting".to_string(), greeting.to_string());
+        }
+        config
+            .variables
+            .insert("other".to_string(), "x".to_string());
+
+        config
+    }
+
+    /// A running group expanded its commands with the old values, so a change to a variable it
+    /// names has to rebuild it. Catches a diff that ignores `[variables]`.
+    #[test]
+    fn a_changed_variable_modifies_only_the_groups_that_name_it() {
+        let cases = [
+            ("changed", Some("hello"), Some("bye")),
+            ("added", None, Some("bye")),
+            ("removed", Some("hello"), None),
+        ];
+
+        for (case, old, new) in cases {
+            let diff = compute_config_diff(
+                &config_with_greeting(old),
+                &EvaluatedEnv::default(),
+                &config_with_greeting(new),
+                &EvaluatedEnv::default(),
+            );
+
+            assert_eq!(diff.modified, vec!["greets"], "{case}");
+            assert_eq!(diff.unchanged, vec!["plain"], "{case}");
+        }
+    }
+
+    /// Catches a fix that rebuilds every group whenever any variable changes.
+    #[test]
+    fn a_changed_variable_no_group_names_modifies_nothing() {
+        let old = config_with_greeting(Some("hello"));
+        let mut new = config_with_greeting(Some("hello"));
+        new.variables.insert("other".to_string(), "y".to_string());
+
+        let diff = compute_config_diff(
+            &old,
+            &EvaluatedEnv::default(),
+            &new,
+            &EvaluatedEnv::default(),
+        );
+
+        assert!(diff.modified.is_empty(), "{:?}", diff.modified);
+        assert_eq!(diff.unchanged, vec!["greets", "plain"]);
     }
 
     #[test]
