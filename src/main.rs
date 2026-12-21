@@ -12,8 +12,8 @@ use zaz::cli::{Cli, Commands};
 use zaz_config::{load_user_config, ConfigError, TuiStylePreference, UserConfig};
 use zaz_daemon::{
     discover_config_upward, resolve_target, resolve_workspace_socket, ApiRequest, ApiResponse,
-    Client, ConfigOrigin, DaemonError, DaemonHost, DaemonState, DaemonTarget, Engine,
-    EngineCommand, EpochMillis, RunRecord, Server,
+    Client, ConfigOrigin, DaemonError, DaemonHost, DaemonLock, DaemonState, DaemonTarget, Engine,
+    EngineCommand, EpochMillis, LockHolder, RunRecord, Server,
 };
 use zaz_mcp::McpError;
 use zaz_process::{CancelHandle, DaemonLauncher, LaunchHandle, TERMINATE_GRACE};
@@ -30,9 +30,10 @@ use lifeline::Lifeline;
 use logfmt::WithPid;
 use signals::{ShutdownSignal, ShutdownSignals};
 use startup::{
-    check_daemon_availability, print_load_error, shut_down_spawned, wait_for_first_reply,
-    wait_for_startup, wait_on_existing, DaemonAvailability, Existing, FirstReply, StartupOutcome,
-    StartupWait, DAEMON_READY_ATTEMPTS, DAEMON_READY_INTERVAL,
+    check_daemon_availability, is_already_running, print_load_error, shut_down_spawned,
+    wait_for_first_reply, wait_for_holder_exit, wait_for_startup, wait_for_winner,
+    wait_on_existing, DaemonAvailability, Existing, FirstReply, StartupOutcome, StartupWait,
+    ALREADY_RUNNING_EXIT, DAEMON_READY_ATTEMPTS, DAEMON_READY_INTERVAL, WINNER_WAIT,
 };
 
 /// Effective TUI options after merging CLI flags with user config.
@@ -422,6 +423,10 @@ async fn main() {
     let exit_code = match try_main().await {
         Ok(()) => 0,
         Err(err) if err.downcast_ref::<StatusNotRunning>().is_some() => 3,
+        Err(err) if is_already_running(&err) => {
+            report_error(&err);
+            ALREADY_RUNNING_EXIT
+        }
         Err(err) => match err.downcast_ref::<Interrupted>() {
             Some(Interrupted(signal)) => {
                 eprintln!("{err}");
@@ -714,6 +719,15 @@ async fn try_main() -> Result<()> {
                     .await?
                     {
                         FirstReply::Replied(state) => log_first_reply(&socket_path, &state),
+                        FirstReply::Lost => {
+                            match wait_for_winner(&socket_path, WINNER_WAIT).await {
+                                Some(state) => log_first_reply(&socket_path, &state),
+                                None => bail!(
+                                    "another daemon took {} first, and never answered",
+                                    socket_path.display()
+                                ),
+                            }
+                        }
                         FirstReply::Crashed(status) => bail!(
                             "daemon exited before becoming ready (status: {}); see {} for details",
                             status,
@@ -1096,17 +1110,21 @@ async fn run_daemon(
     quiet: bool,
     lifeline: Lifeline,
 ) -> Result<()> {
-    // Check if a daemon is already running by trying to connect and send a request
+    // Held for the daemon's life. A live daemon holds it however slowly it answers, so a second
+    // one on this socket stops here.
+    let lock = DaemonLock::acquire(socket_path)?;
+
+    // A daemon from a zaz that takes no lock can still be live on the socket. Only an answer
+    // tells it apart from a stale socket file.
     let check_timeout = Duration::from_secs(1);
     match tokio::time::timeout(check_timeout, Client::connect(socket_path)).await {
         Ok(Ok(mut client)) => {
-            // Try to actually communicate with the daemon
             match tokio::time::timeout(check_timeout, client.request(&ApiRequest::Status)).await {
                 Ok(Ok(_)) => {
-                    anyhow::bail!(
-                        "daemon already running (socket {} is active)",
-                        socket_path.display()
-                    );
+                    return Err(DaemonError::AlreadyRunning {
+                        socket: socket_path.to_path_buf(),
+                    }
+                    .into());
                 }
                 Ok(Err(e)) => {
                     tracing::debug!(error = %e, "stale socket (request failed), will replace");
@@ -1155,7 +1173,7 @@ async fn run_daemon(
     ));
 
     // Start API server
-    let server = Server::bind(socket_path, command_tx, shutdown_tx).await?;
+    let server = Server::bind(socket_path, &lock, command_tx, shutdown_tx).await?;
     let server_handle = tokio::spawn(async move {
         if let Err(e) = server.run().await {
             tracing::error!(error = %e, "server error");
@@ -1298,6 +1316,14 @@ async fn start_daemon_command(
             shut_down_spawned(socket_path, &mut handle).await;
             bail!("daemon failed to load its configuration [{}]", error.code)
         }
+        // A concurrent launch won the socket. Its daemon is reported like one found running.
+        StartupOutcome::Lost => match wait_for_winner(socket_path, wait.hang_after).await {
+            Some(state) => report_existing_daemon(socket_path, state, &wait).await,
+            None => bail!(
+                "another daemon took {} first, and never answered",
+                socket_path.display()
+            ),
+        },
         StartupOutcome::Crashed(status) => bail!(
             "daemon exited before becoming ready (status: {}); see {} for details",
             status,
@@ -1410,6 +1436,33 @@ fn build_supervisor_args(
     Ok(args)
 }
 
+/// Report on a workspace supervisor found running, waiting for it if it is starting. This never
+/// shuts down a supervisor it did not spawn.
+async fn report_existing_supervisor(
+    socket_path: &Path,
+    state: Box<DaemonState>,
+    wait: &StartupWait,
+) -> Result<()> {
+    match wait_on_existing(socket_path, state, wait).await? {
+        Existing::Settled(state) => {
+            println!(
+                "workspace supervisor already running (socket {})",
+                socket_path.display()
+            );
+            report_member_errors(&state)
+        }
+        Existing::LoadFailed(error) => {
+            print_load_error(&error);
+            bail!("workspace supervisor failed to start [{}]", error.code)
+        }
+        Existing::Hung => bail!(
+            "workspace supervisor at {} stopped answering for {}s while starting",
+            socket_path.display(),
+            wait.hang_after.as_secs()
+        ),
+    }
+}
+
 /// Launch a workspace supervisor in the background, mirroring
 /// [`start_daemon_command`]. The supervisor's own readiness is probed against
 /// the workspace socket; member children come up under it.
@@ -1425,24 +1478,7 @@ async fn start_supervisor_command(
     if let DaemonAvailability::Responding(state) =
         check_daemon_availability(socket_path, check_timeout).await
     {
-        return match wait_on_existing(socket_path, state, &wait).await? {
-            Existing::Settled(state) => {
-                println!(
-                    "workspace supervisor already running (socket {})",
-                    socket_path.display()
-                );
-                report_member_errors(&state)
-            }
-            Existing::LoadFailed(error) => {
-                print_load_error(&error);
-                bail!("workspace supervisor failed to start [{}]", error.code)
-            }
-            Existing::Hung => bail!(
-                "workspace supervisor at {} stopped answering for {}s while starting",
-                socket_path.display(),
-                wait.hang_after.as_secs()
-            ),
-        };
+        return report_existing_supervisor(socket_path, state, &wait).await;
     }
 
     tracing::info!(
@@ -1479,6 +1515,14 @@ async fn start_supervisor_command(
             shut_down_spawned(socket_path, &mut handle).await;
             bail!("workspace supervisor failed to start [{}]", error.code)
         }
+        // A concurrent launch won the socket. Its supervisor is reported like one found running.
+        StartupOutcome::Lost => match wait_for_winner(socket_path, wait.hang_after).await {
+            Some(state) => report_existing_supervisor(socket_path, state, &wait).await,
+            None => bail!(
+                "another workspace supervisor took {} first, and never answered",
+                socket_path.display()
+            ),
+        },
         StartupOutcome::Crashed(status) => bail!(
             "supervisor exited before becoming ready (status: {}); see {} for details",
             status,
@@ -1580,8 +1624,22 @@ async fn stop_daemon(target: &DaemonTarget) -> Result<()> {
         }
     };
 
+    // Read before the request. Once the daemon exits, the next one may already hold the lock.
+    let holder = LockHolder::read(target.socket());
+
     let response = client.request(&ApiRequest::Shutdown).await?;
-    handle_daemon_response(response, "stop", "Shutdown initiated")
+    let stop_budget = match &response {
+        ApiResponse::Ok { stop_budget_ms, .. } => stop_budget_ms.map(Duration::from_millis),
+        _ => None,
+    };
+    handle_daemon_response(response, "stop", "Shutdown initiated")?;
+
+    // The daemon holds its socket's lock until it exits, so a start right after a stop has to
+    // wait that long anyway. Waiting here makes the stop mean the daemon is gone.
+    match (holder, stop_budget) {
+        (Some(holder), Some(budget)) => wait_for_holder_exit(target.socket(), holder, budget).await,
+        _ => Ok(()),
+    }
 }
 
 async fn reload_config(target: &DaemonTarget) -> Result<()> {
@@ -2138,26 +2196,25 @@ async fn run_tui(
                     .await
                 {
                     Ok(FirstReply::Replied(state)) => log_first_reply(socket_path, &state),
-                    Ok(FirstReply::Crashed(status)) => {
-                        // A concurrent `zaz` or `zaz start` can win the socket, which makes ours
-                        // exit as already running. Attach to the winner instead of failing.
-                        let availability =
-                            check_daemon_availability(socket_path, check_timeout).await;
-                        if !matches!(availability, DaemonAvailability::Responding(_)) {
+                    // A concurrent `zaz` or `zaz start` won the socket. Attach to the winner.
+                    Ok(FirstReply::Lost) => {
+                        if wait_for_winner(socket_path, WINNER_WAIT).await.is_none() {
                             bail!(
-                                "daemon exited before becoming ready (status: {}); see {} for \
-                                 details",
-                                status,
-                                daemon_output_log.display()
+                                "another daemon took {} first, and never answered",
+                                socket_path.display()
                             );
                         }
 
                         tracing::debug!(
                             socket = %socket_path.display(),
-                            exit_status = %status,
                             "auto-started daemon lost the socket to another daemon; attaching"
                         );
                     }
+                    Ok(FirstReply::Crashed(status)) => bail!(
+                        "daemon exited before becoming ready (status: {}); see {} for details",
+                        status,
+                        daemon_output_log.display()
+                    ),
                     Ok(FirstReply::Timeout) => {
                         tracing::warn!(
                             socket = %socket_path.display(),
@@ -2873,6 +2930,37 @@ command = "true"
             FirstReply::Crashed(status) => assert!(!status.success()),
             other => panic!("expected crash outcome, got {:?}", other),
         }
+    }
+
+    /// A daemon that found another one on its socket did not crash. Catches a launcher that
+    /// reports a concurrent start as a failure instead of attaching to the winner.
+    #[tokio::test]
+    async fn both_waits_report_a_lost_socket_on_the_already_running_exit() {
+        let temp = TempDir::new().unwrap();
+        let socket_path = temp.path().join("never-bound.sock");
+        let output_log = temp.path().join("daemon-output.log");
+        let exit = format!("exit {ALREADY_RUNNING_EXIT}");
+
+        let mut launcher = DaemonLauncher::new("/bin/sh", &output_log);
+        launcher.args(["-c", exit.as_str()]);
+        let mut handle = launcher.launch().unwrap();
+        let outcome =
+            wait_for_first_reply(&socket_path, &mut handle, 50, Duration::from_millis(20))
+                .await
+                .unwrap();
+        assert!(matches!(outcome, FirstReply::Lost), "{outcome:?}");
+
+        let mut launcher = DaemonLauncher::new("/bin/sh", &output_log);
+        launcher.args(["-c", exit.as_str()]);
+        let mut handle = launcher.launch().unwrap();
+        let wait = StartupWait {
+            interval: Duration::from_millis(20),
+            ..StartupWait::default()
+        };
+        let outcome = wait_for_startup(&socket_path, Some(&mut handle), &wait)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, StartupOutcome::Lost), "{outcome:?}");
     }
 
     #[tokio::test]

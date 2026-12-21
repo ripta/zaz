@@ -3068,6 +3068,7 @@ version = "2026.7.1"
 dependencies = [
  "getrandom",
  "indexmap",
+ "nix 0.29.0",
  "notify-rust",
  "rusqlite",
  "serde",

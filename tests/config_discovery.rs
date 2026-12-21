@@ -158,9 +158,9 @@ fn daemon_addresses_the_project_from_a_nested_directory() {
     let output = run_zaz(&nested, &["daemon"]);
     running.stop();
 
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(4));
     assert!(stderr_string(&output).contains(&format!(
-        "daemon already running (socket {} is active)",
+        "daemon already running (socket {} is held by another daemon)",
         text_of(&project.socket)
     )));
 }

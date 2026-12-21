@@ -207,6 +207,9 @@ zaz follows the LSB / `systemctl` convention:
 - `1` — operational error (failed to start, API call failed, validation
   failed, I/O error, etc.).
 - `3` — "not running" (queried daemon is absent).
+- `4` — "already running": `zaz daemon` found another daemon serving its
+  socket. A launcher reads this as a concurrent start, not a crash, and
+  attaches to the daemon that won.
 
 Mapping to subcommands:
 
@@ -220,6 +223,8 @@ Mapping to subcommands:
 | `stop` | stopped (already or just stopped) | stop failed | — |
 | `task` | all tasks finished cleanly | any task failed | — |
 | `check` | config is valid | config invalid or unreadable | — |
+
+`zaz daemon` exits `4` when another daemon already serves its socket.
 
 ## Log files and rotation
 
@@ -481,6 +486,12 @@ SIGKILL cannot be handled. A daemon that is killed outright stops nothing,
 so services without a PTY and running tasks stay behind. The next daemon
 on the same socket reports them; see [Shutdown diagnostics](#shutdown-diagnostics).
 
+Only one daemon serves a socket. A daemon holds an exclusive lock on a file
+beside its socket, named after it with `.lock` appended, for as long as it
+runs. A second daemon on the same socket exits `4` with "daemon already
+running", however slowly the first one answers. The lock file stays behind
+after the daemon exits, and the next daemon reuses it.
+
 `--quiet` suppresses per-process stdout/stderr from the daemon's own log
 output; per-process logs are still recorded for the TUI and the API to read
 back. Lines hidden by [`silence`](configuration.md#silence) stay out of the
@@ -513,6 +524,12 @@ Idempotent-mutating: ensures no daemon is running for the resolved socket.
 Exits `0` whether the daemon was running and was stopped, or was already
 absent. Operational errors (socket I/O failure, API error during shutdown)
 still exit `1`.
+
+`stop` returns once the daemon has exited, so a `zaz start` right after it
+finds the socket free. The wait is bounded by the stop budget the daemon
+reports, plus a 5 s margin. A daemon still running past that makes `stop`
+exit `1` and name the daemon's pid. A daemon started by an older zaz is not
+waited for.
 
 When no daemon was running, `stop` prints the no-daemon block on stdout with
 the `hint:` line omitted; see

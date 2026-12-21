@@ -8,12 +8,20 @@
 //!   MCP autostart, and supervisor member attach use it.
 //! - [`wait_for_startup`] waits for the outcome. `zaz start`, `zaz start` with several configs,
 //!   and the pre-checks that find a daemon still starting use it.
+//!
+//! A daemon that finds another daemon already serving its socket exits with
+//! [`ALREADY_RUNNING_EXIT`]. Both waits report that as `Lost`, not as a crash. The launcher then
+//! finds the winner with [`wait_for_winner`], and treats it as a daemon it did not spawn.
 
 use anyhow::Result;
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::ExitStatus;
 use std::time::{Duration, Instant};
-use zaz_daemon::{ApiRequest, ApiResponse, Client, DaemonState, DaemonStatus, LoadError};
+use zaz_daemon::{
+    ApiRequest, ApiResponse, Client, DaemonError, DaemonLock, DaemonState, DaemonStatus, LoadError,
+    LockHolder,
+};
 use zaz_process::LaunchHandle;
 
 /// Per-daemon polling budget for the first reply. Each attempt sleeps [`DAEMON_READY_INTERVAL`]
@@ -23,6 +31,28 @@ use zaz_process::LaunchHandle;
 /// and flaky startup failures.
 pub(crate) const DAEMON_READY_ATTEMPTS: usize = 100;
 pub(crate) const DAEMON_READY_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long a launcher whose daemon lost the socket waits for the winner to answer. The same
+/// window as [`DAEMON_READY_ATTEMPTS`], since the winner is a daemon starting just as slowly.
+pub(crate) const WINNER_WAIT: Duration = Duration::from_secs(10);
+
+/// The exit code of a daemon or supervisor that found another one already serving its socket.
+pub(crate) const ALREADY_RUNNING_EXIT: i32 = 4;
+
+/// Whether `err` says another daemon already serves the socket.
+pub(crate) fn is_already_running(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<DaemonError>(),
+            Some(DaemonError::AlreadyRunning { .. })
+        )
+    })
+}
+
+/// Whether a spawned daemon exited because another one already serves its socket.
+fn lost_the_socket(status: &ExitStatus) -> bool {
+    status.signal().is_none() && status.code() == Some(ALREADY_RUNNING_EXIT)
+}
 
 /// What a probe of a daemon socket found.
 #[derive(Debug)]
@@ -109,6 +139,8 @@ pub(crate) async fn is_daemon_responsive(socket_path: &Path, timeout: Duration) 
 #[derive(Debug)]
 pub(crate) enum FirstReply {
     Replied(Box<DaemonState>),
+    /// The spawned daemon exited because another daemon already serves the socket.
+    Lost,
     Crashed(ExitStatus),
     Timeout,
 }
@@ -123,6 +155,10 @@ pub(crate) async fn wait_for_first_reply(
     for _ in 0..attempts {
         tokio::time::sleep(delay).await;
         if let Some(status) = handle.try_wait()? {
+            if lost_the_socket(&status) {
+                return Ok(FirstReply::Lost);
+            }
+
             return Ok(FirstReply::Crashed(status));
         }
         if let DaemonAvailability::Responding(state) =
@@ -143,6 +179,10 @@ pub(crate) enum StartupOutcome {
 
     /// The daemon reported that its first load failed.
     LoadFailed(LoadError),
+
+    /// The process this launcher spawned exited because another daemon already serves the
+    /// socket.
+    Lost,
 
     /// The process this launcher spawned exited.
     Crashed(ExitStatus),
@@ -193,6 +233,10 @@ pub(crate) async fn wait_for_startup(
 
         if let Some(handle) = handle.as_mut() {
             if let Some(status) = handle.try_wait()? {
+                if lost_the_socket(&status) {
+                    return Ok(StartupOutcome::Lost);
+                }
+
                 return Ok(StartupOutcome::Crashed(status));
             }
         }
@@ -219,6 +263,30 @@ pub(crate) async fn wait_for_startup(
             _ if last_reply.elapsed() >= wait.hang_after => return Ok(StartupOutcome::Hung),
             _ => {}
         }
+    }
+}
+
+/// Wait for the daemon that won the socket to answer `Status`, for up to `timeout`.
+///
+/// The winner holds the socket's lock from before its probe, so it can still be binding when the
+/// loser exits. Returns `None` when nothing answers in time.
+pub(crate) async fn wait_for_winner(
+    socket_path: &Path,
+    timeout: Duration,
+) -> Option<Box<DaemonState>> {
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        if let DaemonAvailability::Responding(state) =
+            check_daemon_availability(socket_path, Duration::from_secs(1)).await
+        {
+            return Some(state);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+
+        tokio::time::sleep(DAEMON_READY_INTERVAL).await;
     }
 }
 
@@ -260,6 +328,33 @@ pub(crate) async fn request_shutdown(socket_path: &Path) -> Instant {
         .unwrap_or(Duration::ZERO);
 
     Instant::now() + budget + SHUTDOWN_MARGIN
+}
+
+/// Wait for the daemon that held a socket's lock to exit, for its stop budget and a margin.
+///
+/// The daemon is gone once the lock is free, or once a newer daemon has taken it. A pid check
+/// would not do: a daemon that exited stays a zombie until its parent reaps it. The daemon is not
+/// this process's child, so nothing is killed on overrun. It is reported, with its pid.
+pub(crate) async fn wait_for_holder_exit(
+    socket_path: &Path,
+    holder: LockHolder,
+    budget: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + budget + SHUTDOWN_MARGIN;
+
+    while DaemonLock::is_held(socket_path) && LockHolder::read(socket_path) == Some(holder) {
+        if Instant::now() >= deadline {
+            anyhow::bail!(
+                "the daemon (pid {}) is still running past its stop budget of {}s",
+                holder.pid,
+                budget.as_secs()
+            );
+        }
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    Ok(())
 }
 
 /// Wait until `deadline` for a daemon this launcher spawned to exit, then kill it.
@@ -316,7 +411,7 @@ pub(crate) async fn wait_on_existing(
     Ok(match wait_for_startup(socket_path, None, wait).await? {
         StartupOutcome::Ready(state) => Existing::Settled(state),
         StartupOutcome::LoadFailed(error) => Existing::LoadFailed(error),
-        StartupOutcome::Hung | StartupOutcome::Crashed(_) => Existing::Hung,
+        StartupOutcome::Hung | StartupOutcome::Lost | StartupOutcome::Crashed(_) => Existing::Hung,
     })
 }
 
