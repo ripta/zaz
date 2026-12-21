@@ -357,6 +357,39 @@ fn task_run_stops_its_tasks_on_sighup() {
     assert_task_run_stops_on("HUP", 129);
 }
 
+/// A task whose shell dies of SIGTERM while a process it started ignores the signal. The subshell
+/// writes its pid only once the trap is in place.
+const SURVIVOR_TASK_CONFIG: &str = r#"
+[[group]]
+name = "app"
+patterns = ["*.never-matches"]
+
+[[group.task]]
+name = "slow"
+command = "(trap '' TERM; exec sh -c 'echo $$ > {dir}/member.pid; exec sleep 60') & exec sleep 60"
+"#;
+
+/// `zaz task` escalates an interrupt by its own code, not the daemon's shutdown. Catches an
+/// interrupt that forgets a task's group once its leader is gone, which leaves the survivor
+/// running after `zaz task` has exited. The wait is the real grace period.
+#[test]
+fn task_run_kills_a_task_member_that_outlives_its_leader() {
+    let project = Project::new(SURVIVOR_TASK_CONFIG);
+    let run = project.spawn(&["task"]);
+    let member = wait_for_pid(&project.path().join("member.pid"));
+    let _reap = Reap(member.clone());
+
+    signal(&run.id().to_string(), "TERM");
+    let status = wait_exit(run, Duration::from_secs(20));
+
+    assert_eq!(
+        status.code(),
+        Some(143),
+        "zaz task did not report the signal"
+    );
+    assert!(!is_alive(&member), "task member {member} was left running");
+}
+
 /// A service with no PTY and no stop hook, so the only group it ever has is its own.
 const PLAIN_SERVICE_CONFIG: &str = r#"
 [[group]]

@@ -302,13 +302,17 @@ async fn execute_task(ctx: TaskExecutionContext, log_tx: TaskLogSender) -> TaskC
     // Run command with streaming. The group is recorded from spawn to completion so an interrupt
     // can reach it. A task that reaches its spawn after a stop never starts. One whose stop lands
     // between the check and the track is signalled by the track.
+    //
+    // The run holds the record itself. A stop then keeps the group recorded past its leader's
+    // exit, until nothing in the group can have outlived the stop's signals.
     let command_future = async {
         if ctx.groups.is_stopping() {
             return Ok(None);
         }
 
-        let run = task_runner.spawn_streaming(&ctx.command)?;
-        let _tracked = run.pgid().map(|pgid| ctx.groups.track(pgid));
+        let run = task_runner
+            .spawn_streaming(&ctx.command)?
+            .tracked_in(&ctx.groups);
 
         run.stream(output_tx).await.map(Some)
     };
@@ -3667,10 +3671,6 @@ impl Engine {
         self.ledger.close();
     }
 
-    /// Wait for the signalled task groups to exit, and kill whatever is left at `deadline`.
-    ///
-    /// The wait watches the group registry, not the completion channel. Processing a completion
-    /// here would start the services of a group whose tasks had just finished.
     /// Wait until every stop and kill hook driver has forwarded its hook's output and logged its
     /// footer, so the flush that ends a shutdown keeps them.
     ///
@@ -3733,6 +3733,13 @@ impl Engine {
         }
     }
 
+    /// Wait for the signalled task groups to exit, and kill whatever is left at `deadline`.
+    ///
+    /// The wait watches the group registry, not the completion channel. Processing a completion
+    /// here would start the services of a group whose tasks had just finished.
+    ///
+    /// A group stays in the registry after its leader has exited, for as long as a member still
+    /// holds the task's output open. Such a member gets the SIGKILL too.
     async fn wait_for_task_groups(&self, deadline: tokio::time::Instant) {
         const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
@@ -8941,6 +8948,37 @@ command = "{body}"
         assert!(
             !zaz_process::SignalHandler::group_is_alive(pgid),
             "task group {pgid} ignored SIGTERM and outlived the shutdown"
+        );
+    }
+
+    /// A task's process that ignores SIGTERM is killed even when the task's own shell has died
+    /// of it. Catches a shutdown that forgets a group once its leader is gone, which leaves the
+    /// survivor running with no owner. The wait is the real grace period, as above.
+    #[tokio::test]
+    async fn test_shutdown_kills_a_task_member_that_outlives_its_leader() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        let pid_path = temp_dir.path().join("pid");
+
+        // The subshell shares the task's process group. `$$` inside it is still the leader's
+        // pid, and it is written only once the trap is in place.
+        write_long_task_config(
+            &config_path,
+            &pid_path,
+            "(trap '' TERM; echo $$ > '{pid}'; exec sleep 60) & exec sleep 60",
+        );
+
+        let mut engine = stubborn_engine(&config_path);
+        engine.startup().await.unwrap();
+        let pgid = wait_for_task_group(&pid_path).await;
+
+        engine.shutdown().await.unwrap();
+
+        assert!(
+            !zaz_process::SignalHandler::group_is_alive(pgid),
+            "a member of task group {pgid} outlived its leader and the shutdown"
         );
     }
 

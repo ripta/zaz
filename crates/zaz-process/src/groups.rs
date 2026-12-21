@@ -8,6 +8,10 @@
 //! spawn, and a group tracked after it is signalled at once, under the same lock as the insert.
 //! The registry stays non-empty while any reservation is held, so a waiter never misses a command
 //! that has yet to spawn.
+//!
+//! A run tracked with [`crate::StreamingRun::tracked_in`] keeps its group recorded, and its leader
+//! unreaped, while a stop may still have a signal to send. The group ID cannot be recycled
+//! meanwhile, so the stop's SIGKILL reaches a member that outlived the leader.
 
 use nix::sys::signal::Signal;
 use std::collections::HashSet;
@@ -92,6 +96,10 @@ impl GroupRegistry {
     }
 
     /// Send SIGTERM to every recorded group, and to every group tracked from now on.
+    ///
+    /// A tracked run whose leader has exited then waits for [`GroupRegistry::kill`] while a
+    /// member of its group holds its output open. Follow a `terminate` with a `kill` once the
+    /// grace period is over.
     pub fn terminate(&self) {
         self.signal(Signal::SIGTERM);
     }
@@ -110,6 +118,24 @@ impl GroupRegistry {
         for pgid in state.groups.iter() {
             let _ = SignalHandler::send_to_group(*pgid as i32, signal);
         }
+    }
+}
+
+impl GroupGuard {
+    /// The strongest signal a stop has sent to this group, if any.
+    pub fn stop(&self) -> Option<Signal> {
+        lock(&self.state).stop
+    }
+
+    /// Remove the group from the registry, and return the strongest signal a stop sent it.
+    ///
+    /// Both happen under one lock. A stop that lands later no longer signals this group, and one
+    /// that landed earlier is always reported.
+    pub fn release(self) -> Option<Signal> {
+        let mut state = lock(&self.state);
+        state.groups.remove(&self.pgid);
+
+        state.stop
     }
 }
 
@@ -146,6 +172,31 @@ mod tests {
 
         drop(guard);
         assert!(registry.is_empty());
+    }
+
+    /// A run decides whether to send the last signal from what `release` returns. Catches a
+    /// release that forgets the stop, or one that leaves its group recorded.
+    #[test]
+    fn a_released_guard_reports_the_stop_and_leaves_the_registry() {
+        let registry = GroupRegistry::new();
+
+        assert_eq!(registry.track(4_000_000).release(), None);
+        assert!(registry.is_empty());
+
+        // The stop signals whatever is tracked after it, so the group has to be one this test owns.
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+
+        registry.terminate();
+        let guard = registry.track(child.id());
+        assert_eq!(guard.stop(), Some(Signal::SIGTERM));
+        assert_eq!(guard.release(), Some(Signal::SIGTERM));
+        assert!(registry.is_empty());
+
+        child.wait().unwrap();
     }
 
     /// Catches a waiter that sees an empty registry while a command is still on its way to spawn.
