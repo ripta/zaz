@@ -35,6 +35,59 @@ on_change_only = true
     config_path
 }
 
+/// A pattern is relative to the config directory, so one that names a file beside the config, or
+/// a path under a subdirectory, fires on a save. Catches a watcher that tests the glob against the
+/// absolute event path only, where neither pattern can match. The temporary directory sits under
+/// a symlink on macOS, so this also covers an event path reported through the canonical directory.
+#[test]
+fn patterns_without_a_leading_wildcard_trigger_on_a_save() {
+    let temp = TempDir::new().unwrap();
+    let config_path = temp.path().join("zaz.toml");
+    std::fs::write(
+        &config_path,
+        r#"
+[settings]
+debounce = "20ms"
+
+[[group]]
+name = "root"
+patterns = ["root.txt"]
+
+[[group.task]]
+name = "on-change"
+command = "echo ROOT-PATTERN-FIRED"
+on_change_only = true
+
+[[group]]
+name = "nested"
+patterns = ["sub/*.txt"]
+
+[[group.task]]
+name = "on-change"
+command = "echo NESTED-PATTERN-FIRED"
+on_change_only = true
+"#,
+    )
+    .unwrap();
+    let socket_path = temp.path().join("daemon.sock");
+    std::fs::create_dir(temp.path().join("sub")).unwrap();
+    std::fs::write(temp.path().join("root.txt"), "initial\n").unwrap();
+    std::fs::write(temp.path().join("sub/nested.txt"), "initial\n").unwrap();
+
+    let _guard = StartedDaemon::launch(temp.path(), &config_path, &socket_path);
+
+    std::fs::write(temp.path().join("root.txt"), "changed\n").unwrap();
+    std::fs::write(temp.path().join("sub/nested.txt"), "changed\n").unwrap();
+
+    for marker in ["ROOT-PATTERN-FIRED", "NESTED-PATTERN-FIRED"] {
+        let lines = await_log_lines(&socket_path, None, "*", marker, 1, Duration::from_secs(10));
+        assert!(
+            lines.iter().any(|l| l.content.contains(marker)),
+            "{marker} missing: {lines:?}"
+        );
+    }
+}
+
 #[test]
 fn file_change_triggers_on_change_only_task() {
     let temp = TempDir::new().unwrap();

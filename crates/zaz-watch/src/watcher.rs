@@ -400,7 +400,12 @@ mod tests {
     }
 
     fn all_files() -> PatternSet {
-        PatternSet::new(&["**/*".to_string()], &["**/.*".to_string()]).unwrap()
+        PatternSet::new(
+            &["**/*".to_string()],
+            &["**/.*".to_string()],
+            Path::new("/"),
+        )
+        .unwrap()
     }
 
     #[test]

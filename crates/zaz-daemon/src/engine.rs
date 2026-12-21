@@ -1815,8 +1815,8 @@ impl Engine {
 
         for group in &config.groups {
             // Create pattern set for this group
-            let patterns =
-                PatternSet::new(&group.patterns, &group.ignore).map_err(DaemonError::Watch)?;
+            let patterns = PatternSet::new(&group.patterns, &group.ignore, &config_dir)
+                .map_err(DaemonError::Watch)?;
             group_patterns.insert(group.name.clone(), patterns);
             groups.insert(
                 group.name.clone(),
@@ -4153,7 +4153,8 @@ impl Engine {
         for group in &new_config.groups {
             patterns.insert(
                 group.name.clone(),
-                PatternSet::new(&group.patterns, &group.ignore).map_err(DaemonError::Watch)?,
+                PatternSet::new(&group.patterns, &group.ignore, config_dir)
+                    .map_err(DaemonError::Watch)?,
             );
             built.insert(
                 group.name.clone(),
@@ -4393,7 +4394,9 @@ impl Engine {
             ignores.extend(group.ignore.clone());
         }
 
-        PatternSet::new(&includes, &ignores).map_err(DaemonError::Watch)
+        let config_dir = self.config_path.parent().unwrap_or(Path::new("."));
+
+        PatternSet::new(&includes, &ignores, config_dir).map_err(DaemonError::Watch)
     }
 
     // =========================================================================
