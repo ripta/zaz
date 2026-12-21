@@ -360,6 +360,9 @@ pub struct LogBuffer {
     offset_failed: HashMap<(String, usize), FailedOffsetPage>,
     /// Logs keyed by process name.
     logs: HashMap<String, VecDeque<StoredLog>>,
+    /// Per process, the timestamp of the newest line the per-process cap dropped. The merged
+    /// tail is complete only above the highest of these.
+    evicted_through: HashMap<String, u64>,
     /// Maximum lines to keep per process.
     max_lines: usize,
     /// Active filter pattern (hides non-matching lines).
@@ -412,6 +415,7 @@ impl LogBuffer {
             mode: ReadMode::Numbered,
             offset_failed: HashMap::new(),
             logs: HashMap::new(),
+            evicted_through: HashMap::new(),
             max_lines: DEFAULT_MAX_LINES,
             filter: None,
             search: None,
@@ -432,6 +436,7 @@ impl LogBuffer {
             mode: ReadMode::Numbered,
             offset_failed: HashMap::new(),
             logs: HashMap::new(),
+            evicted_through: HashMap::new(),
             max_lines,
             filter: None,
             search: None,
@@ -448,49 +453,42 @@ impl LogBuffer {
 
     /// Add a log line for a process.
     pub fn push(&mut self, log: LogLine) {
-        self.local_received_total += 1;
-        *self
-            .local_received_counts
-            .entry(log.process.clone())
-            .or_default() += 1;
-
-        let buffer = self.logs.entry(log.process).or_default();
-        buffer.push_back(StoredLog {
-            timestamp: log.timestamp,
-            content: sanitize_log_content(&log.content),
-            source: log.source,
-        });
-
-        // Enforce max lines
-        while buffer.len() > self.max_lines {
-            buffer.pop_front();
-        }
+        self.store(log.process, log.content, log.timestamp, log.source);
     }
 
     /// Add a log line with process, content, timestamp, and source directly.
     pub fn push_line(&mut self, process: &str, content: String, timestamp: u64, source: LogSource) {
+        self.store(process.to_string(), content, timestamp, source);
+    }
+
+    fn store(&mut self, process: String, content: String, timestamp: u64, source: LogSource) {
         self.local_received_total += 1;
         *self
             .local_received_counts
-            .entry(process.to_string())
+            .entry(process.clone())
             .or_default() += 1;
 
-        let buffer = self.logs.entry(process.to_string()).or_default();
+        let buffer = self.logs.entry(process.clone()).or_default();
         buffer.push_back(StoredLog {
             timestamp,
             content: sanitize_log_content(&content),
             source,
         });
 
-        // Enforce max lines
+        let mut newest_dropped = None;
         while buffer.len() > self.max_lines {
-            buffer.pop_front();
+            newest_dropped = buffer.pop_front().map(|log| log.timestamp);
+        }
+        if let Some(dropped) = newest_dropped {
+            let mark = self.evicted_through.entry(process).or_insert(0);
+            *mark = (*mark).max(dropped);
         }
     }
 
     /// Clear all logs.
     pub fn clear_all(&mut self) {
         self.logs.clear();
+        self.evicted_through.clear();
         self.page_caches.clear();
         self.daemon_total_counts.clear();
         self.local_received_counts.clear();
@@ -505,6 +503,7 @@ impl LogBuffer {
         if let Some(buffer) = self.logs.get_mut(process) {
             buffer.clear();
         }
+        self.evicted_through.remove(process);
         self.page_caches.remove(process);
         self.daemon_total_counts.remove(process);
         self.local_received_counts.remove(process);
@@ -1006,10 +1005,7 @@ impl LogBuffer {
 
         // Compute tail data
         let tail_data: Vec<(&str, &StoredLog)> = if name == "*" {
-            self.all_logs_combined_raw()
-                .into_iter()
-                .map(|(proc, _idx, log)| (proc, log))
-                .collect()
+            self.offset_tail()
         } else {
             self.logs
                 .get(name)
@@ -1193,7 +1189,7 @@ impl LogBuffer {
 
         let total = self.raw_total_count(name);
         let tail_len = if name == "*" {
-            self.total_len()
+            self.offset_tail().len()
         } else {
             self.len_for(name)
         };
@@ -1271,6 +1267,21 @@ impl LogBuffer {
             Some(cutoff) => cutoff.daemon_base.map(|base| base + visible_offset),
             None => Some(visible_offset),
         }
+    }
+
+    /// The merged lines that stand for the end of the daemon's offset order.
+    ///
+    /// The cap trims each process on its own, so a quiet process keeps lines far older than a
+    /// noisy one's oldest. Below the newest line the cap dropped, the merge has holes. Only the
+    /// lines above it are a run of the daemon's newest rows. A line that ties the dropped one may
+    /// sit on either side of it, so it is left to the offset pages too.
+    fn offset_tail(&self) -> Vec<(&str, &StoredLog)> {
+        let through = self.evicted_through.values().copied().max();
+        self.all_logs_combined_raw()
+            .into_iter()
+            .filter(|(_, _, log)| through.map_or(true, |t| log.timestamp > t))
+            .map(|(process, _, log)| (process, log))
+            .collect()
     }
 
     fn all_logs_combined_raw(&self) -> Vec<(&str, usize, &StoredLog)> {
@@ -2388,6 +2399,42 @@ mod tests {
         // The walk crossed the seam at row 500 and ended at the newest window.
         assert_eq!(anchor, buffer.log_bottom("*", 20));
         assert_eq!(anchor, 980);
+    }
+
+    /// The local cap trims a noisy process's buffer while a quiet process keeps its oldest lines.
+    /// The tail the view serves must still be the daemon's newest rows, so a quiet process's
+    /// old line never shows among the newest rows.
+    #[test]
+    fn a_legacy_tail_trimmed_per_process_still_lines_up_with_the_daemon() {
+        let line = |i: u64, process: &str| LogLine {
+            timestamp: i * 10,
+            process: process.to_string(),
+            group: None,
+            content: format!("{process} {i}"),
+            source: LogSource::Process,
+        };
+        let mut rows: Vec<LogLine> = (0..3).map(|i| line(i, "quiet")).collect();
+        rows.extend((3..203).map(|i| line(i, "noisy")));
+
+        let mut buffer = LogBuffer::with_max_lines(50);
+        buffer.set_mode(ReadMode::Legacy);
+        for row in &rows {
+            buffer.push(row.clone());
+        }
+        buffer.set_total_count("*", rows.len());
+
+        let anchor = Some(140);
+        answer_offset_pages(&mut buffer, &rows, anchor, 20);
+        let view = buffer.log_view("*", anchor, 20);
+
+        assert_eq!(view.first_position, 140);
+        for (i, entry) in view.entries.iter().enumerate() {
+            let position = view.first_position + i;
+            let entry = entry
+                .as_ref()
+                .unwrap_or_else(|| panic!("row {position} not loaded"));
+            assert_eq!(entry.log.content, rows[position].content, "row {position}");
+        }
     }
 
     #[test]
