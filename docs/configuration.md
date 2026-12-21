@@ -107,6 +107,14 @@ test_flags = "-v --race"
 Substitutions use `${name}` syntax. Use `\$` to write a literal `$` that
 is not treated as the start of a substitution.
 
+A name that neither `[variables]` nor a built-in below defines is a
+validation error in a task or service `command`, a lifecycle hook, and
+`ready_check`. `zaz check` finds it, and a config holding one does not load.
+
+A `zaz reload` that adds, removes, or changes a variable rebuilds every group
+whose config names it, so its running services restart with the new value.
+Groups that never name it keep running.
+
 ### Built-in variables
 
 In addition to user-defined variables, zaz expands the following names
@@ -707,6 +715,7 @@ Codes appear in `zaz check --json`, in a `load_error`, and in reload results.
 | `env_watch_without_command` | `env_watch` at a level with no `env_command`. |
 | `env_command_file_builtin` | `${zaz:files}`, `${zaz:dirs}`, or `${zaz:prefix}` in an `env_command`. |
 | `env_command_undefined_variable` | An `env_command` uses a name that `[variables]` lacks. |
+| `undefined_variable` | A task or service command field uses a name that `[variables]` lacks. |
 | `env_command_malformed_variable` | An `env_command` has a `${` with no closing brace. |
 | `invalid_env_passthrough` | An `env_passthrough` entry is not a name or a `PREFIX_*` pattern. |
 | `env_file_missing` | The file does not exist. |
@@ -850,6 +859,7 @@ human message.
 | Empty service command field | `group '{g}': service '{n}' has empty {field}` |
 | Duplicate service name | `group '{g}': duplicate service name '{n}'` |
 | File-context built-in in a service command field | `group '{g}': service '{n}' {field} references ${b}, ...` |
+| Undefined variable in a task or service command field | `group '{g}': {task or service} '{n}' {field} references ${name}, which [variables] does not define` |
 | Conflicting stop mechanism | `group '{g}': service '{n}' sets both signal and stop_command` |
 | Kill timeout without a kill command | `group '{g}': service '{n}' sets kill_timeout without a kill_command` |
 | Readiness tuning without a check | `group '{g}': service '{n}' sets {field} without a ready_check` |

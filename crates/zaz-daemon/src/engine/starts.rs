@@ -558,6 +558,7 @@ fn spawn_cleanup_driver(driver: CleanupDriver, log_tx: LogSender) {
             &group,
             &silence,
             &log_tx,
+            None,
         )
         .await;
     });

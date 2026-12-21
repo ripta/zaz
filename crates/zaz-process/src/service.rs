@@ -4,7 +4,7 @@ use crate::executor::{CommandOutput, OutputLine, StreamingRun};
 use crate::pty::{ManagedChild, OutputPipes};
 use crate::{Executor, ProcessError, SignalHandler};
 use nix::sys::signal::Signal;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -131,6 +131,36 @@ struct OutlivingHook {
     expired: ExpiredDeadline,
 }
 
+/// How far a stop or kill hook's driver has got with the hook's output.
+///
+/// The hook's process can be done while its driver is still forwarding what it printed, and its
+/// footer always comes after. `finished` cannot say when that ends: it also guards a kill against
+/// a reused process group, so it rises with the process. A shutdown waits on `done` instead, and
+/// reads `forwarded` to tell a driver that is still making progress from one that stalled.
+#[derive(Debug, Clone, Default)]
+struct HookOutput {
+    done: Arc<AtomicBool>,
+    forwarded: Arc<AtomicU64>,
+}
+
+/// Held by a hook's driver until it has logged the hook's footer. Counts each line it forwards,
+/// and marks the hook's output done when dropped.
+#[derive(Debug)]
+pub struct HookOutputGuard(HookOutput);
+
+impl HookOutputGuard {
+    /// Count one forwarded line.
+    pub fn record_line(&self) {
+        self.0.forwarded.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Drop for HookOutputGuard {
+    fn drop(&mut self) {
+        self.0.done.store(true, Ordering::Release);
+    }
+}
+
 /// A lifecycle hook handed to the caller to drive to completion.
 ///
 /// Driving it elsewhere is what keeps a cancelled poll from dropping the hook's child. The
@@ -138,6 +168,7 @@ struct OutlivingHook {
 /// a hook that outlives the stop timeout.
 pub struct HookRun {
     run: StreamingRun,
+    output: HookOutput,
 
     // The guard lives on the handle rather than inside `stream`, so a driver dropped before
     // it was ever polled still clears the flag. Reporting a hook nobody is driving as
@@ -154,6 +185,12 @@ impl HookRun {
         let _guard = self._guard;
 
         self.run.stream(output_tx).await
+    }
+
+    /// The guard the driver holds until the hook's footer is logged. Take it before the driver
+    /// is spawned, so a driver dropped before it runs still marks the output done.
+    pub fn output_guard(&self) -> HookOutputGuard {
+        HookOutputGuard(self.output.clone())
     }
 }
 
@@ -419,6 +456,7 @@ pub struct Service {
     kill_deadline: Option<Instant>,
     hook: Option<TrackedHook>,
     outliving_hooks: Vec<OutlivingHook>,
+    hook_outputs: Vec<HookOutput>,
     cleanup: Option<TrackedCleanup>,
     ready: Option<ReadyState>,
     silence: LiveSilence,
@@ -440,6 +478,7 @@ impl Service {
             kill_deadline: None,
             hook: None,
             outliving_hooks: Vec::new(),
+            hook_outputs: Vec::new(),
             cleanup: None,
             ready: None,
             silence,
@@ -615,10 +654,37 @@ impl Service {
             });
         }
 
+        let output = HookOutput::default();
+        self.hook_outputs
+            .retain(|output| !output.done.load(Ordering::Acquire));
+        self.hook_outputs.push(output.clone());
+
         Ok(HookRun {
             run,
+            output,
             _guard: FinishedOnDrop(finished),
         })
+    }
+
+    /// The lines forwarded so far by the drivers of this service's stop and kill hooks that have
+    /// not logged their footers yet. `None` once every one has.
+    ///
+    /// A caller about to let go of the service's output waits while this is `Some`, and reads the
+    /// count to see whether the drivers are still making progress.
+    pub fn pending_hook_output(&mut self) -> Option<u64> {
+        self.hook_outputs
+            .retain(|output| !output.done.load(Ordering::Acquire));
+
+        if self.hook_outputs.is_empty() {
+            return None;
+        }
+
+        Some(
+            self.hook_outputs
+                .iter()
+                .map(|output| output.forwarded.load(Ordering::Relaxed))
+                .sum(),
+        )
     }
 
     /// Returns true while a stop or kill hook this service started is still running. That

@@ -26,8 +26,8 @@ use tokio::sync::{mpsc, watch, Notify};
 use zaz_config::{Config, Group, LogStorageBackend};
 use zaz_process::{
     describe_signal, CancelHandle, CommandOutput, Executor, ExpiredDeadline, GroupRegistry,
-    HookRun, KillAction, LiveSilence, OutputLine, OutputPipes, ProcessError, ReadyPoll, Service,
-    StopEscalation, TaskRunner, TERMINATE_GRACE,
+    HookOutputGuard, HookRun, KillAction, LiveSilence, OutputLine, OutputPipes, ProcessError,
+    ReadyPoll, Reservation, Service, StopEscalation, TaskRunner, TERMINATE_GRACE,
 };
 use zaz_vars::Context;
 use zaz_watch::{FileEvent, PatternSet, Watcher, WatcherConfig};
@@ -41,6 +41,10 @@ const SERVICE_RESTART_TASK_ID: &str = "__service_restart__";
 
 /// How long a process group gets to exit after SIGKILL before a shutdown stops waiting on it.
 const KILL_GRACE: Duration = Duration::from_secs(1);
+
+/// The longest a shutdown waits for hook drivers to finish forwarding what their hooks printed.
+/// It stops sooner when no line has been forwarded for [`KILL_GRACE`].
+const HOOK_OUTPUT_CAP: Duration = Duration::from_secs(5);
 
 /// How often the ledger of spawned process groups drops the ones that have died.
 const LEDGER_PRUNE_CADENCE: Duration = Duration::from_secs(1);
@@ -81,7 +85,6 @@ struct TaskCompletion {
 }
 
 /// Context for executing a single task in a spawned task.
-#[derive(Clone)]
 struct TaskExecutionContext {
     /// Unique task identifier ("group_name:task_name").
     task_id: String,
@@ -99,6 +102,9 @@ struct TaskExecutionContext {
     silence: zaz_config::Silence,
     /// Where the task's process group is recorded while it runs.
     groups: GroupRegistry,
+    /// Holds the task's place in `groups` from the moment it is handed to the runtime, so a
+    /// shutdown waits for a task that has not spawned yet.
+    _reservation: Reservation,
     /// The clock the finish is read from.
     clock: SharedClock,
 }
@@ -294,12 +300,17 @@ async fn execute_task(ctx: TaskExecutionContext, log_tx: TaskLogSender) -> TaskC
     let (output_tx, mut output_rx) = mpsc::unbounded_channel::<OutputLine>();
 
     // Run command with streaming. The group is recorded from spawn to completion so an interrupt
-    // can reach it.
+    // can reach it. A task that reaches its spawn after a stop never starts. One whose stop lands
+    // between the check and the track is signalled by the track.
     let command_future = async {
+        if ctx.groups.is_stopping() {
+            return Ok(None);
+        }
+
         let run = task_runner.spawn_streaming(&ctx.command)?;
         let _tracked = run.pgid().map(|pgid| ctx.groups.track(pgid));
 
-        run.stream(output_tx).await
+        run.stream(output_tx).await.map(Some)
     };
     tokio::pin!(command_future);
 
@@ -327,7 +338,28 @@ async fn execute_task(ctx: TaskExecutionContext, log_tx: TaskLogSender) -> TaskC
     let finished_at = ctx.clock.now();
 
     match result {
-        Ok(output) => {
+        Ok(None) => {
+            tracing::info!(task = %ctx.task_name, "task not started: stopping");
+            let _ = log_tx
+                .send(
+                    LogLine::daemon(&ctx.task_name, "not started: stopping")
+                        .with_group(ctx.group_name.clone()),
+                )
+                .await;
+
+            TaskCompletion {
+                task_id: ctx.task_id,
+                group_name: ctx.group_name,
+                task_name: ctx.task_name,
+                success: false,
+                status: ProcessStatus::Failed,
+                duration_ms: None,
+                exit_code: None,
+                finished_at,
+                generation: ctx.generation,
+            }
+        }
+        Ok(Some(output)) => {
             // A process killed by a signal has no exit code, and that is a failure.
             let is_success = output.exit_code == Some(0);
             let status = if is_success {
@@ -712,11 +744,26 @@ fn spawn_hook_driver(
     silence: LiveSilence,
     log_tx: LogSender,
 ) {
+    // Taken before the spawn, so a task dropped before it runs still marks the output done.
+    let progress = hook.output_guard();
+
     tokio::spawn(async move {
         let (output_tx, output_rx) = mpsc::unbounded_channel::<OutputLine>();
         let run = hook.stream(output_tx);
 
-        drive_hook(kind, run, output_rx, &name, &group_name, &silence, &log_tx).await;
+        drive_hook(
+            kind,
+            run,
+            output_rx,
+            &name,
+            &group_name,
+            &silence,
+            &log_tx,
+            Some(&progress),
+        )
+        .await;
+
+        drop(progress);
     });
 }
 
@@ -852,6 +899,9 @@ async fn start_ready_probe(
 ///
 /// The header is logged by the caller, before the hook is spawned, so a hook that fails to
 /// spawn still reports the command it would have run.
+///
+/// `progress` counts each forwarded line, for a stop or kill hook a shutdown may wait on.
+#[allow(clippy::too_many_arguments)]
 async fn drive_hook(
     kind: HookKind,
     run: impl Future<Output = Result<CommandOutput, ProcessError>>,
@@ -860,6 +910,7 @@ async fn drive_hook(
     group_name: &str,
     silence: &LiveSilence,
     log_tx: &LogSender,
+    progress: Option<&HookOutputGuard>,
 ) {
     let start = std::time::Instant::now();
 
@@ -870,14 +921,19 @@ async fn drive_hook(
             biased;
 
             result = &mut run => {
+                #[cfg(test)]
+                hook_driver_gate::wait().await;
+
                 while let Some(line) = output_rx.recv().await {
                     forward_hook_line(line, name, group_name, silence, log_tx).await;
+                    progress.inspect(|guard| guard.record_line());
                 }
                 break result;
             }
 
             Some(line) = output_rx.recv() => {
                 forward_hook_line(line, name, group_name, silence, log_tx).await;
+                progress.inspect(|guard| guard.record_line());
             }
         }
     };
@@ -1142,7 +1198,7 @@ pub(crate) struct BusySnapshot {
 
 /// The whole of a shutdown, given the longest stop among the services.
 fn shutdown_budget(longest_service_stop: Duration) -> Duration {
-    longest_service_stop.max(TERMINATE_GRACE) + KILL_GRACE + KILL_GRACE
+    longest_service_stop.max(TERMINATE_GRACE) + KILL_GRACE + KILL_GRACE + HOOK_OUTPUT_CAP
 }
 
 /// The core orchestration engine.
@@ -2690,6 +2746,7 @@ impl Engine {
             executor,
             silence,
             groups: self.task_groups.clone(),
+            _reservation: self.task_groups.reserve(),
             clock: self.clock.clone(),
         };
 
@@ -3409,16 +3466,18 @@ impl Engine {
     /// force kills whatever is still running.
     ///
     /// A task still running is sent SIGTERM alongside the services, and SIGKILL once
-    /// [`TERMINATE_GRACE`] has passed.
+    /// [`TERMINATE_GRACE`] has passed. A task handed to the runtime but not spawned yet never
+    /// starts, and the wait covers it until it has given up.
     pub async fn shutdown(&mut self) -> Result<(), DaemonError> {
         tracing::info!("shutting down");
         self.state.status = DaemonStatus::Stopping;
 
+        // Latched even with nothing running, so a task still on its way to spawn sees it.
         let running_tasks = self.task_groups.pgids();
         if !running_tasks.is_empty() {
             tracing::info!(groups = ?running_tasks, "stopping running tasks");
-            self.task_groups.terminate();
         }
+        self.task_groups.terminate();
         let task_deadline = tokio::time::Instant::now() + TERMINATE_GRACE;
 
         let config_dir = self
@@ -3485,6 +3544,7 @@ impl Engine {
         // The drivers log the footers of the hooks that were killed. Waiting for them keeps those
         // lines in the flush below.
         self.wait_for_cleanups(None, KILL_GRACE).await;
+        self.wait_for_hook_output().await;
         self.close_run_record().await;
 
         // Drain any residual log lines from the ingestion channel and run the
@@ -3576,6 +3636,68 @@ impl Engine {
     ///
     /// The wait watches the group registry, not the completion channel. Processing a completion
     /// here would start the services of a group whose tasks had just finished.
+    /// Wait until every stop and kill hook driver has forwarded its hook's output and logged its
+    /// footer, so the flush that ends a shutdown keeps them.
+    ///
+    /// A hook's process is done before its driver is, so a noisy hook can leave lines still on
+    /// their way. The wait lasts while the drivers make progress. It stops when none has
+    /// forwarded a line for [`KILL_GRACE`], as when a process the hook left behind holds its
+    /// output open, or at [`HOOK_OUTPUT_CAP`]. Either way each hook still forwarding is named.
+    async fn wait_for_hook_output(&mut self) {
+        const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+        #[cfg(test)]
+        hook_driver_gate::mark_output_wait();
+
+        let started = Instant::now();
+        let mut last_progress = Instant::now();
+        let mut last_count = None;
+
+        while let Some(count) = self.pending_hook_output() {
+            if last_count != Some(count) {
+                last_count = Some(count);
+                last_progress = Instant::now();
+            }
+
+            if last_progress.elapsed() >= KILL_GRACE || started.elapsed() >= HOOK_OUTPUT_CAP {
+                self.warn_hook_output_left();
+                return;
+            }
+
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    /// The lines forwarded so far by every hook driver still running, or `None` when none is.
+    fn pending_hook_output(&mut self) -> Option<u64> {
+        let mut pending = None;
+
+        for group in self.groups.values_mut() {
+            for service in &mut group.services {
+                if let Some(count) = service.pending_hook_output() {
+                    pending = Some(pending.unwrap_or(0) + count);
+                }
+            }
+        }
+
+        pending
+    }
+
+    /// Report each service whose hook output may be cut short by the flush that follows.
+    fn warn_hook_output_left(&mut self) {
+        for (group_name, group) in self.groups.iter_mut() {
+            for service in &mut group.services {
+                if service.pending_hook_output().is_some() {
+                    tracing::warn!(
+                        service = %service.name(),
+                        group = %group_name,
+                        "a stop hook's output was still arriving at shutdown; its end may be missing"
+                    );
+                }
+            }
+        }
+    }
+
     async fn wait_for_task_groups(&self, deadline: tokio::time::Instant) {
         const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
@@ -5131,9 +5253,10 @@ fn calculate_group_status_from_tasks(
 
 /// Compute changes between the current and new configurations.
 ///
-/// A group is modified when its config changed, when any setting changed, or when the values
-/// evaluated from its sources changed. The unchanged groups keep their executors, so an edited
-/// `env_file` must mark its groups modified or they would keep stale values.
+/// A group is modified when its config changed, when any setting changed, when the values
+/// evaluated from its sources changed, or when a variable it names changed. The unchanged groups
+/// keep their executors and their running processes, so each of those must mark its groups
+/// modified or they would keep stale values.
 fn compute_config_diff(
     old_config: &Config,
     old_evaluated: &EvaluatedEnv,
@@ -5159,13 +5282,16 @@ fn compute_config_diff(
     let mut modified = Vec::new();
     let mut unchanged = Vec::new();
     let all_groups_modified = old_config.settings != new_config.settings;
+    let changed_variables = changed_variables(&old_config.variables, &new_config.variables);
 
     for new_group in new_groups {
         if let Some(old_group) = old_groups.iter().find(|g| g.name == new_group.name) {
             let env_changed =
                 old_evaluated.group(&new_group.name) != new_evaluated.group(&new_group.name);
+            let variables_changed =
+                !changed_variables.is_empty() && names_any_variable(new_group, &changed_variables);
 
-            if all_groups_modified || old_group != new_group || env_changed {
+            if all_groups_modified || old_group != new_group || env_changed || variables_changed {
                 modified.push(new_group.name.clone());
             } else {
                 unchanged.push(new_group.name.clone());
@@ -5178,6 +5304,44 @@ fn compute_config_diff(
         removed,
         modified,
         unchanged,
+    }
+}
+
+/// The variables a reload added, removed, or gave a new value.
+fn changed_variables<'a>(
+    old: &'a HashMap<String, String>,
+    new: &'a HashMap<String, String>,
+) -> std::collections::HashSet<&'a str> {
+    old.keys()
+        .chain(new.keys())
+        .filter(|name| old.get(*name) != new.get(*name))
+        .map(String::as_str)
+        .collect()
+}
+
+/// Whether any string in `group` references one of `names` as `${name}`.
+///
+/// Every string is scanned, not only the fields that expand, so a field added later cannot be
+/// missed. A reference in a field that never expands costs one needless rebuild. Variable values
+/// are inserted as written, never expanded again, so a group depends only on the names it holds.
+fn names_any_variable(group: &Group, names: &std::collections::HashSet<&str>) -> bool {
+    fn visit(value: &serde_json::Value, names: &std::collections::HashSet<&str>) -> bool {
+        match value {
+            serde_json::Value::String(text) => zaz_vars::references(text)
+                .iter()
+                .any(|name| names.contains(name)),
+            serde_json::Value::Array(items) => items.iter().any(|item| visit(item, names)),
+            serde_json::Value::Object(fields) => fields.iter().any(|(key, item)| {
+                visit(&serde_json::Value::String(key.clone()), names) || visit(item, names)
+            }),
+            _ => false,
+        }
+    }
+
+    match serde_json::to_value(group) {
+        Ok(value) => visit(&value, names),
+        // A group that cannot be inspected is rebuilt, since a stale one is the worse outcome.
+        Err(_) => true,
     }
 }
 
@@ -5229,6 +5393,46 @@ fn topological_sort(groups: &[Group]) -> Result<Vec<String>, DaemonError> {
     }
 
     Ok(result)
+}
+
+/// Lets a test hold a hook driver after its hook's process is done, and before it forwards the
+/// rest of the output and the footer. A test runs on one thread, and so do the drivers it
+/// spawns, so the gate is per thread and tests in parallel never share one.
+#[cfg(test)]
+mod hook_driver_gate {
+    use std::cell::{Cell, RefCell};
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+
+    thread_local! {
+        static GATE: RefCell<Option<Arc<Semaphore>>> = const { RefCell::new(None) };
+        static OUTPUT_WAIT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Record that a shutdown on this thread has begun waiting for hook output.
+    pub(super) fn mark_output_wait() {
+        OUTPUT_WAIT.with(|began| began.set(true));
+    }
+
+    /// Whether a shutdown on this thread has begun waiting for hook output.
+    pub(super) fn output_wait_began() -> bool {
+        OUTPUT_WAIT.with(Cell::get)
+    }
+
+    /// Close the gate on this thread. Opening it is adding a permit.
+    pub(super) fn install() -> Arc<Semaphore> {
+        let gate = Arc::new(Semaphore::new(0));
+        GATE.with(|cell| *cell.borrow_mut() = Some(Arc::clone(&gate)));
+
+        gate
+    }
+
+    pub(super) async fn wait() {
+        let gate = GATE.with(|cell| cell.borrow().clone());
+        if let Some(gate) = gate {
+            let _ = gate.acquire().await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6257,6 +6461,64 @@ mod tests {
         assert!(diff.removed.is_empty());
         assert!(diff.modified.is_empty());
         assert_eq!(diff.unchanged, vec!["a", "b"]);
+    }
+
+    fn config_with_greeting(greeting: Option<&str>) -> Config {
+        let mut config = test_config(vec![
+            test_group_with_command("greets", &["say"], "echo ${greeting}"),
+            test_group_with_command("plain", &["say"], "echo plain"),
+        ]);
+        if let Some(greeting) = greeting {
+            config
+                .variables
+                .insert("greeting".to_string(), greeting.to_string());
+        }
+        config
+            .variables
+            .insert("other".to_string(), "x".to_string());
+
+        config
+    }
+
+    /// A running group expanded its commands with the old values, so a change to a variable it
+    /// names has to rebuild it. Catches a diff that ignores `[variables]`.
+    #[test]
+    fn a_changed_variable_modifies_only_the_groups_that_name_it() {
+        let cases = [
+            ("changed", Some("hello"), Some("bye")),
+            ("added", None, Some("bye")),
+            ("removed", Some("hello"), None),
+        ];
+
+        for (case, old, new) in cases {
+            let diff = compute_config_diff(
+                &config_with_greeting(old),
+                &EvaluatedEnv::default(),
+                &config_with_greeting(new),
+                &EvaluatedEnv::default(),
+            );
+
+            assert_eq!(diff.modified, vec!["greets"], "{case}");
+            assert_eq!(diff.unchanged, vec!["plain"], "{case}");
+        }
+    }
+
+    /// Catches a fix that rebuilds every group whenever any variable changes.
+    #[test]
+    fn a_changed_variable_no_group_names_modifies_nothing() {
+        let old = config_with_greeting(Some("hello"));
+        let mut new = config_with_greeting(Some("hello"));
+        new.variables.insert("other".to_string(), "y".to_string());
+
+        let diff = compute_config_diff(
+            &old,
+            &EvaluatedEnv::default(),
+            &new,
+            &EvaluatedEnv::default(),
+        );
+
+        assert!(diff.modified.is_empty(), "{:?}", diff.modified);
+        assert_eq!(diff.unchanged, vec!["greets", "plain"]);
     }
 
     #[test]
@@ -8065,13 +8327,13 @@ no_pty = true
         let config_path = temp_dir.path().join("zaz.toml");
         let trace_path = temp_dir.path().join("trace");
 
-        // `${missing}` is undefined, and config load does not reject undefined variables, so
-        // the hook can only fail at spawn time.
+        // An unclosed `${` loads, since only undefined names are rejected at load, so the hook
+        // can only fail at spawn time.
         write_hook_trace_config(
             &config_path,
             &trace_path,
             "; sleep 30",
-            &format!("echo cleanup-${{missing}} >> '{}'", trace_path.display()),
+            &format!("echo cleanup-${{missing >> '{}'", trace_path.display()),
             "",
         );
 
@@ -8095,7 +8357,7 @@ no_pty = true
         );
         assert!(
             logs.iter()
-                .any(|line| line == "cleanup skipped: undefined variable: ${missing}"),
+                .any(|line| line.starts_with("cleanup skipped: malformed variable syntax")),
             "expansion failure was not reported: {:?}",
             logs
         );
@@ -8414,7 +8676,7 @@ stop_timeout = "45s"
 
         let engine = Engine::new(&config_path).unwrap();
 
-        assert_eq!(engine.stop_budget(), Duration::from_secs(47));
+        assert_eq!(engine.stop_budget(), Duration::from_secs(52));
     }
 
     /// The stop budget covers a kill hook's own window. Catches a budget that a supervisor
@@ -8455,7 +8717,7 @@ kill_command = "true"
 
         let engine = Engine::new(&config_path).unwrap();
 
-        assert_eq!(engine.stop_budget(), Duration::from_secs(37));
+        assert_eq!(engine.stop_budget(), Duration::from_secs(42));
     }
 
     /// With no service to wait on, the budget still covers a task that ignores SIGTERM.
@@ -8469,7 +8731,7 @@ kill_command = "true"
 
         let engine = Engine::new(&config_path).unwrap();
 
-        assert_eq!(engine.stop_budget(), Duration::from_secs(4));
+        assert_eq!(engine.stop_budget(), Duration::from_secs(9));
     }
 
     #[tokio::test]
@@ -8887,6 +9149,62 @@ stop_timeout = "{timeout}"
         assert_eq!(out, b"[p] line\n");
     }
 
+    /// A stop hook's footer, and what it printed, are stored by the time a shutdown returns.
+    ///
+    /// Catches a shutdown that flushes once the hook's process is done while its driver is still
+    /// forwarding. The gate holds the driver right after the process ends, which is the moment
+    /// a noisy hook's driver can still have lines queued. It opens once the shutdown waits for
+    /// hook output. A shutdown that never waits has flushed and returned by the time the
+    /// three-second fallback opens it.
+    #[tokio::test]
+    async fn a_shutdown_waits_for_a_stop_hook_driver_to_log_its_footer() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let paths = hook_paths(temp_dir.path());
+
+        write_stop_hook_config(
+            &paths,
+            "20s",
+            true,
+            &format!(
+                r#"stop_command = "echo late-line; kill -KILL $(cat '{}')""#,
+                paths.pid.display()
+            ),
+        );
+
+        let mut engine = stubborn_engine(&paths.config);
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+        wait_until_trapping(&paths.ready).await;
+
+        let store = engine.log_handle();
+        let gate = hook_driver_gate::install();
+        let release = async {
+            let fallback = Instant::now() + Duration::from_secs(3);
+            while !hook_driver_gate::output_wait_began() && Instant::now() < fallback {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            gate.add_permits(1);
+        };
+        let (result, ()) = tokio::join!(engine.shutdown(), release);
+        result.unwrap();
+
+        let lines = store.get("hooked", Some(10)).unwrap();
+        let tail: Vec<&str> = lines.iter().map(|line| line.content.as_str()).collect();
+
+        assert!(
+            tail.contains(&"late-line"),
+            "the stop hook's output was lost: {tail:?}"
+        );
+        assert!(
+            tail.last()
+                .is_some_and(|line| line.starts_with("stop completed")),
+            "the stop hook's footer was lost: {tail:?}"
+        );
+    }
+
     /// A stop hook that prints more than the log channel holds must not stall the shutdown.
     /// Catches a shutdown that awaits the stop with nothing reading the channel, so the hook
     /// blocks on its output until the stop timeout kills the service.
@@ -9235,15 +9553,15 @@ stop_timeout = "{timeout}"
         let temp_dir = TempDir::new().unwrap();
         let paths = hook_paths(temp_dir.path());
 
-        // `${missing}` is undefined, and config load does not reject undefined variables, so
-        // the hook can only fail at stop time. The service does not trap SIGTERM, so the
-        // fallback signal is enough to stop it.
+        // An unclosed `${` loads, since only undefined names are rejected at load, so the hook
+        // can only fail at stop time. The service does not trap SIGTERM, so the fallback signal
+        // is enough to stop it.
         write_stop_hook_config(
             &paths,
             "5s",
             false,
             &format!(
-                r#"stop_command = "echo stop-${{missing}} >> '{}'""#,
+                r#"stop_command = "echo stop-${{missing >> '{}'""#,
                 paths.trace.display()
             ),
         );
@@ -9267,7 +9585,7 @@ stop_timeout = "{timeout}"
         );
         assert!(
             logs.iter()
-                .any(|line| line == "stop skipped: undefined variable: ${missing}"),
+                .any(|line| line.starts_with("stop skipped: malformed variable syntax")),
             "expansion failure was not reported: {:?}",
             logs
         );
@@ -9861,7 +10179,7 @@ no_pty = true
 
         write_ready_check_config(
             &config_path,
-            "ready_check = \"test -f ${no_such_variable}\"\n\
+            "ready_check = \"test -f ${no_such_variable\"\n\
              ready_poll_interval = \"20ms\"\n\
              ready_timeout = \"10s\"",
         );
@@ -9885,6 +10203,46 @@ no_pty = true
                 .any(|line| line.starts_with("ready check skipped:")),
             "the failed expansion must be reported: {:?}",
             logs
+        );
+    }
+
+    /// A task handed to the runtime but not yet spawned when a shutdown begins never starts.
+    ///
+    /// Catches a shutdown that signals only the groups already recorded. The task here has not
+    /// been polled when `shutdown` runs, so it would spawn afterwards, unsignalled and unwaited,
+    /// and write its marker after the daemon was gone.
+    #[tokio::test]
+    async fn a_task_scheduled_before_shutdown_never_starts_after_it() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        let marker = temp_dir.path().join("ran-after-shutdown");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[[group]]
+name = "app"
+patterns = ["*.never-matches"]
+
+[[group.task]]
+name = "late"
+command = "sleep 0.2; touch '{marker}'"
+"#,
+                marker = marker.display(),
+            ),
+        )
+        .unwrap();
+
+        let mut engine = Engine::new(&config_path).unwrap();
+        engine.startup().await.unwrap();
+        engine.shutdown().await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(
+            !marker.exists(),
+            "a task scheduled before the shutdown started and ran after it"
         );
     }
 
@@ -10824,6 +11182,7 @@ command = "true"
     async fn a_task_finish_is_the_exit_time_even_when_the_drain_is_late() {
         let mut engine = create_test_engine(vec![test_group_with_command("g", &["t"], "true")]);
         let clock = ManualClock::at(5_000);
+        let registry = GroupRegistry::new();
 
         let ctx = TaskExecutionContext {
             task_id: "g:t".to_string(),
@@ -10833,7 +11192,8 @@ command = "true"
             command: "true".to_string(),
             executor: engine.groups["g"].task_executor(0),
             silence: zaz_config::Silence::None,
-            groups: GroupRegistry::new(),
+            _reservation: registry.reserve(),
+            groups: registry,
             clock: clock.clone(),
         };
         let log_tx = TaskLogSender {
@@ -12502,7 +12862,7 @@ no_pty = true
         write_service_config(
             &config_path,
             "",
-            "[[group.service]]\nname = \"s\"\nno_pty = true\ncommand = \"echo ${NOPE_UNSET}; sleep 30\"\n",
+            "[[group.service]]\nname = \"s\"\nno_pty = true\ncommand = \"echo ${NOPE_UNSET; sleep 30\"\n",
         );
 
         let mut engine = stubborn_engine(&config_path);
@@ -12524,8 +12884,9 @@ no_pty = true
         assert_eq!(group, GroupStatus::Failed);
         assert_eq!(service, ProcessStatus::Failed);
         assert!(
-            logs.iter().any(|line| line.contains("NOPE_UNSET")),
-            "the log names the variable: {logs:?}"
+            logs.iter()
+                .any(|line| line.contains("malformed variable syntax")),
+            "the log names the cause: {logs:?}"
         );
     }
 
@@ -12762,7 +13123,7 @@ no_pty = true
         write_service_config(
             &config_path,
             "",
-            "[[group.service]]\nname = \"broken\"\ncommand = \"echo ${undefined_var}\"\n\n\
+            "[[group.service]]\nname = \"broken\"\ncommand = \"echo ${undefined_var\"\n\n\
              [[group.service]]\nname = \"loop\"\nno_pty = true\ncommand = \"exit 1\"\n",
         );
 

@@ -17,12 +17,12 @@ pub use ansi::strip_ansi;
 pub use capture::{capture, CancelHandle, CaptureError, CaptureSpec, Captured, TERMINATE_GRACE};
 pub use error::ProcessError;
 pub use executor::{describe_signal, CommandOutput, Executor, OutputLine, SpawnHook, StreamingRun};
-pub use groups::{GroupGuard, GroupRegistry};
+pub use groups::{GroupGuard, GroupRegistry, Reservation};
 pub use launcher::{DaemonLauncher, LaunchHandle};
 pub use pty::{ManagedChild, OutputPipes};
 pub use service::{
-    CleanupDoneGuard, CleanupRun, ExpiredDeadline, HookRun, KillAction, LiveSilence, ReadyPoll,
-    ReadyProbeRun, Service, ServiceExitInfo, ServiceState, StopEscalation,
+    CleanupDoneGuard, CleanupRun, ExpiredDeadline, HookOutputGuard, HookRun, KillAction,
+    LiveSilence, ReadyPoll, ReadyProbeRun, Service, ServiceExitInfo, ServiceState, StopEscalation,
 };
 pub use signal::SignalHandler;
 pub use task::TaskRunner;

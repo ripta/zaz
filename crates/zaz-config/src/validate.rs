@@ -292,6 +292,14 @@ fn validate_commands(config: &Config, errors: &mut ValidationErrors) {
                     },
                 ));
             }
+            validate_variable_references(
+                &group.name,
+                &format!("task '{name}'"),
+                "command",
+                &task.command,
+                &config.variables,
+                errors,
+            );
             if task_names.contains(name) {
                 let mut error = ValidationError::new(ValidationErrorKind::DuplicateTaskName {
                     group: group.name.clone(),
@@ -310,24 +318,54 @@ fn validate_commands(config: &Config, errors: &mut ValidationErrors) {
         for service in &group.services {
             let name = service.name();
 
-            validate_service_command_field(&group.name, name, "command", &service.command, errors);
+            let variables = &config.variables;
+            validate_service_command_field(
+                &group.name,
+                name,
+                "command",
+                &service.command,
+                variables,
+                errors,
+            );
             if let Some(cleanup) = &service.cleanup_command {
                 validate_service_command_field(
                     &group.name,
                     name,
                     "cleanup_command",
                     cleanup,
+                    variables,
                     errors,
                 );
             }
             if let Some(ready) = &service.ready_check {
-                validate_service_command_field(&group.name, name, "ready_check", ready, errors);
+                validate_service_command_field(
+                    &group.name,
+                    name,
+                    "ready_check",
+                    ready,
+                    variables,
+                    errors,
+                );
             }
             if let Some(stop) = &service.stop_command {
-                validate_service_command_field(&group.name, name, "stop_command", stop, errors);
+                validate_service_command_field(
+                    &group.name,
+                    name,
+                    "stop_command",
+                    stop,
+                    variables,
+                    errors,
+                );
             }
             if let Some(kill) = &service.kill_command {
-                validate_service_command_field(&group.name, name, "kill_command", kill, errors);
+                validate_service_command_field(
+                    &group.name,
+                    name,
+                    "kill_command",
+                    kill,
+                    variables,
+                    errors,
+                );
             }
 
             validate_service_stop_mechanism(&group.name, service, errors);
@@ -353,7 +391,7 @@ fn validate_commands(config: &Config, errors: &mut ValidationErrors) {
 ///
 /// The command runs only at load, so a file-context built-in could never mean anything in it. An
 /// undefined variable is found against `[variables]` here, so `zaz check` catches it without
-/// running anything. In a service's `command` the same mistake only logs at spawn.
+/// running anything, as it is for task and service commands.
 fn validate_env_commands(config: &Config, errors: &mut ValidationErrors) {
     let declared = declared_env_commands(config);
 
@@ -500,6 +538,7 @@ fn validate_service_command_field(
     service: &str,
     field: &str,
     command: &str,
+    variables: &HashMap<String, String>,
     errors: &mut ValidationErrors,
 ) {
     if command.is_empty() {
@@ -526,6 +565,46 @@ fn validate_service_command_field(
                 .with_hint("move this expansion into a [[group.task]] that runs on file changes"),
             );
         }
+    }
+
+    validate_variable_references(
+        group,
+        &format!("service '{service}'"),
+        field,
+        command,
+        variables,
+        errors,
+    );
+}
+
+/// Reject a `${name}` in a task or service command field that nothing defines.
+///
+/// The expander knows only `[variables]` and the `zaz:` built-ins, so such a reference can never
+/// expand, and its command fails each time it runs. A group that rarely fires would otherwise
+/// hide the mistake. A file-context built-in in a service field is reported by its own check.
+fn validate_variable_references(
+    group: &str,
+    owner: &str,
+    field: &str,
+    command: &str,
+    variables: &HashMap<String, String>,
+    errors: &mut ValidationErrors,
+) {
+    for name in zaz_vars::references(command) {
+        let built_in = name == "zaz:root" || zaz_vars::FILE_CONTEXT_BUILTINS.contains(&name);
+        if built_in || variables.contains_key(name) {
+            continue;
+        }
+
+        errors.push(
+            ValidationError::new(ValidationErrorKind::UndefinedVariable {
+                group: group.to_string(),
+                owner: owner.to_string(),
+                field: field.to_string(),
+                name: name.to_string(),
+            })
+            .with_hint("define it under [variables], or escape the dollar sign as \\${...}"),
+        );
     }
 }
 
@@ -924,6 +1003,7 @@ mod tests {
         )];
         let config = Config {
             groups: vec![group],
+            variables: HashMap::from([("lexicon".to_string(), "en".to_string())]),
             ..Default::default()
         };
         validate(&config).expect("user vars and ${zaz:root} must be allowed in service commands");
@@ -992,6 +1072,7 @@ mod tests {
         group.services = vec![service];
         let config = Config {
             groups: vec![group],
+            variables: HashMap::from([("lexicon".to_string(), "en".to_string())]),
             ..Default::default()
         };
         validate(&config).expect("user vars and ${zaz:root} must be allowed in cleanup_command");
@@ -1398,6 +1479,39 @@ mod tests {
         assert_eq!(
             codes(&config),
             vec!["env_command_file_builtin", "env_command_undefined_variable"]
+        );
+    }
+
+    /// A command that names a variable nothing defines can only fail when it runs, and a group
+    /// that rarely fires hides it. Catches a loader that checks only `env_command`.
+    #[test]
+    fn test_commands_reject_undefined_variables() {
+        let config = env_command_config(
+            "[variables]\nknown = \"1\"\n\n\
+             [[group]]\nname = \"a\"\npatterns = [\"*\"]\n\n\
+             [[group.task]]\nname = \"t\"\ncommand = \"echo ${known} ${zaz:files} ${zaz:root} \\\\${escaped} ${task_nope}\"\n\n\
+             [[group.service]]\nname = \"s\"\ncommand = \"echo ${known} ${zaz:root} ${svc_nope}\"\n\
+             cleanup_command = \"echo ${cleanup_nope}\"\nready_check = \"test ${ready_nope}\"\n\
+             stop_command = \"kill ${stop_nope}\"\nkill_command = \"kill ${kill_nope}\"\n",
+        );
+
+        let errors = validate(&config).err().unwrap_or_default();
+        let undefined: Vec<String> = errors
+            .iter()
+            .filter(|error| error.kind.code() == "undefined_variable")
+            .map(|error| error.kind.to_string())
+            .collect();
+
+        assert_eq!(
+            undefined,
+            vec![
+                "group 'a': task 't' command references ${task_nope}, which [variables] does not define",
+                "group 'a': service 's' command references ${svc_nope}, which [variables] does not define",
+                "group 'a': service 's' cleanup_command references ${cleanup_nope}, which [variables] does not define",
+                "group 'a': service 's' ready_check references ${ready_nope}, which [variables] does not define",
+                "group 'a': service 's' stop_command references ${stop_nope}, which [variables] does not define",
+                "group 'a': service 's' kill_command references ${kill_nope}, which [variables] does not define",
+            ]
         );
     }
 

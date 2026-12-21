@@ -1028,8 +1028,8 @@ async fn shutdown_or_interrupt(
 /// Ctrl+C, SIGTERM, and SIGHUP are handled for the whole run. A tokio signal handler never
 /// restores the default disposition, and a terminal's SIGINT reaches neither a command's nor a
 /// task's process group, since each runs in its own. During evaluation the evaluation's group is
-/// signalled. During tasks the tasks' groups are. Either way the run then ends with
-/// [`Interrupted`].
+/// signalled. During tasks the tasks' groups are, and a task released after the signal does not
+/// start. Either way the run then ends with [`Interrupted`].
 async fn run_tasks(config_path: &Path) -> Result<()> {
     logfmt::install_panic_hook();
     tracing::info!(

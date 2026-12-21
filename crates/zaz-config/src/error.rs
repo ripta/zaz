@@ -271,6 +271,18 @@ pub enum ValidationErrorKind {
         /// The offending built-in name, e.g. `zaz:files`.
         builtin: String,
     },
+    /// A task or service command field references a variable that neither `[variables]` nor a
+    /// built-in defines, so it could only fail when it runs.
+    UndefinedVariable {
+        /// Name of the group.
+        group: String,
+        /// The owner, such as `task 'build'` or `service 'web'`.
+        owner: String,
+        /// The offending field, e.g. `command` or `stop_command`.
+        field: String,
+        /// The undefined variable name.
+        name: String,
+    },
     /// Service specifies its stop mechanism twice, as both a signal and a command.
     ConflictingStopMechanism {
         /// Name of the group.
@@ -363,6 +375,7 @@ impl ValidationErrorKind {
             Self::EmptyServiceCommand { .. } => "empty_service_command",
             Self::DuplicateServiceName { .. } => "duplicate_service_name",
             Self::ServiceCommandFileBuiltin { .. } => "service_command_file_builtin",
+            Self::UndefinedVariable { .. } => "undefined_variable",
             Self::ConflictingStopMechanism { .. } => "conflicting_stop_mechanism",
             Self::KillTimeoutWithoutCommand { .. } => "kill_timeout_without_command",
             Self::ReadyTuningWithoutCheck { .. } => "ready_tuning_without_check",
@@ -464,6 +477,18 @@ impl fmt::Display for ValidationErrorKind {
                     "group '{}': service '{}' {} references ${{{}}}, which is only \
                      populated for file-change triggers and is unavailable to services",
                     group, service, field, builtin
+                )
+            }
+            Self::UndefinedVariable {
+                group,
+                owner,
+                field,
+                name,
+            } => {
+                write!(
+                    f,
+                    "group '{group}': {owner} {field} references ${{{name}}}, which [variables] \
+                     does not define"
                 )
             }
             Self::ConflictingStopMechanism { group, service } => {
