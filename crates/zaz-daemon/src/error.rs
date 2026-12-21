@@ -11,6 +11,13 @@ pub enum DaemonError {
     #[error("failed to bind to socket: {0}")]
     Bind(#[from] std::io::Error),
 
+    /// Another live daemon already serves the socket.
+    #[error("daemon already running (socket {} is held by another daemon)", socket.display())]
+    AlreadyRunning {
+        /// The socket the other daemon serves.
+        socket: PathBuf,
+    },
+
     /// Configuration error.
     #[error("configuration error: {}", format_config_error(.0))]
     Config(#[from] zaz_config::ConfigError),
@@ -164,6 +171,10 @@ impl DaemonError {
             Self::Config(zaz_config::ConfigError::Validation(errors)) => {
                 errors.iter().next().and_then(|e| e.hint.clone())
             }
+            Self::AlreadyRunning { .. } => Some(
+                "attach with `zaz` or `zaz status`, or run `zaz stop` before starting another"
+                    .to_string(),
+            ),
             Self::SocketResolution { .. } => Some(
                 "run this command from a zaz project directory or pass --socket <PATH>".to_string(),
             ),

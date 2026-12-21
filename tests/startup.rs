@@ -523,3 +523,108 @@ fn zaz_task_waits_for_a_slow_first_evaluation() {
     let output = wait_exit(task, Duration::from_secs(15));
     assert_eq!(output.status.code(), Some(0), "{}", stderr_string(&output));
 }
+
+const PLAIN_CONFIG: &str = r#"
+[[group]]
+name = "app"
+
+[[group.task]]
+name = "noop"
+command = "true"
+"#;
+
+/// Resume and kill a daemon the test froze, so a failed assertion leaves nothing stopped behind.
+struct Thaw(u32);
+
+impl Drop for Thaw {
+    fn drop(&mut self) {
+        for name in ["-CONT", "-KILL"] {
+            let _ = Command::new("kill")
+                .args([name, &self.0.to_string()])
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+/// A daemon that is alive but too slow to answer keeps its socket when a second one starts.
+///
+/// Catches a start check that reads a slow daemon as a stale socket and binds over it. The first
+/// daemon then runs on with nothing able to reach it, and the config's services run twice.
+#[test]
+fn a_second_daemon_never_replaces_a_live_one_that_is_slow_to_answer() {
+    let project = Project::new(PLAIN_CONFIG);
+    let first = project.spawn(&["daemon", "--quiet"]);
+    let _thaw = Thaw(first.id());
+    project.wait_status("Daemon Status: Running", Duration::from_secs(10));
+
+    signal(&first, "STOP");
+    let mut second = project.spawn(&["daemon", "--quiet"]);
+    let _reap_second = Thaw(second.id());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while second.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the second daemon is still running beside a live first one"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let second = second.wait_with_output().unwrap();
+
+    assert_eq!(second.status.code(), Some(4), "{}", stderr_string(&second));
+    assert!(
+        stderr_string(&second).contains("daemon already running"),
+        "{}",
+        stderr_string(&second)
+    );
+
+    signal(&first, "CONT");
+    project.wait_status("Daemon Status: Running", Duration::from_secs(10));
+
+    project.stop();
+    wait_exit(first, Duration::from_secs(10));
+}
+
+/// A service that takes a second to exit after SIGTERM, so its daemon outlives a stop's reply.
+const SLOW_STOP_CONFIG: &str = r#"
+[[group]]
+name = "app"
+
+[[group.service]]
+name = "slow"
+command = "trap 'sleep 1; exit 0' TERM; while true; do sleep 0.1; done"
+no_pty = true
+"#;
+
+/// `zaz stop` returns once the daemon has released its socket, so a daemon started right after it
+/// gets the socket.
+///
+/// Catches a stop that returns on the daemon's reply, while the daemon still holds the socket's
+/// lock and is stopping its services. A start in that window is refused as already running.
+#[test]
+fn a_daemon_started_right_after_stop_gets_the_socket() {
+    let project = Project::new(SLOW_STOP_CONFIG);
+    let first = project.spawn(&["daemon", "--quiet"]);
+    let _reap_first = Thaw(first.id());
+    project.wait_status("Daemon Status: Running", Duration::from_secs(10));
+
+    let stop = project.run(&["stop"]);
+    assert!(stop.status.success(), "{}", stderr_string(&stop));
+
+    let mut second = project.spawn(&["daemon", "--quiet"]);
+    let _reap_second = Thaw(second.id());
+    thread::sleep(Duration::from_millis(500));
+    if second.try_wait().unwrap().is_some() {
+        let refused = second.wait_with_output().unwrap();
+        panic!(
+            "the daemon started after zaz stop exited: {}",
+            stderr_string(&refused)
+        );
+    }
+    project.wait_status("Daemon Status: Running", Duration::from_secs(10));
+
+    wait_exit(first, Duration::from_secs(10));
+    project.stop();
+    wait_exit(second, Duration::from_secs(10));
+}

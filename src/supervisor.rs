@@ -20,20 +20,21 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use tokio::sync::{mpsc, oneshot};
 
 use zaz_daemon::{
-    socket_path_for_config, ApiRequest, ApiResponse, Client, DaemonState, DaemonStatus,
-    EngineCommand, GroupState, GroupStatus, LoadError, MemberError, MemberState, Server,
+    socket_path_for_config, ApiRequest, ApiResponse, Client, DaemonError, DaemonLock, DaemonState,
+    DaemonStatus, EngineCommand, GroupState, GroupStatus, LoadError, MemberError, MemberState,
+    Server,
 };
 use zaz_process::LaunchHandle;
 
 use crate::signals::ShutdownSignals;
 use crate::startup::{
     check_daemon_availability, is_daemon_responsive, reap_spawned, request_shutdown,
-    shut_down_spawned, wait_for_first_reply, DaemonAvailability, FirstReply, DAEMON_READY_ATTEMPTS,
-    DAEMON_READY_INTERVAL,
+    shut_down_spawned, wait_for_first_reply, wait_for_winner, DaemonAvailability, FirstReply,
+    DAEMON_READY_ATTEMPTS, DAEMON_READY_INTERVAL, WINNER_WAIT,
 };
 
 /// How long the aggregate waits for one member's `Status`. Control verbs are not bounded.
@@ -349,41 +350,7 @@ impl Supervisor {
             .await
             .is_responding()
         {
-            // The socket is live. Adopt only if the daemon there serves this
-            // member's own config. A daemon serving anything else means the
-            // socket is bound elsewhere, and adopting it would double-manage a
-            // config across workspaces; refuse so this member is skipped while
-            // the rest of the set and the foreign daemon are left undisturbed.
-            match identify_daemon(&socket).await {
-                Some(reported) if same_config(&canonical, &reported) => {
-                    tracing::info!(
-                        config = %config_path.display(),
-                        socket = %socket.display(),
-                        "adopting live member daemon"
-                    );
-                    return Ok(Member {
-                        config_path: canonical,
-                        socket_path: socket,
-                        handle: None,
-                        adopted: true,
-                        attached: true,
-                        token,
-                        provisional,
-                        failure: None,
-                    });
-                }
-                Some(reported) => bail!(
-                    "member socket {} is bound by a daemon serving {}; refusing to double-manage {}",
-                    socket.display(),
-                    reported.display(),
-                    config_path.display()
-                ),
-                None => bail!(
-                    "member socket {} is bound by an unidentifiable daemon; refusing to adopt {}",
-                    socket.display(),
-                    config_path.display()
-                ),
-            }
+            return adopt_live(config_path, canonical, socket, token, provisional).await;
         }
 
         let output_log = self.child_output_log(&socket);
@@ -421,6 +388,18 @@ impl Supervisor {
                     provisional,
                     failure: None,
                 })
+            }
+            FirstReply::Lost => {
+                // Another launcher started this member's daemon first. It may still be binding.
+                if wait_for_winner(&socket, WINNER_WAIT).await.is_none() {
+                    bail!(
+                        "member daemon for {} found another daemon on {}, which never answered",
+                        config_path.display(),
+                        socket.display()
+                    );
+                }
+
+                adopt_live(config_path, canonical, socket, token, provisional).await
             }
             FirstReply::Crashed(status) => bail!(
                 "member daemon for {} exited before becoming ready (status: {}); see {}",
@@ -1178,6 +1157,50 @@ async fn forward(socket: &Path, request: &ApiRequest) -> Result<ApiResponse, Str
         .map_err(|e| format!("member request failed: {}", e))
 }
 
+/// Adopt the live daemon on a member's socket, if it serves the member's own config.
+///
+/// A daemon serving anything else means the socket is bound elsewhere, and adopting it would
+/// double-manage a config across workspaces. That is refused, so this member is skipped while the
+/// rest of the set and the foreign daemon are left undisturbed.
+async fn adopt_live(
+    config_path: &Path,
+    canonical: PathBuf,
+    socket: PathBuf,
+    token: String,
+    provisional: bool,
+) -> Result<Member> {
+    match identify_daemon(&socket).await {
+        Some(reported) if same_config(&canonical, &reported) => {
+            tracing::info!(
+                config = %config_path.display(),
+                socket = %socket.display(),
+                "adopting live member daemon"
+            );
+            Ok(Member {
+                config_path: canonical,
+                socket_path: socket,
+                handle: None,
+                adopted: true,
+                attached: true,
+                token,
+                provisional,
+                failure: None,
+            })
+        }
+        Some(reported) => bail!(
+            "member socket {} is bound by a daemon serving {}; refusing to double-manage {}",
+            socket.display(),
+            reported.display(),
+            config_path.display()
+        ),
+        None => bail!(
+            "member socket {} is bound by an unidentifiable daemon; refusing to adopt {}",
+            socket.display(),
+            config_path.display()
+        ),
+    }
+}
+
 /// Ask the daemon bound at `socket` which config it serves, for adopt-time
 /// identity verification. Returns the reported config path, or `None` if the
 /// socket is unreachable, the request fails, or the response is not `Identity`.
@@ -1240,15 +1263,26 @@ pub(crate) async fn run_supervisor(
     debug: bool,
     quiet: bool,
 ) -> Result<()> {
+    // Held for the supervisor's life, as a daemon holds its own. A live supervisor holds it however
+    // slowly it answers.
+    let lock = match DaemonLock::acquire(socket_path) {
+        Ok(lock) => lock,
+        Err(e @ DaemonError::AlreadyRunning { .. }) => {
+            return Err(e).context("workspace supervisor already running")
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    // A supervisor from a zaz that takes no lock can still be live on the socket.
     let check_timeout = Duration::from_secs(1);
     if check_daemon_availability(socket_path, check_timeout)
         .await
         .is_responding()
     {
-        bail!(
-            "workspace supervisor already running (socket {} is active)",
-            socket_path.display()
-        );
+        return Err(DaemonError::AlreadyRunning {
+            socket: socket_path.to_path_buf(),
+        })
+        .context("workspace supervisor already running");
     }
 
     crate::logfmt::install_panic_hook();
@@ -1276,7 +1310,7 @@ pub(crate) async fn run_supervisor(
     // Bind before the members attach, so a launcher gets `Starting` for as long as the set takes.
     let (command_tx, mut command_rx) = mpsc::channel::<EngineCommand>(32);
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
-    let server = Server::bind(socket_path, command_tx, shutdown_tx).await?;
+    let server = Server::bind(socket_path, &lock, command_tx, shutdown_tx).await?;
     let server_handle = tokio::spawn(async move {
         if let Err(e) = server.run().await {
             tracing::error!(error = %e, "server error");

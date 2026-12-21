@@ -1,6 +1,8 @@
 //! Unix socket server.
 
-use crate::{ApiRequest, ApiResponse, ConfigOrigin, DaemonError, DaemonTarget, EngineCommand};
+use crate::{
+    ApiRequest, ApiResponse, ConfigOrigin, DaemonError, DaemonLock, DaemonTarget, EngineCommand,
+};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::os::unix::fs::PermissionsExt;
@@ -206,14 +208,18 @@ impl Server {
     /// `shutdown_tx` is fired by a connection handler once it has written the
     /// response to a `Shutdown` request, so the daemon only tears down after the
     /// acknowledgement has reached the wire.
+    ///
+    /// `lock` must be held for `path`. With it held no other daemon serves the
+    /// socket, so a socket file already there is stale and is replaced.
     pub async fn bind(
         path: impl AsRef<Path>,
+        lock: &DaemonLock,
         command_tx: mpsc::Sender<EngineCommand>,
         shutdown_tx: mpsc::Sender<()>,
     ) -> Result<Self, DaemonError> {
         let path = path.as_ref();
+        debug_assert_eq!(lock.path(), DaemonLock::path_for_socket(path));
 
-        // Remove existing socket file if it exists
         if path.exists() {
             std::fs::remove_file(path)?;
         }
@@ -377,7 +383,8 @@ mod tests {
         let (shutdown_tx, _shutdown_rx) = mpsc::channel::<()>(1);
 
         // Start server
-        let server = Server::bind(&socket_path, command_tx, shutdown_tx)
+        let lock = DaemonLock::acquire(&socket_path).unwrap();
+        let server = Server::bind(&socket_path, &lock, command_tx, shutdown_tx)
             .await
             .unwrap();
         let server_handle = tokio::spawn(async move {
