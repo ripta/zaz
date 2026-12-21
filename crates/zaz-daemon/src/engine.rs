@@ -15,7 +15,7 @@ use crate::state::{
 };
 use crate::time::{system_clock, EpochMillis, SharedClock};
 use crate::{ApiResponse, DaemonError};
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
@@ -1182,6 +1182,16 @@ pub struct TriggerContext {
     pub should_cascade: bool,
 }
 
+impl TriggerContext {
+    /// The changed files this trigger carries. Only a file change carries any.
+    fn changed_files(&self) -> &[PathBuf] {
+        match &self.source {
+            TriggerSource::FileChange { files } => files,
+            _ => &[],
+        }
+    }
+}
+
 /// What read-only requests answer from while an apply holds the engine.
 ///
 /// The state is a live view of what the engine publishes. The environment is a copy.
@@ -1244,9 +1254,12 @@ pub struct Engine {
     /// When the ledger last dropped the groups that have died.
     ledger_pruned_at: Instant,
 
-    /// Tasks that need to re-run after their current execution completes.
-    /// Maximum 1 pending per task (HashSet deduplicates).
-    pending_tasks: std::collections::HashSet<String>,
+    /// Tasks that need to re-run after their current execution completes, one rerun per task.
+    ///
+    /// Each holds the changed files of every save that queued it, in first-seen order without
+    /// duplicates. The rerun expands `${zaz:files}` and the names derived from it with them, so a
+    /// file saved during a run is not skipped. A rerun queued only by other triggers holds none.
+    pending_tasks: HashMap<String, IndexSet<PathBuf>>,
 
     /// Dependency resolver for managing group dependencies and waiting state.
     dependency_resolver: DependencyResolver,
@@ -1923,7 +1936,7 @@ impl Engine {
             task_groups: GroupRegistry::new(),
             ledger,
             ledger_pruned_at: Instant::now(),
-            pending_tasks: std::collections::HashSet::new(),
+            pending_tasks: HashMap::new(),
             dependency_resolver,
             task_completion_rx,
             task_completion_tx,
@@ -2618,10 +2631,11 @@ impl Engine {
 
             // Expand variables in command
             let expander = zaz_vars::Expander::new(&trigger_ctx.vars);
+            let files = trigger_ctx.changed_files();
             let command = match expander.expand(&task.command) {
                 Ok(cmd) => cmd,
                 Err(e) => {
-                    self.fail_task_start(group_name, task.name(), &e.to_string());
+                    self.fail_task_start(group_name, task.name(), &e.to_string(), files);
                     continue;
                 }
             };
@@ -2632,6 +2646,7 @@ impl Engine {
                 command,
                 executors[idx].clone(),
                 task.silence,
+                files,
             );
         }
 
@@ -2656,14 +2671,19 @@ impl Engine {
     /// task never runs. Its log says why, and its completion arrives as a failure, so the group
     /// settles and the groups behind it are skipped.
     ///
-    /// A task that is already running queues a rerun instead. The rerun expands again when the
-    /// run ends, and fails there if the command still will not expand.
-    fn fail_task_start(&mut self, group_name: &str, task_name: &str, error: &str) {
+    /// A task that is already running queues a rerun instead, with `files`. The rerun expands
+    /// again when the run ends, and fails there if the command still will not expand.
+    fn fail_task_start(
+        &mut self,
+        group_name: &str,
+        task_name: &str,
+        error: &str,
+        files: &[PathBuf],
+    ) {
         let task_id = format!("{}:{}", group_name, task_name);
 
         if self.running_tasks.contains(&task_id) {
-            tracing::debug!(task_id = %task_id, "task already running, queuing for later");
-            self.pending_tasks.insert(task_id);
+            self.queue_rerun(task_id, files);
             return;
         }
 
@@ -2709,8 +2729,21 @@ impl Engine {
         });
     }
 
+    /// Queue one rerun of a running task, and add `files` to the changed files it will expand
+    /// with.
+    fn queue_rerun(&mut self, task_id: String, files: &[PathBuf]) {
+        tracing::debug!(task_id = %task_id, "task already running, queuing for later");
+
+        self.pending_tasks
+            .entry(task_id)
+            .or_default()
+            .extend(files.iter().cloned());
+    }
+
     /// Spawn a single task if not already running.
-    /// If already running, adds to pending_tasks for later execution.
+    ///
+    /// A task that is already running queues a rerun instead, which expands with `files` along
+    /// with those of any other save that queued it.
     fn spawn_task(
         &mut self,
         group_name: &str,
@@ -2718,13 +2751,12 @@ impl Engine {
         command: String,
         executor: Executor,
         silence: zaz_config::Silence,
+        files: &[PathBuf],
     ) {
         let task_id = format!("{}:{}", group_name, task_name);
 
-        // Check if this task is already running
         if self.running_tasks.contains(&task_id) {
-            tracing::debug!(task_id = %task_id, "task already running, queuing for later");
-            self.pending_tasks.insert(task_id);
+            self.queue_rerun(task_id, files);
             return;
         }
 
@@ -3014,7 +3046,7 @@ impl Engine {
                     && (!stale
                         || (group.state.status == GroupStatus::Running
                             && group.pending_ready.is_none()
-                            && !self.pending_tasks.contains(&completion.task_id)));
+                            && !self.pending_tasks.contains_key(&completion.task_id)));
 
                 if let Some(new_status) =
                     calculate_group_status_from_tasks(&group.state.tasks, has_running_tasks)
@@ -3067,8 +3099,10 @@ impl Engine {
             }
 
             // Check if this task is pending re-run
-            if self.pending_tasks.remove(&completion.task_id) {
+            if let Some(files) = self.pending_tasks.remove(&completion.task_id) {
                 tracing::info!(task_id = %completion.task_id, "re-running pending task");
+
+                let files: Vec<PathBuf> = files.into_iter().collect();
 
                 let group_name = completion.group_name.as_str();
                 let task_name = completion.task_name.as_str();
@@ -3083,9 +3117,9 @@ impl Engine {
                         .enumerate()
                         .find(|(_, t)| t.name() == task_name)
                     {
-                        // For re-run, we use empty context (no specific changed files)
                         let context = Context::new()
                             .with_variables(self.config.variables.clone())
+                            .with_files(files.clone())
                             .with_root(
                                 self.config_path
                                     .parent()
@@ -3102,10 +3136,11 @@ impl Engine {
                                     command,
                                     task_executor,
                                     task.silence,
+                                    &files,
                                 );
                             }
                             Err(e) => {
-                                self.fail_task_start(group_name, task_name, &e.to_string());
+                                self.fail_task_start(group_name, task_name, &e.to_string(), &files);
                             }
                         }
                     }
@@ -4261,7 +4296,8 @@ impl Engine {
             let silence = task_config.silence;
 
             // Spawn task in background (same as restart_group) for proper log streaming
-            self.spawn_task(group_name, process_name, command, executor, silence);
+            let files = trigger_ctx.changed_files().to_vec();
+            self.spawn_task(group_name, process_name, command, executor, silence, &files);
 
             return Ok(());
         }
@@ -6046,7 +6082,9 @@ mod tests {
 
         // Task is running AND pending (queued for re-run)
         engine.running_tasks.insert("mygroup:task1".to_string());
-        engine.pending_tasks.insert("mygroup:task1".to_string());
+        engine
+            .pending_tasks
+            .insert("mygroup:task1".to_string(), Default::default());
 
         // Complete current run
         let completion = task_completion("mygroup", "task1", true);
@@ -6054,7 +6092,7 @@ mod tests {
         engine.process_task_completions().await;
 
         // Pending should be removed (spawned for re-run)
-        assert!(!engine.pending_tasks.contains("mygroup:task1"));
+        assert!(!engine.pending_tasks.contains_key("mygroup:task1"));
         // Task should be running again
         assert!(engine.running_tasks.contains("mygroup:task1"));
     }
@@ -7060,6 +7098,62 @@ mod tests {
         assert_eq!(
             engine.groups.get("b").unwrap().state.status,
             GroupStatus::Pending
+        );
+    }
+
+    /// Saves that arrive while a task runs queue one rerun, which expands `${zaz:files}` with
+    /// every file those saves named. Catches a rerun that expands with no files, so a task such as
+    /// `lint ${zaz:files}` never checks what was saved during its run, and one that keeps only
+    /// the latest save.
+    #[tokio::test]
+    async fn test_a_queued_rerun_expands_with_the_files_that_queued_it() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        let out = temp_dir.path().join("out");
+
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"[[group]]
+name = "g"
+patterns = ["*.txt"]
+
+[[group.task]]
+name = "t"
+command = "sleep 0.5; echo files=${{zaz:files}} >> '{out}'"
+on_change_only = true
+"#,
+                out = out.display()
+            ),
+        )
+        .unwrap();
+
+        let mut engine = Engine::new(&config_path).unwrap();
+        engine.startup().await.unwrap();
+        engine.wait_for_tasks().await;
+
+        let save = |name: &str| FileEvent {
+            path: temp_dir.path().join(name),
+            kind: zaz_watch::FileEventKind::Modified,
+            source: None,
+        };
+
+        engine.route_changes(vec![save("a.txt")]).await.unwrap();
+        engine.route_changes(vec![save("b.txt")]).await.unwrap();
+        engine.route_changes(vec![save("c.txt")]).await.unwrap();
+        engine.wait_for_tasks().await;
+
+        let lines = read_trace(&out);
+        engine.shutdown().await.unwrap();
+
+        assert_eq!(lines.len(), 2, "expected one run and one rerun: {lines:?}");
+        assert!(
+            lines[0].contains("a.txt") && !lines[0].contains("b.txt"),
+            "the first run expands with its own save: {lines:?}"
+        );
+        assert!(
+            lines[1].contains("b.txt") && lines[1].contains("c.txt") && !lines[1].contains("a.txt"),
+            "the rerun expands with every save that queued it: {lines:?}"
         );
     }
 
@@ -10802,7 +10896,9 @@ command = "true"
             vec![test_group_with_command("g", &["b", "a"], "true")],
         );
 
-        engine.pending_tasks.insert("g:a".to_string());
+        engine
+            .pending_tasks
+            .insert("g:a".to_string(), Default::default());
         engine
             .task_completion_tx
             .send(task_completion("g", "a", false))
@@ -10843,7 +10939,9 @@ command = "true"
             "true",
         )]);
         engine.running_tasks.insert("g:gone".to_string());
-        engine.pending_tasks.insert("g:gone".to_string());
+        engine
+            .pending_tasks
+            .insert("g:gone".to_string(), Default::default());
         rebuild_for_test(
             &mut engine,
             vec![test_group_with_command("g", &["kept"], "true")],
@@ -11040,7 +11138,9 @@ command = "true"
         rebuild_for_test(&mut engine, vec![rebuilt]);
         assert!(engine.groups["g"].generation > 0);
 
-        engine.pending_tasks.insert("g:t".to_string());
+        engine
+            .pending_tasks
+            .insert("g:t".to_string(), Default::default());
         engine
             .task_completion_tx
             .send(task_completion("g", "t", true))
@@ -11794,7 +11894,9 @@ silence = "all"
             create_test_engine(vec![test_group_with_command("g", &["t"], UNSET_COMMAND)]);
 
         engine.running_tasks.insert("g:t".to_string());
-        engine.pending_tasks.insert("g:t".to_string());
+        engine
+            .pending_tasks
+            .insert("g:t".to_string(), Default::default());
         engine
             .task_completion_tx
             .send(task_completion("g", "t", true))
@@ -12582,7 +12684,9 @@ no_pty = true
         engine.groups.get_mut("g").unwrap().generation = 2;
         engine.groups.get_mut("g").unwrap().state.status = GroupStatus::Running;
         engine.running_tasks.insert("g:t".to_string());
-        engine.pending_tasks.insert("g:t".to_string());
+        engine
+            .pending_tasks
+            .insert("g:t".to_string(), Default::default());
 
         let mut stale = task_completion("g", "t", false);
         stale.generation = 1;
