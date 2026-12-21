@@ -473,7 +473,9 @@ Runs the daemon in the foreground. Exits when the user interrupts it
 daemonizes; use `zaz start` to launch a background daemon.
 
 SIGTERM and SIGHUP shut the daemon down the same way Ctrl+C does. It stops
-every service, through its `stop_command` where one is set. It sends SIGTERM to
+every service, through its `stop_command` where one is set. Everything a
+`stop_command` printed is kept: the daemon waits while the output is still
+arriving, for up to 5 s. It sends SIGTERM to
 every running task, and SIGKILL two seconds later to any that remain. A task
 that was about to start does not start. A workspace supervisor does the same,
 and waits for each member daemon to finish stopping. A member daemon also shuts

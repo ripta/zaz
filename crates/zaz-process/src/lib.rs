@@ -21,8 +21,8 @@ pub use groups::{GroupGuard, GroupRegistry, Reservation};
 pub use launcher::{DaemonLauncher, LaunchHandle};
 pub use pty::{ManagedChild, OutputPipes};
 pub use service::{
-    CleanupDoneGuard, CleanupRun, ExpiredDeadline, HookRun, KillAction, LiveSilence, ReadyPoll,
-    ReadyProbeRun, Service, ServiceExitInfo, ServiceState, StopEscalation,
+    CleanupDoneGuard, CleanupRun, ExpiredDeadline, HookOutputGuard, HookRun, KillAction,
+    LiveSilence, ReadyPoll, ReadyProbeRun, Service, ServiceExitInfo, ServiceState, StopEscalation,
 };
 pub use signal::SignalHandler;
 pub use task::TaskRunner;

@@ -26,8 +26,8 @@ use tokio::sync::{mpsc, watch, Notify};
 use zaz_config::{Config, Group, LogStorageBackend};
 use zaz_process::{
     describe_signal, CancelHandle, CommandOutput, Executor, ExpiredDeadline, GroupRegistry,
-    HookRun, KillAction, LiveSilence, OutputLine, OutputPipes, ProcessError, ReadyPoll,
-    Reservation, Service, StopEscalation, TaskRunner, TERMINATE_GRACE,
+    HookOutputGuard, HookRun, KillAction, LiveSilence, OutputLine, OutputPipes, ProcessError,
+    ReadyPoll, Reservation, Service, StopEscalation, TaskRunner, TERMINATE_GRACE,
 };
 use zaz_vars::Context;
 use zaz_watch::{FileEvent, PatternSet, Watcher, WatcherConfig};
@@ -41,6 +41,10 @@ const SERVICE_RESTART_TASK_ID: &str = "__service_restart__";
 
 /// How long a process group gets to exit after SIGKILL before a shutdown stops waiting on it.
 const KILL_GRACE: Duration = Duration::from_secs(1);
+
+/// The longest a shutdown waits for hook drivers to finish forwarding what their hooks printed.
+/// It stops sooner when no line has been forwarded for [`KILL_GRACE`].
+const HOOK_OUTPUT_CAP: Duration = Duration::from_secs(5);
 
 /// How often the ledger of spawned process groups drops the ones that have died.
 const LEDGER_PRUNE_CADENCE: Duration = Duration::from_secs(1);
@@ -740,11 +744,26 @@ fn spawn_hook_driver(
     silence: LiveSilence,
     log_tx: LogSender,
 ) {
+    // Taken before the spawn, so a task dropped before it runs still marks the output done.
+    let progress = hook.output_guard();
+
     tokio::spawn(async move {
         let (output_tx, output_rx) = mpsc::unbounded_channel::<OutputLine>();
         let run = hook.stream(output_tx);
 
-        drive_hook(kind, run, output_rx, &name, &group_name, &silence, &log_tx).await;
+        drive_hook(
+            kind,
+            run,
+            output_rx,
+            &name,
+            &group_name,
+            &silence,
+            &log_tx,
+            Some(&progress),
+        )
+        .await;
+
+        drop(progress);
     });
 }
 
@@ -880,6 +899,9 @@ async fn start_ready_probe(
 ///
 /// The header is logged by the caller, before the hook is spawned, so a hook that fails to
 /// spawn still reports the command it would have run.
+///
+/// `progress` counts each forwarded line, for a stop or kill hook a shutdown may wait on.
+#[allow(clippy::too_many_arguments)]
 async fn drive_hook(
     kind: HookKind,
     run: impl Future<Output = Result<CommandOutput, ProcessError>>,
@@ -888,6 +910,7 @@ async fn drive_hook(
     group_name: &str,
     silence: &LiveSilence,
     log_tx: &LogSender,
+    progress: Option<&HookOutputGuard>,
 ) {
     let start = std::time::Instant::now();
 
@@ -898,14 +921,19 @@ async fn drive_hook(
             biased;
 
             result = &mut run => {
+                #[cfg(test)]
+                hook_driver_gate::wait().await;
+
                 while let Some(line) = output_rx.recv().await {
                     forward_hook_line(line, name, group_name, silence, log_tx).await;
+                    progress.inspect(|guard| guard.record_line());
                 }
                 break result;
             }
 
             Some(line) = output_rx.recv() => {
                 forward_hook_line(line, name, group_name, silence, log_tx).await;
+                progress.inspect(|guard| guard.record_line());
             }
         }
     };
@@ -1170,7 +1198,7 @@ pub(crate) struct BusySnapshot {
 
 /// The whole of a shutdown, given the longest stop among the services.
 fn shutdown_budget(longest_service_stop: Duration) -> Duration {
-    longest_service_stop.max(TERMINATE_GRACE) + KILL_GRACE + KILL_GRACE
+    longest_service_stop.max(TERMINATE_GRACE) + KILL_GRACE + KILL_GRACE + HOOK_OUTPUT_CAP
 }
 
 /// The core orchestration engine.
@@ -3516,6 +3544,7 @@ impl Engine {
         // The drivers log the footers of the hooks that were killed. Waiting for them keeps those
         // lines in the flush below.
         self.wait_for_cleanups(None, KILL_GRACE).await;
+        self.wait_for_hook_output().await;
         self.close_run_record().await;
 
         // Drain any residual log lines from the ingestion channel and run the
@@ -3607,6 +3636,68 @@ impl Engine {
     ///
     /// The wait watches the group registry, not the completion channel. Processing a completion
     /// here would start the services of a group whose tasks had just finished.
+    /// Wait until every stop and kill hook driver has forwarded its hook's output and logged its
+    /// footer, so the flush that ends a shutdown keeps them.
+    ///
+    /// A hook's process is done before its driver is, so a noisy hook can leave lines still on
+    /// their way. The wait lasts while the drivers make progress. It stops when none has
+    /// forwarded a line for [`KILL_GRACE`], as when a process the hook left behind holds its
+    /// output open, or at [`HOOK_OUTPUT_CAP`]. Either way each hook still forwarding is named.
+    async fn wait_for_hook_output(&mut self) {
+        const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+        #[cfg(test)]
+        hook_driver_gate::mark_output_wait();
+
+        let started = Instant::now();
+        let mut last_progress = Instant::now();
+        let mut last_count = None;
+
+        while let Some(count) = self.pending_hook_output() {
+            if last_count != Some(count) {
+                last_count = Some(count);
+                last_progress = Instant::now();
+            }
+
+            if last_progress.elapsed() >= KILL_GRACE || started.elapsed() >= HOOK_OUTPUT_CAP {
+                self.warn_hook_output_left();
+                return;
+            }
+
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    /// The lines forwarded so far by every hook driver still running, or `None` when none is.
+    fn pending_hook_output(&mut self) -> Option<u64> {
+        let mut pending = None;
+
+        for group in self.groups.values_mut() {
+            for service in &mut group.services {
+                if let Some(count) = service.pending_hook_output() {
+                    pending = Some(pending.unwrap_or(0) + count);
+                }
+            }
+        }
+
+        pending
+    }
+
+    /// Report each service whose hook output may be cut short by the flush that follows.
+    fn warn_hook_output_left(&mut self) {
+        for (group_name, group) in self.groups.iter_mut() {
+            for service in &mut group.services {
+                if service.pending_hook_output().is_some() {
+                    tracing::warn!(
+                        service = %service.name(),
+                        group = %group_name,
+                        "a stop hook's output was still arriving at shutdown; its end may be missing"
+                    );
+                }
+            }
+        }
+    }
+
     async fn wait_for_task_groups(&self, deadline: tokio::time::Instant) {
         const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
@@ -5302,6 +5393,46 @@ fn topological_sort(groups: &[Group]) -> Result<Vec<String>, DaemonError> {
     }
 
     Ok(result)
+}
+
+/// Lets a test hold a hook driver after its hook's process is done, and before it forwards the
+/// rest of the output and the footer. A test runs on one thread, and so do the drivers it
+/// spawns, so the gate is per thread and tests in parallel never share one.
+#[cfg(test)]
+mod hook_driver_gate {
+    use std::cell::{Cell, RefCell};
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+
+    thread_local! {
+        static GATE: RefCell<Option<Arc<Semaphore>>> = const { RefCell::new(None) };
+        static OUTPUT_WAIT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Record that a shutdown on this thread has begun waiting for hook output.
+    pub(super) fn mark_output_wait() {
+        OUTPUT_WAIT.with(|began| began.set(true));
+    }
+
+    /// Whether a shutdown on this thread has begun waiting for hook output.
+    pub(super) fn output_wait_began() -> bool {
+        OUTPUT_WAIT.with(Cell::get)
+    }
+
+    /// Close the gate on this thread. Opening it is adding a permit.
+    pub(super) fn install() -> Arc<Semaphore> {
+        let gate = Arc::new(Semaphore::new(0));
+        GATE.with(|cell| *cell.borrow_mut() = Some(Arc::clone(&gate)));
+
+        gate
+    }
+
+    pub(super) async fn wait() {
+        let gate = GATE.with(|cell| cell.borrow().clone());
+        if let Some(gate) = gate {
+            let _ = gate.acquire().await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -8545,7 +8676,7 @@ stop_timeout = "45s"
 
         let engine = Engine::new(&config_path).unwrap();
 
-        assert_eq!(engine.stop_budget(), Duration::from_secs(47));
+        assert_eq!(engine.stop_budget(), Duration::from_secs(52));
     }
 
     /// The stop budget covers a kill hook's own window. Catches a budget that a supervisor
@@ -8586,7 +8717,7 @@ kill_command = "true"
 
         let engine = Engine::new(&config_path).unwrap();
 
-        assert_eq!(engine.stop_budget(), Duration::from_secs(37));
+        assert_eq!(engine.stop_budget(), Duration::from_secs(42));
     }
 
     /// With no service to wait on, the budget still covers a task that ignores SIGTERM.
@@ -8600,7 +8731,7 @@ kill_command = "true"
 
         let engine = Engine::new(&config_path).unwrap();
 
-        assert_eq!(engine.stop_budget(), Duration::from_secs(4));
+        assert_eq!(engine.stop_budget(), Duration::from_secs(9));
     }
 
     #[tokio::test]
@@ -9016,6 +9147,62 @@ stop_timeout = "{timeout}"
         let mut out = Vec::new();
         echo_line(&mut out, &LogLine::stdout("p", "line"));
         assert_eq!(out, b"[p] line\n");
+    }
+
+    /// A stop hook's footer, and what it printed, are stored by the time a shutdown returns.
+    ///
+    /// Catches a shutdown that flushes once the hook's process is done while its driver is still
+    /// forwarding. The gate holds the driver right after the process ends, which is the moment
+    /// a noisy hook's driver can still have lines queued. It opens once the shutdown waits for
+    /// hook output. A shutdown that never waits has flushed and returned by the time the
+    /// three-second fallback opens it.
+    #[tokio::test]
+    async fn a_shutdown_waits_for_a_stop_hook_driver_to_log_its_footer() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let paths = hook_paths(temp_dir.path());
+
+        write_stop_hook_config(
+            &paths,
+            "20s",
+            true,
+            &format!(
+                r#"stop_command = "echo late-line; kill -KILL $(cat '{}')""#,
+                paths.pid.display()
+            ),
+        );
+
+        let mut engine = stubborn_engine(&paths.config);
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+        wait_until_trapping(&paths.ready).await;
+
+        let store = engine.log_handle();
+        let gate = hook_driver_gate::install();
+        let release = async {
+            let fallback = Instant::now() + Duration::from_secs(3);
+            while !hook_driver_gate::output_wait_began() && Instant::now() < fallback {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            gate.add_permits(1);
+        };
+        let (result, ()) = tokio::join!(engine.shutdown(), release);
+        result.unwrap();
+
+        let lines = store.get("hooked", Some(10)).unwrap();
+        let tail: Vec<&str> = lines.iter().map(|line| line.content.as_str()).collect();
+
+        assert!(
+            tail.contains(&"late-line"),
+            "the stop hook's output was lost: {tail:?}"
+        );
+        assert!(
+            tail.last()
+                .is_some_and(|line| line.starts_with("stop completed")),
+            "the stop hook's footer was lost: {tail:?}"
+        );
     }
 
     /// A stop hook that prints more than the log channel holds must not stall the shutdown.
