@@ -1266,9 +1266,6 @@ pub struct Engine {
     /// Notification configuration from user config.
     notification_config: zaz_config::NotificationConfig,
 
-    /// Whether this engine should skip service startup entirely.
-    task_only: bool,
-
     /// The watched sources of the running config, by the path the watcher reports.
     sources: SourceIndex,
 
@@ -1778,13 +1775,26 @@ impl Engine {
     /// Build an engine from a config that is already loaded and evaluated.
     ///
     /// `config_path` must be absolute. This does no source reads, so it is quick.
+    ///
+    /// A `task_only` engine holds no services at all. `zaz task` runs tasks only, so no start, no
+    /// lifecycle hook, and no shutdown stop can reach a service. A group's dependents count it met
+    /// once its tasks pass.
     pub(crate) fn from_prepared(
         prepared: Prepared,
         config_path: PathBuf,
         verbose_output: bool,
         task_only: bool,
     ) -> Result<Self, DaemonError> {
-        let Prepared { config, evaluated } = prepared;
+        let Prepared {
+            mut config,
+            evaluated,
+        } = prepared;
+
+        if task_only {
+            for group in &mut config.groups {
+                group.services.clear();
+            }
+        }
 
         // Load user config for notification settings
         let user_config = zaz_config::load_user_config();
@@ -1930,7 +1940,6 @@ impl Engine {
             task_wake: Arc::new(Notify::new()),
             suppress_task_completion_cascade: std::collections::HashSet::new(),
             notification_config,
-            task_only,
             sources,
             refresh_tx: None,
             stale_groups: HashSet::new(),
@@ -2548,7 +2557,7 @@ impl Engine {
 
             let phase = self.determine_lifecycle_phase(group_name);
 
-            if !self.task_only && self.group_has_services(group_name) {
+            if self.group_has_services(group_name) {
                 let should_start = self
                     .groups
                     .get(group_name)
@@ -4852,7 +4861,7 @@ impl Engine {
                     .insert(group_name.to_string());
             }
             self.spawn_group_tasks(group_name, trigger_ctx);
-        } else if self.task_only || !self.group_has_services(group_name) {
+        } else if !self.group_has_services(group_name) {
             self.reach_ready(group_name, stopping);
         } else {
             let should_start = self
@@ -5493,9 +5502,24 @@ mod tests {
     }
 
     fn create_test_task_only_engine(groups: Vec<Group>) -> Engine {
-        let mut engine = create_test_engine(groups);
-        engine.task_only = true;
-        engine
+        let temp_dir = std::env::temp_dir().join("zaz-test");
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let config = Config {
+            settings: zaz_config::Settings::default(),
+            variables: HashMap::new(),
+            groups,
+        };
+        let config_path = temp_dir.join("zaz.yaml");
+        let evaluated = evaluate::evaluate(
+            &config,
+            &config_path,
+            evaluate::ENV_FILE_READ_DEADLINE,
+            &CancelHandle::new(),
+        )
+        .unwrap();
+
+        Engine::from_prepared(Prepared { config, evaluated }, config_path, false, true).unwrap()
     }
 
     #[tokio::test]
@@ -11700,33 +11724,49 @@ silence = "{silence}"
         assert_eq!(tail(2, None), ["line 5", "line 6"]);
     }
 
-    /// A noisy silenced service of a task's name and group holds nothing for the task's run and
-    /// takes none of its share of the bound. Catches lines held for every silenced process line.
-    #[tokio::test]
-    async fn a_noisy_silenced_service_does_not_evict_a_task_runs_held_lines() {
-        use tempfile::TempDir;
-
-        let temp_dir = TempDir::new().unwrap();
-        let config_path = temp_dir.path().join("zaz.toml");
-        std::fs::write(
-            &config_path,
+    /// Writes a task-only config whose group `g` holds a task and a service, and whose group `d`
+    /// depends on `g`. The service's `stop_command` and `cleanup_command` leave markers in `dir`.
+    fn write_task_and_service_config(dir: &Path) -> PathBuf {
+        let config_path = dir.join("zaz.toml");
+        let config = format!(
             r#"
 [[group]]
 name = "g"
 patterns = ["*.never-matches"]
 
 [[group.task]]
-name = "gate"
+name = "t"
 command = "true"
 
 [[group.service]]
-name = "same"
-command = "seq 1 3000; sleep 60"
-no_pty = true
-silence = "all"
+name = "s"
+command = "sleep 60"
+cleanup_command = "touch '{cleanup}'"
+stop_command = "touch '{stop}'"
+stop_timeout = "1s"
+
+[[group]]
+name = "d"
+depends_on = ["g"]
+patterns = ["*.never-matches"]
+
+[[group.task]]
+name = "after"
+command = "true"
 "#,
-        )
-        .unwrap();
+            cleanup = dir.join("cleanup-ran").display(),
+            stop = dir.join("stop-ran").display(),
+        );
+        std::fs::write(&config_path, config).unwrap();
+        config_path
+    }
+
+    /// `zaz task` runs tasks only. A group's passing tasks start none of its services, and its
+    /// dependents still run. Catches a task completion that plans the group's service starts.
+    #[tokio::test]
+    async fn a_task_only_run_starts_no_service_and_still_runs_dependents() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let config_path = write_task_and_service_config(temp_dir.path());
 
         let mut engine = KillOnDrop(
             Engine::load_task_only(&config_path, CancelHandle::new())
@@ -11734,21 +11774,50 @@ silence = "all"
                 .unwrap(),
         );
         engine.startup().await.unwrap();
-        let held = engine.silenced_runs.clone().expect("task-only run holds");
-        held.lock().unwrap().begin("g", "same");
-        assert!(engine.wait_for_tasks().await);
+        let passed = tokio::time::timeout(Duration::from_secs(30), engine.wait_for_tasks())
+            .await
+            .expect("the task-only run settles");
 
-        wait_for_process_lines(&mut engine, "same", 3000).await;
+        assert!(passed);
+        assert_eq!(task(&engine, "d", "after").status, ProcessStatus::Success);
+
+        let group = engine.groups.get_mut("g").unwrap();
+        assert!(
+            !group.services_started,
+            "a task completion started g's services"
+        );
+        assert!(
+            group
+                .services
+                .iter_mut()
+                .all(|service| !service.is_running()),
+            "a service is running under a task-only run"
+        );
+
+        engine.shutdown().await.unwrap();
+        assert!(
+            !temp_dir.path().join("cleanup-ran").exists(),
+            "cleanup_command ran"
+        );
+    }
+
+    /// `zaz task` runs none of a service's hooks, so its exit runs no `stop_command` for a service
+    /// that never started. Catches a shutdown that stops every configured service.
+    #[tokio::test]
+    async fn a_task_only_shutdown_runs_no_stop_command() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let config_path = write_task_and_service_config(temp_dir.path());
+
+        let mut engine = KillOnDrop(
+            Engine::load_task_only(&config_path, CancelHandle::new())
+                .await
+                .unwrap(),
+        );
         engine.shutdown().await.unwrap();
 
         assert!(
-            held.lock()
-                .unwrap()
-                .take("g", "same")
-                .unwrap()
-                .lines
-                .is_empty(),
-            "a service's lines reached a task run's buffer"
+            !temp_dir.path().join("stop-ran").exists(),
+            "stop_command ran"
         );
     }
 
