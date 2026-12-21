@@ -345,9 +345,9 @@ pub(crate) async fn wait_for_holder_exit(
     while DaemonLock::is_held(socket_path) && LockHolder::read(socket_path) == Some(holder) {
         if Instant::now() >= deadline {
             anyhow::bail!(
-                "the daemon (pid {}) is still running past its stop budget of {}s",
+                "the daemon (pid {}) is still running {}s after it was asked to stop",
                 holder.pid,
-                budget.as_secs()
+                (budget + SHUTDOWN_MARGIN).as_secs()
             );
         }
 

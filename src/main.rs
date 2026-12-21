@@ -1628,17 +1628,21 @@ async fn stop_daemon(target: &DaemonTarget) -> Result<()> {
     let holder = LockHolder::read(target.socket());
 
     let response = client.request(&ApiRequest::Shutdown).await?;
+    // A workspace supervisor reports no budget. Like a launcher's shutdown, the wait then gets
+    // only the margin.
     let stop_budget = match &response {
-        ApiResponse::Ok { stop_budget_ms, .. } => stop_budget_ms.map(Duration::from_millis),
-        _ => None,
+        ApiResponse::Ok { stop_budget_ms, .. } => {
+            Duration::from_millis(stop_budget_ms.unwrap_or(0))
+        }
+        _ => Duration::ZERO,
     };
     handle_daemon_response(response, "stop", "Shutdown initiated")?;
 
     // The daemon holds its socket's lock until it exits, so a start right after a stop has to
     // wait that long anyway. Waiting here makes the stop mean the daemon is gone.
-    match (holder, stop_budget) {
-        (Some(holder), Some(budget)) => wait_for_holder_exit(target.socket(), holder, budget).await,
-        _ => Ok(()),
+    match holder {
+        Some(holder) => wait_for_holder_exit(target.socket(), holder, stop_budget).await,
+        None => Ok(()),
     }
 }
 

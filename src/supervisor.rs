@@ -1265,7 +1265,13 @@ pub(crate) async fn run_supervisor(
 ) -> Result<()> {
     // Held for the supervisor's life, as a daemon holds its own. A live supervisor holds it however
     // slowly it answers.
-    let lock = DaemonLock::acquire(socket_path).context("workspace supervisor already running")?;
+    let lock = match DaemonLock::acquire(socket_path) {
+        Ok(lock) => lock,
+        Err(e @ DaemonError::AlreadyRunning { .. }) => {
+            return Err(e).context("workspace supervisor already running")
+        }
+        Err(e) => return Err(e.into()),
+    };
 
     // A supervisor from a zaz that takes no lock can still be live on the socket.
     let check_timeout = Duration::from_secs(1);

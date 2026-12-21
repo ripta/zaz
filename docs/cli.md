@@ -525,9 +525,10 @@ Exits `0` whether the daemon was running and was stopped, or was already
 absent. Operational errors (socket I/O failure, API error during shutdown)
 still exit `1`.
 
-`stop` returns once the daemon has exited, so a `zaz start` right after it
-finds the socket free. The wait is bounded by the stop budget the daemon
-reports, plus a 5 s margin. A daemon still running past that makes `stop`
+`stop` returns once the daemon has stopped its services and released its
+socket, so a `zaz start` right after it finds the socket free. The wait is bounded by the stop budget the daemon
+reports, plus a 5 s margin. A workspace supervisor reports no budget, so its
+wait is the margin alone. A daemon still running past that makes `stop`
 exit `1` and name the daemon's pid. A daemon started by an older zaz is not
 waited for.
 

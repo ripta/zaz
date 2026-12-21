@@ -597,28 +597,34 @@ command = "trap 'sleep 1; exit 0' TERM; while true; do sleep 0.1; done"
 no_pty = true
 "#;
 
-/// `zaz stop` returns once the daemon is gone, so a daemon started right after it gets the socket.
+/// `zaz stop` returns once the daemon has released its socket, so a daemon started right after it
+/// gets the socket.
 ///
 /// Catches a stop that returns on the daemon's reply, while the daemon still holds the socket's
 /// lock and is stopping its services. A start in that window is refused as already running.
 #[test]
-fn stop_returns_once_the_daemon_has_exited() {
+fn a_daemon_started_right_after_stop_gets_the_socket() {
     let project = Project::new(SLOW_STOP_CONFIG);
-    let mut first = project.spawn(&["daemon", "--quiet"]);
+    let first = project.spawn(&["daemon", "--quiet"]);
     let _reap_first = Thaw(first.id());
     project.wait_status("Daemon Status: Running", Duration::from_secs(10));
 
     let stop = project.run(&["stop"]);
     assert!(stop.status.success(), "{}", stderr_string(&stop));
-    assert!(
-        first.try_wait().unwrap().is_some(),
-        "zaz stop returned while the daemon was still running"
-    );
 
-    let second = project.spawn(&["daemon", "--quiet"]);
+    let mut second = project.spawn(&["daemon", "--quiet"]);
     let _reap_second = Thaw(second.id());
+    thread::sleep(Duration::from_millis(500));
+    if second.try_wait().unwrap().is_some() {
+        let refused = second.wait_with_output().unwrap();
+        panic!(
+            "the daemon started after zaz stop exited: {}",
+            stderr_string(&refused)
+        );
+    }
     project.wait_status("Daemon Status: Running", Duration::from_secs(10));
 
+    wait_exit(first, Duration::from_secs(10));
     project.stop();
     wait_exit(second, Duration::from_secs(10));
 }
