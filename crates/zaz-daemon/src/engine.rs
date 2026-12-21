@@ -11264,6 +11264,48 @@ command = "true"
         engine.shutdown().await.unwrap();
     }
 
+    /// A requested restart respawns in the same poll that sees the old run exit, however often
+    /// it is asked for. Catches a respawn that waits out the crash backoff, which a signal death
+    /// within 8 s of the spawn would otherwise double each time. A poll that reads `Backoff` is
+    /// such a wait.
+    #[tokio::test]
+    async fn repeated_restarts_respawn_at_once_without_a_crash_backoff() {
+        let mut engine = create_test_engine(vec![test_service_group("svc", "sleep 30")]);
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+
+        for round in 0..3 {
+            let old_pid = service(&engine, "svc", "service").pid;
+            assert!(
+                old_pid.is_some(),
+                "round {round}: the service is not running"
+            );
+
+            engine.restart_process("svc", "service").await.unwrap();
+
+            let mut respawned = false;
+            for _ in 0..200 {
+                engine.check_services().await.unwrap();
+
+                let process = service(&engine, "svc", "service");
+                assert_ne!(
+                    process.status,
+                    ProcessStatus::Backoff,
+                    "round {round}: the requested restart waits out a backoff"
+                );
+                if process.pid.is_some() && process.pid != old_pid {
+                    respawned = true;
+                    break;
+                }
+
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(respawned, "round {round}: the service never respawned");
+        }
+
+        engine.shutdown().await.unwrap();
+    }
+
     async fn wait_for_service_exit(engine: &mut Engine, group: &str) {
         for _ in 0..200 {
             engine.check_services().await.unwrap();
@@ -11298,17 +11340,22 @@ command = "true"
             "a signal is not a spawn"
         );
 
-        wait_for_service_exit(&mut engine, "svc").await;
-        assert_eq!(
-            service(&engine, "svc", "service").last_started_at,
-            at(1_000)
-        );
-        assert_eq!(
-            service(&engine, "svc", "service").last_finished_at,
-            at(2_000)
-        );
+        // A requested restart respawns in the poll that reaps the exit, so no poll sees the
+        // service down. The clock's order shows the exit was stamped before the respawn.
+        let mut finished = false;
+        for _ in 0..200 {
+            engine.check_services().await.unwrap();
+            if service(&engine, "svc", "service")
+                .last_finished_at
+                .is_some()
+            {
+                finished = true;
+                break;
+            }
 
-        engine.advance_starts(Instant::now() + Duration::from_secs(60));
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(finished, "the service never exited");
 
         let respawned = service(&engine, "svc", "service");
         assert_eq!(

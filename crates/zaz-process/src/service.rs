@@ -454,6 +454,12 @@ pub struct Service {
     last_start: Option<Instant>,
     stop_deadline: Option<Instant>,
     kill_deadline: Option<Instant>,
+
+    /// A stop or restart signal went out to the running child. Its exit was asked for, so it is
+    /// no crash and leaves the backoff alone. Unlike `stop_deadline`, it survives the escalation
+    /// to SIGKILL, and clears only when the exit is reaped or a new child spawns.
+    stop_requested: bool,
+
     hook: Option<TrackedHook>,
     outliving_hooks: Vec<OutlivingHook>,
     hook_outputs: Vec<HookOutput>,
@@ -476,6 +482,7 @@ impl Service {
             last_start: None,
             stop_deadline: None,
             kill_deadline: None,
+            stop_requested: false,
             hook: None,
             outliving_hooks: Vec::new(),
             hook_outputs: Vec::new(),
@@ -746,6 +753,7 @@ impl Service {
 
         self.ready = None;
         self.stop_deadline = Some(Instant::now() + self.stop_timeout());
+        self.stop_requested = true;
     }
 
     /// Open a readiness window for a service that just spawned. Does nothing for a service
@@ -965,6 +973,7 @@ impl Service {
         self.last_start = Some(Instant::now());
         self.stop_deadline = None;
         self.kill_deadline = None;
+        self.stop_requested = false;
         self.ready = None;
 
         Ok(true)
@@ -1023,6 +1032,7 @@ impl Service {
 
                 self.ready = None;
                 self.stop_deadline = Some(Instant::now() + self.stop_timeout());
+                self.stop_requested = true;
 
                 sent?;
             }
@@ -1044,6 +1054,7 @@ impl Service {
 
                 self.ready = None;
                 self.stop_deadline = Some(Instant::now() + self.stop_timeout());
+                self.stop_requested = true;
 
                 sent?;
             }
@@ -1286,7 +1297,7 @@ impl Service {
                 if ran_long || status.success() {
                     // Reset backoff on long run or clean exit
                     self.restart_delay = MIN_RESTART_DELAY;
-                } else {
+                } else if !self.stop_requested {
                     // Increase backoff on quick failure
                     self.restart_delay =
                         std::cmp::min(self.restart_delay * BACKOFF_MULTIPLIER, MAX_RESTART_DELAY);
@@ -1306,6 +1317,7 @@ impl Service {
                 self.child = None;
                 self.state = ServiceState::Stopped;
                 self.stop_deadline = None;
+                self.stop_requested = false;
                 self.kill_deadline = None;
                 self.ready = None;
                 Ok(Some(ServiceExitInfo {
@@ -1548,6 +1560,44 @@ mod tests {
             service.back_off();
         }
         assert_eq!(service.restart_delay(), MAX_RESTART_DELAY);
+    }
+
+    /// An exit that a restart signal asked for is not a crash, so it leaves the backoff alone.
+    /// That holds when the signal ends the service, and when only the SIGKILL escalation does.
+    /// A crash after a requested exit still grows the backoff, which catches a request mark that
+    /// outlives the exit it was for.
+    #[tokio::test]
+    async fn test_a_requested_exit_does_not_grow_the_restart_delay() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let ready = temp_dir.path().join("trapping");
+        let mut service = stubborn_service(Some(Duration::from_millis(100)));
+
+        service.start("sleep 30").unwrap();
+        service.signal_restart().unwrap();
+        let exit = wait_for_exit(&mut service)
+            .await
+            .expect("service ignored its restart signal");
+        assert_eq!(
+            exit.exit_code, None,
+            "the signal ended it, so it was no success"
+        );
+        assert_eq!(service.restart_delay(), MIN_RESTART_DELAY);
+
+        service.start("exit 1").unwrap();
+        wait_for_exit(&mut service)
+            .await
+            .expect("crashing service never exited");
+        let crashed = service.restart_delay();
+        assert_eq!(crashed, MIN_RESTART_DELAY * BACKOFF_MULTIPLIER);
+
+        service.start(&stubborn_command(&ready)).unwrap();
+        wait_until_trapping(&ready).await;
+        service.signal_restart().unwrap();
+        assert!(wait_for_escalation(&mut service).await.is_some());
+        wait_for_exit(&mut service)
+            .await
+            .expect("SIGKILLed service never reported its exit");
+        assert_eq!(service.restart_delay(), crashed);
     }
 
     #[tokio::test]
