@@ -26,8 +26,8 @@ use tokio::sync::{mpsc, watch, Notify};
 use zaz_config::{Config, Group, LogStorageBackend};
 use zaz_process::{
     describe_signal, CancelHandle, CommandOutput, Executor, ExpiredDeadline, GroupRegistry,
-    HookRun, KillAction, LiveSilence, OutputLine, OutputPipes, ProcessError, ReadyPoll, Service,
-    StopEscalation, TaskRunner, TERMINATE_GRACE,
+    HookRun, KillAction, LiveSilence, OutputLine, OutputPipes, ProcessError, ReadyPoll,
+    Reservation, Service, StopEscalation, TaskRunner, TERMINATE_GRACE,
 };
 use zaz_vars::Context;
 use zaz_watch::{FileEvent, PatternSet, Watcher, WatcherConfig};
@@ -81,7 +81,6 @@ struct TaskCompletion {
 }
 
 /// Context for executing a single task in a spawned task.
-#[derive(Clone)]
 struct TaskExecutionContext {
     /// Unique task identifier ("group_name:task_name").
     task_id: String,
@@ -99,6 +98,9 @@ struct TaskExecutionContext {
     silence: zaz_config::Silence,
     /// Where the task's process group is recorded while it runs.
     groups: GroupRegistry,
+    /// Holds the task's place in `groups` from the moment it is handed to the runtime, so a
+    /// shutdown waits for a task that has not spawned yet.
+    _reservation: Reservation,
     /// The clock the finish is read from.
     clock: SharedClock,
 }
@@ -294,12 +296,17 @@ async fn execute_task(ctx: TaskExecutionContext, log_tx: TaskLogSender) -> TaskC
     let (output_tx, mut output_rx) = mpsc::unbounded_channel::<OutputLine>();
 
     // Run command with streaming. The group is recorded from spawn to completion so an interrupt
-    // can reach it.
+    // can reach it. A task that reaches its spawn after a stop never starts. One whose stop lands
+    // between the check and the track is signalled by the track.
     let command_future = async {
+        if ctx.groups.is_stopping() {
+            return Ok(None);
+        }
+
         let run = task_runner.spawn_streaming(&ctx.command)?;
         let _tracked = run.pgid().map(|pgid| ctx.groups.track(pgid));
 
-        run.stream(output_tx).await
+        run.stream(output_tx).await.map(Some)
     };
     tokio::pin!(command_future);
 
@@ -327,7 +334,28 @@ async fn execute_task(ctx: TaskExecutionContext, log_tx: TaskLogSender) -> TaskC
     let finished_at = ctx.clock.now();
 
     match result {
-        Ok(output) => {
+        Ok(None) => {
+            tracing::info!(task = %ctx.task_name, "task not started: stopping");
+            let _ = log_tx
+                .send(
+                    LogLine::daemon(&ctx.task_name, "not started: stopping")
+                        .with_group(ctx.group_name.clone()),
+                )
+                .await;
+
+            TaskCompletion {
+                task_id: ctx.task_id,
+                group_name: ctx.group_name,
+                task_name: ctx.task_name,
+                success: false,
+                status: ProcessStatus::Failed,
+                duration_ms: None,
+                exit_code: None,
+                finished_at,
+                generation: ctx.generation,
+            }
+        }
+        Ok(Some(output)) => {
             // A process killed by a signal has no exit code, and that is a failure.
             let is_success = output.exit_code == Some(0);
             let status = if is_success {
@@ -2690,6 +2718,7 @@ impl Engine {
             executor,
             silence,
             groups: self.task_groups.clone(),
+            _reservation: self.task_groups.reserve(),
             clock: self.clock.clone(),
         };
 
@@ -3409,16 +3438,18 @@ impl Engine {
     /// force kills whatever is still running.
     ///
     /// A task still running is sent SIGTERM alongside the services, and SIGKILL once
-    /// [`TERMINATE_GRACE`] has passed.
+    /// [`TERMINATE_GRACE`] has passed. A task handed to the runtime but not spawned yet never
+    /// starts, and the wait covers it until it has given up.
     pub async fn shutdown(&mut self) -> Result<(), DaemonError> {
         tracing::info!("shutting down");
         self.state.status = DaemonStatus::Stopping;
 
+        // Latched even with nothing running, so a task still on its way to spawn sees it.
         let running_tasks = self.task_groups.pgids();
         if !running_tasks.is_empty() {
             tracing::info!(groups = ?running_tasks, "stopping running tasks");
-            self.task_groups.terminate();
         }
+        self.task_groups.terminate();
         let task_deadline = tokio::time::Instant::now() + TERMINATE_GRACE;
 
         let config_dir = self
@@ -9988,6 +10019,46 @@ no_pty = true
         );
     }
 
+    /// A task handed to the runtime but not yet spawned when a shutdown begins never starts.
+    ///
+    /// Catches a shutdown that signals only the groups already recorded. The task here has not
+    /// been polled when `shutdown` runs, so it would spawn afterwards, unsignalled and unwaited,
+    /// and write its marker after the daemon was gone.
+    #[tokio::test]
+    async fn a_task_scheduled_before_shutdown_never_starts_after_it() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        let marker = temp_dir.path().join("ran-after-shutdown");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[[group]]
+name = "app"
+patterns = ["*.never-matches"]
+
+[[group.task]]
+name = "late"
+command = "sleep 0.2; touch '{marker}'"
+"#,
+                marker = marker.display(),
+            ),
+        )
+        .unwrap();
+
+        let mut engine = Engine::new(&config_path).unwrap();
+        engine.startup().await.unwrap();
+        engine.shutdown().await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(
+            !marker.exists(),
+            "a task scheduled before the shutdown started and ran after it"
+        );
+    }
+
     /// Write a config where `api` depends on `web`, and `web`'s service carries the readiness
     /// fields the test supplies.
     ///
@@ -10924,6 +10995,7 @@ command = "true"
     async fn a_task_finish_is_the_exit_time_even_when_the_drain_is_late() {
         let mut engine = create_test_engine(vec![test_group_with_command("g", &["t"], "true")]);
         let clock = ManualClock::at(5_000);
+        let registry = GroupRegistry::new();
 
         let ctx = TaskExecutionContext {
             task_id: "g:t".to_string(),
@@ -10933,7 +11005,8 @@ command = "true"
             command: "true".to_string(),
             executor: engine.groups["g"].task_executor(0),
             silence: zaz_config::Silence::None,
-            groups: GroupRegistry::new(),
+            _reservation: registry.reserve(),
+            groups: registry,
             clock: clock.clone(),
         };
         let log_tx = TaskLogSender {

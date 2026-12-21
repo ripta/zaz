@@ -6,18 +6,18 @@ lives in [tui.md](tui.md). The MCP tool server is documented in
 [configuration.md](configuration.md) and
 [user-configuration.md](user-configuration.md).
 
-This file is the canonical operator reference. Shell completions
-(`zaz completions <shell>`) and man pages (`zaz man [COMMAND]`) derive from
-the same `clap` definition; see [Generated surfaces](#generated-surfaces)
-for the sync model and the error-message contract.
+This file is the canonical operator reference. Shell completions (`zaz
+completions <shell>`) and man pages (`zaz man [COMMAND]`) derive from the same
+`clap` definition; see [Generated surfaces](#generated-surfaces) for the sync
+model and the error-message contract.
 
 ## Overview
 
 `zaz` is the single binary for every workflow: it can launch a TUI, run the
-daemon directly in the foreground, start it in the background, query or
-manage a running daemon, validate config, and serve as an MCP tool over
-stdio. With no subcommand, `zaz` opens the TUI and autostarts a daemon when
-one is not already running.
+daemon directly in the foreground, start it in the background, query or manage
+a running daemon, validate config, and serve as an MCP tool over stdio. With no
+subcommand, `zaz` opens the TUI and autostarts a daemon when one is not already
+running.
 
 The subcommands fall into three exit-policy categories:
 
@@ -32,9 +32,9 @@ The categories are spelled out in `src/main.rs` above the `Commands` enum.
 
 ## Generated surfaces
 
-The single source of truth for every operator-facing CLI artifact is the
-`clap` command tree exported by `Cli::command()` in `src/cli.rs`. Three
-distinct surfaces derive from it; each is regenerated, never hand-edited:
+The single source of truth for every operator-facing CLI artifact is the `clap`
+command tree exported by `Cli::command()` in `src/cli.rs`. Three distinct
+surfaces derive from it; each is regenerated, never hand-edited:
 
 - **This reference's flag and argument tables.** The `<!-- BEGIN: zaz <name> -->` /
   `<!-- END: zaz <name> -->` blocks inside every subcommand section below are
@@ -55,17 +55,17 @@ distinct surfaces derive from it; each is regenerated, never hand-edited:
   the root page.
 
 Richer per-subcommand prose lives in this file rather than in clap's
-`long_about` / `after_help` attributes, which are intentionally unset.
-Keeping prose in one location avoids the drift risk of two parallel content
-streams; completions and man pages stay accurate because they derive from
-the structural attributes (flag names, types, short help) that are already
-the source of every table in this file.
+`long_about` / `after_help` attributes, which are intentionally unset. Keeping
+prose in one location avoids the drift risk of two parallel content streams;
+completions and man pages stay accurate because they derive from the structural
+attributes (flag names, types, short help) that are already the source of every
+table in this file.
 
 ### Error-message contract
 
 Operator-facing error wording follows a fixed shape. The shape exists so
-scripted consumers can parse `zaz` output without regexing free-form prose,
-and so operators always know where the recovery suggestion lives.
+scripted consumers can parse `zaz` output without regexing free-form prose, and
+so operators always know where the recovery suggestion lives.
 
 - **Recovery hints are structured.** Error types whose recovery prose is
   fixed per variant — `DaemonError` in `crates/zaz-daemon/src/error.rs`,
@@ -111,9 +111,9 @@ no daemon running for /Users/ripta/projects/foo/zaz.toml
 ```
 
 The first line names the config, because that is the artifact the operator
-wrote and can open. The socket is a derived address, so it moves to a
-labeled line where it reads as evidence rather than as a mystery. Which
-lines appear depends on what the operator supplied:
+wrote and can open. The socket is a derived address, so it moves to a labeled
+line where it reads as evidence rather than as a mystery. Which lines appear
+depends on what the operator supplied:
 
 | Operator passed | First line | `socket:` | `config:` |
 |-----------------|------------|-----------|-----------|
@@ -123,8 +123,8 @@ lines appear depends on what the operator supplied:
 | nothing, config found above | `no daemon running for <config>` | shown | shown |
 
 An explicit `--socket` derives nothing, so nothing is explained. A config
-sitting in the directory the operator is standing in explains itself,
-because the printed path already ends there.
+sitting in the directory the operator is standing in explains itself, because
+the printed path already ends there.
 
 Where the block lands follows the exit-policy categories:
 
@@ -457,7 +457,9 @@ dropped from its own run. A task that passes prints none of its silenced lines.
 See [`Silence`](configuration.md#silence) for where they are kept.
 
 SIGINT, SIGTERM, and SIGHUP stop the running tasks, then exit with 130, 143,
-or 129. A task stopped this way prints none of its silenced lines.
+or 129. A task stopped this way prints none of its silenced lines. A task
+that had not started yet, such as a dependent released while the others
+stop, does not start.
 
 <!-- BEGIN: zaz task -->
 This subcommand takes no arguments or flags.
@@ -471,11 +473,11 @@ Runs the daemon in the foreground. Exits when the user interrupts it
 daemonizes; use `zaz start` to launch a background daemon.
 
 SIGTERM and SIGHUP shut the daemon down the same way Ctrl+C does. It stops
-every service, through its `stop_command` where one is set. It sends SIGTERM
-to every running task, and SIGKILL two seconds later to any that remain. A
-workspace supervisor does the same, and waits for each member daemon to
-finish stopping. A member daemon also shuts down when its supervisor dies,
-however the supervisor died.
+every service, through its `stop_command` where one is set. It sends SIGTERM to
+every running task, and SIGKILL two seconds later to any that remain. A task
+that was about to start does not start. A workspace supervisor does the same,
+and waits for each member daemon to finish stopping. A member daemon also shuts
+down when its supervisor dies, however the supervisor died.
 
 SIGKILL cannot be handled. A daemon that is killed outright stops nothing,
 so services without a PTY and running tasks stay behind. The next daemon
