@@ -6,7 +6,7 @@ patterns = ["**/*.rs", "Cargo.toml", "Cargo.lock"]
 ignore = ["target/**"]
 tasks = [
   { command = "cargo fmt --check" },
-  { command = "cargo clippy --all-targets --all-features -- -D warnings" },
+  { command = "cargo clippy --workspace --all-targets --all-features -- -D warnings" },
   { command = "cargo build" },
   { command = "cargo test --workspace" },
 ]

@@ -412,7 +412,7 @@ mod tests {
 
         let mut watcher = watcher();
         watcher.watch(tree.path()).unwrap();
-        let issues = watcher.set_sources(&[source.clone()]);
+        let issues = watcher.set_sources(std::slice::from_ref(&source));
         assert!(issues.is_empty(), "{issues:?}");
         drain(&mut watcher, &all_files());
 
@@ -442,7 +442,7 @@ mod tests {
 
         let mut watcher = watcher();
         watcher.watch(&tree_dir).unwrap();
-        assert!(watcher.set_sources(&[link.clone()]).is_empty());
+        assert!(watcher.set_sources(std::slice::from_ref(&link)).is_empty());
         drain(&mut watcher, &all_files());
 
         std::os::unix::fs::symlink(&target, &link).unwrap();

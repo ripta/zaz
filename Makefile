@@ -51,7 +51,7 @@ test:
 lint: lint-rust lint-md
 
 lint-rust:
-	cargo clippy --all-targets --all-features --locked -- -D warnings
+	cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
 lint-md:
 	bin/rumdl check .

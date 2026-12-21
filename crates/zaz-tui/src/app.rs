@@ -1032,9 +1032,10 @@ mod tests {
 
     #[test]
     fn test_input_modes() {
-        let mut app = App::default();
-
-        app.input_mode = InputMode::Filter;
+        let mut app = App {
+            input_mode: InputMode::Filter,
+            ..Default::default()
+        };
         assert_eq!(app.input_mode, InputMode::Filter);
 
         app.input_mode = InputMode::Search;
@@ -1108,8 +1109,10 @@ mod tests {
             for (stop_on_exit, expected) in
                 [(false, QuitAction::Detach), (true, QuitAction::StopDaemon)]
             {
-                let mut app = App::default();
-                app.stop_on_exit = stop_on_exit;
+                let mut app = App {
+                    stop_on_exit,
+                    ..Default::default()
+                };
 
                 app.handle_event(Event::Key(key));
 
@@ -1132,8 +1135,10 @@ mod tests {
             crossterm::event::KeyModifiers::NONE,
         ] {
             for stop_on_exit in [false, true] {
-                let mut app = App::default();
-                app.stop_on_exit = stop_on_exit;
+                let mut app = App {
+                    stop_on_exit,
+                    ..Default::default()
+                };
 
                 app.handle_event(Event::Key(crossterm::event::KeyEvent::new(
                     crossterm::event::KeyCode::Char('Q'),
@@ -1153,8 +1158,10 @@ mod tests {
     #[test]
     fn test_shift_q_is_typed_into_filter_and_search_input() {
         for mode in [InputMode::Filter, InputMode::Search] {
-            let mut app = App::default();
-            app.input_mode = mode;
+            let mut app = App {
+                input_mode: mode,
+                ..Default::default()
+            };
 
             app.handle_event(Event::Key(crossterm::event::KeyEvent::new(
                 crossterm::event::KeyCode::Char('Q'),
@@ -1175,8 +1182,10 @@ mod tests {
     #[test]
     fn test_q_is_typed_into_filter_and_search_input() {
         for mode in [InputMode::Filter, InputMode::Search] {
-            let mut app = App::default();
-            app.input_mode = mode;
+            let mut app = App {
+                input_mode: mode,
+                ..Default::default()
+            };
 
             app.handle_event(Event::Key(crossterm::event::KeyEvent::from(
                 crossterm::event::KeyCode::Char('q'),
@@ -1354,9 +1363,11 @@ mod tests {
     fn scrolling_leaves_follow_and_moves_by_line_numbers() {
         use crossterm::event::KeyCode;
 
-        let mut app = App::default();
-        app.focus = Focus::Logs;
-        app.log_visible_height = 10;
+        let mut app = App {
+            focus: Focus::Logs,
+            log_visible_height: 10,
+            ..Default::default()
+        };
         follow(&mut app, "web", 1..=100, 0);
         assert!(app.logs.is_following());
 
@@ -1401,8 +1412,10 @@ mod tests {
     fn clearing_the_view_hides_the_lines_and_shows_new_ones() {
         use crossterm::event::KeyCode;
 
-        let mut app = App::default();
-        app.focus = Focus::Logs;
+        let mut app = App {
+            focus: Focus::Logs,
+            ..Default::default()
+        };
         follow(&mut app, "web", 1..=5, 0);
 
         app.handle_event(key(KeyCode::Char('c')));
@@ -1416,8 +1429,10 @@ mod tests {
 
     #[test]
     fn a_pane_scrolls_and_follows_by_line_numbers() {
-        let mut app = App::default();
-        app.style = TuiStyle::MultiPane;
+        let mut app = App {
+            style: TuiStyle::MultiPane,
+            ..Default::default()
+        };
         follow(&mut app, "web", 1..=100, 0);
         app.pane_visible_height.insert(0, 10);
         assert!(app.is_pane_following(0));
@@ -1470,8 +1485,10 @@ mod tests {
     #[test]
     fn dropped_lines_show_in_both_styles_while_there_are_any_and_reset_with_the_token() {
         for style in [TuiStyle::Full, TuiStyle::MultiPane] {
-            let mut app = App::default();
-            app.style = style;
+            let mut app = App {
+                style,
+                ..Default::default()
+            };
             follow_dropping(&mut app, 1..=3, 0);
             assert!(!render(&mut app).contains("dropped"), "{style:?}");
 

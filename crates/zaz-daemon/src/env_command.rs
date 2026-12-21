@@ -549,7 +549,7 @@ mod tests {
             ("true".to_string(), "found a boolean"),
             ("null".to_string(), "found null"),
             (
-                format!(r#"{{"A": 1234567}}"#),
+                r#"{"A": 1234567}"#.to_string(),
                 "key \"A\" must be a string or null, but is a number",
             ),
             (
