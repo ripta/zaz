@@ -371,7 +371,7 @@ impl TaskCommand {
     /// Get the display name, deriving from command if not explicitly set.
     ///
     /// For commands like "cargo build", derives "cargo build".
-    /// For commands with flags, takes words until the first flag.
+    /// The name ends at the first `-`, so "cargo build --release" also derives "cargo build".
     pub fn name(&self) -> &str {
         self.name
             .as_deref()
@@ -386,7 +386,8 @@ impl TaskCommand {
 
 /// Derive a display name from a command string.
 ///
-/// Takes words until hitting a flag (starts with '-') or special char.
+/// Takes words up to the first `-`, `$`, `|`, `>`, or `<`, wherever it falls. A hyphen inside a
+/// word ends the name too, so "./build-all.sh" derives "./build". The user docs state this rule.
 fn derive_name(command: &str) -> &str {
     let mut end = 0;
     for (i, c) in command.char_indices() {
