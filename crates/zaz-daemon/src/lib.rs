@@ -22,7 +22,7 @@ mod server;
 mod silenced_runs;
 mod sources;
 mod state;
-pub mod state_dir;
+mod state_dir;
 mod target;
 mod time;
 
@@ -49,5 +49,6 @@ pub use state::{
     DaemonState, DaemonStatus, GroupState, GroupStatus, LoadError, MemberError, MemberState,
     ProcessState, ProcessStatus,
 };
+pub use state_dir::{log_dir, secure_fallback};
 pub use target::{ConfigOrigin, DaemonTarget};
 pub use time::EpochMillis;

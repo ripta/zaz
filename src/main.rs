@@ -222,7 +222,7 @@ const DEBUG_LOG_DIR_BUDGET_BYTES: u64 = 200 * 1024 * 1024;
 
 fn ensure_log_parent_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
-        zaz_daemon::state_dir::secure_fallback(parent, true)?;
+        zaz_daemon::secure_fallback(parent, true)?;
         std::fs::create_dir_all(parent)?;
     }
 
@@ -230,7 +230,7 @@ fn ensure_log_parent_dir(path: &Path) -> Result<()> {
 }
 
 fn default_debug_log_path(kind: DebugLogKind) -> Result<PathBuf> {
-    let path = zaz_daemon::state_dir::log_dir().join(kind.filename());
+    let path = zaz_daemon::log_dir().join(kind.filename());
     ensure_log_parent_dir(&path)?;
     Ok(path)
 }

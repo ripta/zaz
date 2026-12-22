@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 /// 1. If `.zaz/` directory exists in the config's parent directory, uses `.zaz/daemon.sock`
 /// 2. Otherwise, uses `~/.local/state/zaz/<hash>.sock` where hash is based on config path
 /// 3. With no absolute `HOME`, uses `/tmp/zaz-<user>/<hash>.sock`. Whoever binds or connects
-///    there first checks that directory with [`secure_fallback`](crate::state_dir::secure_fallback).
+///    there first checks that directory with [`secure_fallback`](crate::secure_fallback).
 pub fn socket_path_for_config(config_path: &Path) -> PathBuf {
     // Canonicalize the config path for consistent hashing
     let canonical = config_path

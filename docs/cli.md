@@ -262,9 +262,10 @@ only when it is a real directory that you own and nobody else can write. zaz
 creates it with mode `0700`, and sets that mode on one it finds more open.
 
 zaz refuses a symlink, a directory another user owns, and one that group or
-others can write. The daemon then fails to start, and a client fails to
-connect, with an error that names the directory. Remove the directory, or set
-`HOME` to an absolute path. The check covers only `/tmp/zaz-<user>/`. A
+others can write. `zaz start` and `zaz daemon` then fail with an error that
+names the directory. A client does not connect, and reports no running daemon,
+as it does for any socket it cannot reach. Remove the directory, or set `HOME`
+to an absolute path. The check covers only `/tmp/zaz-<user>/`. A
 `--socket` or `--log-file` path in any other directory is used as given.
 
 ### Shutdown diagnostics
