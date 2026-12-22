@@ -275,6 +275,10 @@ time, and every process group it spawned that is still alive. A shutdown that
 leaves nothing running removes the file. A daemon that is killed, or that
 crashes, leaves it behind.
 
+The record needs an absolute path in `XDG_STATE_HOME` or `HOME`. With
+neither, the daemon logs `no state directory for the run record` once and
+keeps no record for that run.
+
 The next daemon to start on that socket reads the record, logs what it finds,
 and removes it. It logs `the previous daemon run did not shut down cleanly`,
 then one `a process group from the previous run is still alive` line per
@@ -294,7 +298,9 @@ the same stream is also written to
 `$XDG_STATE_HOME/zaz/logs/<config-hash>.sqlite3` (falling back to
 `~/.local/state/zaz/logs/`), so historical queries return rows written
 before the most recent restart. The query shape and exit codes are
-unchanged across modes.
+unchanged across modes. With no absolute path in either variable, the
+daemon warns once and keeps the stream in memory. See
+[user-configuration.md#database-location](user-configuration.md#database-location).
 
 See [user-configuration.md#log_storage](user-configuration.md#log_storage)
 for backend selection, retention limits, the database location

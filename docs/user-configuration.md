@@ -176,6 +176,13 @@ is unset. The hash is keyed by the canonicalized project config path,
 so unrelated projects never share log history. The directory tree is
 created with `0o700` permissions on first use.
 
+Only an absolute path counts as a state directory. An empty or relative
+`XDG_STATE_HOME` is passed over for `HOME`, and an empty or relative
+`HOME` is passed over too. With no state directory, the daemon logs one
+warning and keeps logs in memory for that run, as under
+`backend = "memory"`. It never writes the database under its working
+directory.
+
 The database does not follow the socket's `.zaz/` directory fork even
 when the socket is forced into a project tree; persistent log state
 always lives under XDG state alongside the existing daemon debug logs.

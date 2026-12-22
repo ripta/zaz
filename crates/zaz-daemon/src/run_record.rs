@@ -11,7 +11,7 @@
 //! lives. A report on a previous run has no such protection, so it prints each live group's
 //! own start time beside the recorded one.
 
-use crate::log_storage_sqlite::state_dir_base;
+use crate::state_dir::state_dir_base;
 use crate::time::{EpochMillis, SharedClock};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
@@ -59,8 +59,13 @@ impl RunRecord {
     /// The file is rewritten on every spawn, so it stays out of the project. A socket can sit
     /// inside a watched tree, and a record beside it could match a group's patterns and rerun
     /// the group that caused the write.
-    pub fn path_for_socket(socket_path: &Path) -> PathBuf {
-        Self::path_in(&state_dir_base(), socket_path)
+    ///
+    /// `None` when the user has no state directory. There is then nowhere outside the project to
+    /// keep the record, and the run goes unrecorded.
+    pub fn path_for_socket(socket_path: &Path) -> Option<PathBuf> {
+        let state_dir = state_dir_base()?;
+
+        Some(Self::path_in(&state_dir, socket_path))
     }
 
     fn path_in(state_dir: &Path, socket_path: &Path) -> PathBuf {

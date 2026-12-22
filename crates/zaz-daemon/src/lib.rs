@@ -22,6 +22,7 @@ mod server;
 mod silenced_runs;
 mod sources;
 mod state;
+mod state_dir;
 mod target;
 mod time;
 
