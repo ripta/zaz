@@ -49,6 +49,7 @@ impl DaemonLock {
         let path = Self::path_for_socket(socket_path);
 
         if let Some(parent) = path.parent() {
+            crate::state_dir::secure_fallback(parent, true)?;
             std::fs::create_dir_all(parent)?;
         }
 

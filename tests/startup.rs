@@ -628,3 +628,46 @@ fn a_daemon_started_right_after_stop_gets_the_socket() {
     project.stop();
     wait_exit(second, Duration::from_secs(10));
 }
+
+/// A relative `XDG_STATE_HOME` is not a state directory, so the output log lands under `HOME`.
+/// A path under the working directory can sit inside a watched tree. `HOME` is the temp root, to
+/// keep the derived socket path short enough to bind.
+///
+/// This cannot cover a relative `HOME`: the fallback is then a fixed directory under `/tmp`,
+/// which a test must not share. The path choice has its own unit tests.
+#[test]
+fn start_keeps_its_output_log_out_of_the_working_directory() {
+    let temp = TempDir::new().unwrap();
+    let project = temp.path().join("p");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("zaz.toml"),
+        "[[group]]\nname = \"g\"\npatterns = []\ntasks = [{ name = \"noop\", command = \"true\" }]\n",
+    )
+    .unwrap();
+
+    let zaz = |subcommand: &str| {
+        Command::new(zaz_bin())
+            .arg(subcommand)
+            .current_dir(&project)
+            .env("HOME", temp.path())
+            .env("XDG_STATE_HOME", "relstate")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run zaz")
+    };
+
+    let started = zaz("start");
+    let stopped = zaz("stop");
+
+    assert!(started.status.success(), "{}", stderr_string(&started));
+    assert!(stopped.status.success(), "{}", stderr_string(&stopped));
+    assert!(
+        !project.join("relstate").exists(),
+        "state files landed under the working directory"
+    );
+    assert!(temp
+        .path()
+        .join(".local/state/zaz/daemon-output.log")
+        .exists());
+}

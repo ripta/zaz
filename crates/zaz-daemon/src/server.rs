@@ -15,6 +15,8 @@ use tokio::sync::mpsc;
 ///
 /// 1. If `.zaz/` directory exists in the config's parent directory, uses `.zaz/daemon.sock`
 /// 2. Otherwise, uses `~/.local/state/zaz/<hash>.sock` where hash is based on config path
+/// 3. With no absolute `HOME`, uses `/tmp/zaz-<user>/<hash>.sock`. Whoever binds or connects
+///    there first checks that directory with [`secure_fallback`](crate::state_dir::secure_fallback).
 pub fn socket_path_for_config(config_path: &Path) -> PathBuf {
     // Canonicalize the config path for consistent hashing
     let canonical = config_path
@@ -36,18 +38,12 @@ pub fn socket_path_for_config(config_path: &Path) -> PathBuf {
         hasher.finish()
     };
 
-    let state_dir = if let Ok(home) = std::env::var("HOME") {
-        let dir = PathBuf::from(home).join(".local/state/zaz");
-        if !dir.exists() {
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        }
-        dir
-    } else {
-        // Last resort: /tmp with username
-        let user = std::env::var("USER").unwrap_or_else(|_| "unknown".to_string());
-        PathBuf::from(format!("/tmp/zaz-{}", user))
-    };
+    // The fallback is created by whoever binds there, through the check that guards it.
+    let state_dir = crate::state_dir::socket_dir();
+    if !crate::state_dir::is_fallback(&state_dir) && !state_dir.exists() {
+        let _ = std::fs::create_dir_all(&state_dir);
+        let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
+    }
 
     state_dir.join(format!("{:016x}.sock", hash))
 }
@@ -176,13 +172,15 @@ pub fn resolve_workspace_socket(
 #[cfg_attr(not(test), allow(dead_code))]
 fn default_socket_path() -> PathBuf {
     // Prefer XDG_RUNTIME_DIR (e.g., /run/user/1000/) - already user-private
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        return PathBuf::from(runtime_dir).join("zaz.sock");
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
+        if runtime_dir.is_absolute() {
+            return runtime_dir.join("zaz.sock");
+        }
     }
 
     // Fall back to user's state directory (user-private via home directory permissions)
-    if let Ok(home) = std::env::var("HOME") {
-        let state_dir = PathBuf::from(home).join(".local/state/zaz");
+    let state_dir = crate::state_dir::socket_dir();
+    if !crate::state_dir::is_fallback(&state_dir) {
         if !state_dir.exists() && std::fs::create_dir_all(&state_dir).is_ok() {
             let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
         }
@@ -226,6 +224,7 @@ impl Server {
 
         // Ensure parent directory exists
         if let Some(parent) = path.parent() {
+            crate::state_dir::secure_fallback(parent, true)?;
             std::fs::create_dir_all(parent)?;
         }
 
@@ -342,6 +341,11 @@ pub struct Client {
 impl Client {
     /// Connect to the daemon at the given socket path.
     pub async fn connect(path: impl AsRef<Path>) -> Result<Self, DaemonError> {
+        // A socket in the shared fallback is trusted only when the directory is this user's.
+        if let Some(parent) = path.as_ref().parent() {
+            crate::state_dir::secure_fallback(parent, false)?;
+        }
+
         let stream = UnixStream::connect(path.as_ref()).await?;
         let (reader, writer) = stream.into_split();
         Ok(Self {

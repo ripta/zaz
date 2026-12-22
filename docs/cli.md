@@ -181,7 +181,9 @@ addresses a daemon:
    contains a `.zaz/` directory, the socket is `<dir>/.zaz/daemon.sock`;
    otherwise it is derived deterministically from the canonical config path
    via a hash (`~/.local/state/zaz/<hash>.sock`), so two different project
-   directories never share a socket by accident.
+   directories never share a socket by accident. When `HOME` is unset, empty,
+   or relative, the socket is `/tmp/zaz-<user>/<hash>.sock`. See
+   [The `/tmp` fallback](#the-tmp-fallback).
 4. If no config is found and no `--socket` is given, the command errors with
    an actionable message rather than falling back to a global default.
 
@@ -229,7 +231,10 @@ Mapping to subcommands:
 ## Log files and rotation
 
 zaz writes daemon log files under `$XDG_STATE_HOME/zaz/` when set, otherwise
-`~/.local/state/zaz/`. The default file set:
+`~/.local/state/zaz/`. Only an absolute path counts: an empty or relative
+`XDG_STATE_HOME` is passed over for `HOME`. With neither, the files go to
+`/tmp/zaz-<user>/`. See [The `/tmp` fallback](#the-tmp-fallback). The default
+file set:
 
 - `daemon-output.log` — always written for daemons launched via TUI
   autostart or `zaz start`; captures panics and pre-init errors.
@@ -248,6 +253,19 @@ Rotation parameters:
 | Total budget across rotations | 200 MB |
 
 Oldest rotated files are pruned first when the budget is exceeded.
+
+### The `/tmp` fallback
+
+A process with no usable `HOME` keeps its socket and its log files in
+`/tmp/zaz-<user>/`. Everyone can write to `/tmp`, so zaz uses that directory
+only when it is a real directory that you own and nobody else can write. zaz
+creates it with mode `0700`, and sets that mode on one it finds more open.
+
+zaz refuses a symlink, a directory another user owns, and one that group or
+others can write. The daemon then fails to start, and a client fails to
+connect, with an error that names the directory. Remove the directory, or set
+`HOME` to an absolute path. The check covers only `/tmp/zaz-<user>/`. A
+`--socket` or `--log-file` path in any other directory is used as given.
 
 ### Shutdown diagnostics
 
