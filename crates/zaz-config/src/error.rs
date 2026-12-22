@@ -258,6 +258,14 @@ pub enum ValidationErrorKind {
         /// The duplicated name.
         name: String,
     },
+    /// A task and a service in one group share a name. A restart and a log read name a process by
+    /// its name alone, so the two could not be told apart.
+    DuplicateProcessName {
+        /// Name of the group.
+        group: String,
+        /// The shared name.
+        name: String,
+    },
     /// Service command references a file-context built-in variable
     /// (`${zaz:files}`, `${zaz:dirs}`, `${zaz:prefix}`) which is never
     /// populated for service spawns.
@@ -374,6 +382,7 @@ impl ValidationErrorKind {
             Self::DuplicateTaskName { .. } => "duplicate_task_name",
             Self::EmptyServiceCommand { .. } => "empty_service_command",
             Self::DuplicateServiceName { .. } => "duplicate_service_name",
+            Self::DuplicateProcessName { .. } => "duplicate_process_name",
             Self::ServiceCommandFileBuiltin { .. } => "service_command_file_builtin",
             Self::UndefinedVariable { .. } => "undefined_variable",
             Self::ConflictingStopMechanism { .. } => "conflicting_stop_mechanism",
@@ -465,6 +474,13 @@ impl fmt::Display for ValidationErrorKind {
             }
             Self::DuplicateServiceName { group, name } => {
                 write!(f, "group '{}': duplicate service name '{}'", group, name)
+            }
+            Self::DuplicateProcessName { group, name } => {
+                write!(
+                    f,
+                    "group '{}': a task and a service share the name '{}'",
+                    group, name
+                )
             }
             Self::ServiceCommandFileBuiltin {
                 group,

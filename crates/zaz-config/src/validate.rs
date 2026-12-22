@@ -372,6 +372,29 @@ fn validate_commands(config: &Config, errors: &mut ValidationErrors) {
             validate_service_kill_timeout(&group.name, service, errors);
             validate_service_readiness(&group.name, service, errors);
 
+            // Reported once per name. A repeat of the service name is the duplicate service
+            // error's to report.
+            if task_names.contains(name) && !service_names.contains(name) {
+                let derived = !service.has_explicit_name()
+                    || group
+                        .tasks
+                        .iter()
+                        .any(|task| task.name() == name && !task.has_explicit_name());
+                let hint = if derived {
+                    "use explicit 'name' field to disambiguate"
+                } else {
+                    "rename the task or the service"
+                };
+
+                errors.push(
+                    ValidationError::new(ValidationErrorKind::DuplicateProcessName {
+                        group: group.name.clone(),
+                        name: name.to_string(),
+                    })
+                    .with_hint(hint),
+                );
+            }
+
             if service_names.contains(name) {
                 let mut error = ValidationError::new(ValidationErrorKind::DuplicateServiceName {
                     group: group.name.clone(),
@@ -835,6 +858,91 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("duplicate task name 'cargo'"));
         assert!(msg.contains("use explicit 'name' field to disambiguate"));
+    }
+
+    /// A restart and a log read name a process by its name alone. A task and a service that share
+    /// one cannot be told apart there, so the load refuses the pair.
+    #[test]
+    fn test_task_and_service_sharing_an_explicit_name() {
+        let mut group = make_group("backend");
+        group.tasks = vec![TaskCommand::new("web", "echo 1")];
+        group.services = vec![ServiceCommand::new("web", "sleep 600")];
+        let config = Config {
+            groups: vec![group],
+            ..Default::default()
+        };
+
+        let err = validate(&config).unwrap_err();
+        let codes: Vec<_> = err.iter().map(|error| error.code()).collect();
+        assert_eq!(codes, ["duplicate_process_name"]);
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("group 'backend': a task and a service share the name 'web'"),
+            "{msg}"
+        );
+        assert!(msg.contains("rename the task or the service"), "{msg}");
+    }
+
+    #[test]
+    fn test_task_and_service_sharing_a_derived_name() {
+        let mut group = make_group("backend");
+        group.tasks = vec![TaskCommand::from_command("cargo run --release")];
+        group.services = vec![ServiceCommand::new("cargo run", "cargo run -p server")];
+        let config = Config {
+            groups: vec![group],
+            ..Default::default()
+        };
+
+        let msg = validate(&config).unwrap_err().to_string();
+        assert!(
+            msg.contains("a task and a service share the name 'cargo run'"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("use explicit 'name' field to disambiguate"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn test_task_sharing_a_name_with_a_derived_service() {
+        let mut group = make_group("backend");
+        group.tasks = vec![TaskCommand::new("cargo run", "cargo run --release")];
+        group.services = vec![ServiceCommand::from_command("cargo run -p server")];
+        let config = Config {
+            groups: vec![group],
+            ..Default::default()
+        };
+
+        let msg = validate(&config).unwrap_err().to_string();
+        assert!(
+            msg.contains("a task and a service share the name 'cargo run'"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("use explicit 'name' field to disambiguate"),
+            "{msg}"
+        );
+    }
+
+    /// A name that two services and a task share is one shared name and one duplicate service.
+    #[test]
+    fn test_shared_name_is_reported_once_beside_a_duplicate_service() {
+        let mut group = make_group("backend");
+        group.tasks = vec![TaskCommand::new("web", "echo 1")];
+        group.services = vec![
+            ServiceCommand::new("web", "sleep 600"),
+            ServiceCommand::new("web", "sleep 601"),
+        ];
+        let config = Config {
+            groups: vec![group],
+            ..Default::default()
+        };
+
+        let err = validate(&config).unwrap_err();
+        let codes: Vec<_> = err.iter().map(|error| error.code()).collect();
+        assert_eq!(codes, ["duplicate_process_name", "duplicate_service_name"]);
     }
 
     #[test]

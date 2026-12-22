@@ -188,7 +188,7 @@ Tasks run to completion. Each task lives inside a group.
 
 | Field | Type | Default | Notes |
 |-------|------|---------|-------|
-| `name` | string | derived | Display name. Derived from `command` when unset; see below. |
+| `name` | string | derived | Display name. Derived from `command` when unset; see below. Unique among the group's tasks and services. |
 | `command` | string | required | Shell command to run; non-empty. |
 | `on_change_only` | bool | `false` | When `true`, the task does not run on initial startup, only on file changes. |
 | `silence` | enum | `none` | Which output streams to hide from displays. Hidden lines stay in the log store, and the API returns them. `zaz task` prints them if the task fails. See [`Silence`](#silence). |
@@ -216,7 +216,7 @@ deprecated aliases for backwards compatibility. New configs should use
 
 | Field | Type | Default | Notes |
 |-------|------|---------|-------|
-| `name` | string | derived | Same derivation rule as task `name`. |
+| `name` | string | derived | Same derivation rule as task `name`. Unique among the group's tasks and services. |
 | `command` | string | required | Shell command to run; non-empty. |
 | `cleanup_command` | string | unset | Runs in the background before every spawn, including the first. Clears state a prior run left behind. |
 | `ready_check` | string | unset | Reports whether the service has finished starting. Zero exit means ready. Unset means spawning counts as ready. |
@@ -858,6 +858,7 @@ human message.
 | Duplicate task name | `group '{g}': duplicate task name '{n}'` |
 | Empty service command field | `group '{g}': service '{n}' has empty {field}` |
 | Duplicate service name | `group '{g}': duplicate service name '{n}'` |
+| Task and service share a name | `group '{g}': a task and a service share the name '{n}'` |
 | File-context built-in in a service command field | `group '{g}': service '{n}' {field} references ${b}, ...` |
 | Undefined variable in a task or service command field | `group '{g}': {task or service} '{n}' {field} references ${name}, which [variables] does not define` |
 | Conflicting stop mechanism | `group '{g}': service '{n}' sets both signal and stop_command` |
@@ -893,6 +894,8 @@ group name within Levenshtein distance 2 exists, otherwise an
 Duplicate-task and duplicate-service errors append
 `(use explicit 'name' field to disambiguate)` when the duplicate came
 from name derivation rather than an explicit `name = "..."`.
+The shared-name error appends the same hint when either name was
+derived, and `(rename the task or the service)` otherwise.
 
 ## Log storage
 

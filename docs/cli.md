@@ -745,6 +745,7 @@ Validation error codes (from `crates/zaz-config/src/error.rs`):
 | `duplicate_task_name` | Two tasks in the same group share an explicit name. |
 | `empty_service_command` | Service has an empty command field. |
 | `duplicate_service_name` | Two services in the same group share an explicit name. |
+| `duplicate_process_name` | A task and a service in the same group share a name. |
 | `service_command_file_builtin` | A service command field references a file-context built-in. |
 | `conflicting_stop_mechanism` | Service sets both `signal` and `stop_command`. |
 | `kill_timeout_without_command` | Service sets `kill_timeout` without a `kill_command`. |
