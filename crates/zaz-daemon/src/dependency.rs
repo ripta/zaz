@@ -200,8 +200,6 @@ impl DependencyResolver {
     /// action of the group's own is in progress. The exception is an owed restart that is still on
     /// its way, which replaces the boot.
     ///
-    /// A boot that times out behind an action already queued is held, and is not a failed boot yet.
-    ///
     /// The result is worked out from the graph and the two views on every call, so no copy of it
     /// can go stale.
     pub fn restarting<'a>(
