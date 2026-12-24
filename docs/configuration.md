@@ -161,7 +161,7 @@ should react when those files change.
 | `name` | string | required | Unique within the config; non-empty. |
 | `patterns` | array of glob | empty | Globs that select files to watch. |
 | `ignore` | array of glob | empty | Globs that exclude files from `patterns`. |
-| `depends_on` | array of string | empty | Names of other groups that must finish before this one runs. |
+| `depends_on` | array of string | empty | Names of other groups that must be `Ready` before this one starts or restarts. See [Dependency order](#dependency-order). |
 | `working_dir` | string | unset | CWD for tasks/services; defaults to the config file's directory. A relative path resolves against the config directory. |
 | `env` | table | empty | Environment variables merged into every task and service in the group. |
 | `env_file` | string | unset | `KEY=VALUE` file loaded into every task and service in the group. |
@@ -192,6 +192,81 @@ working_dir = "./services/api"
 env = { GOFLAGS = "-mod=readonly" }
 ```
 
+### Dependency order
+
+`depends_on` orders a restart the way it orders a start. A group behind a
+restarting group restarts once. It does so after every dependency of its own
+that is restarting is `Ready` again. That holds for a file change, for
+`zaz restart <group>`, and for a restart of one service. It holds with or
+without tasks or a `ready_check`.
+
+Say `b` depends on `a`, and `c` depends on both. A save restarts `a`. `b`
+restarts once `a` is `Ready`. `c` restarts once, after `b` is `Ready`. A build
+task in `b` does not change that order.
+
+A dependency counts as restarting from the trigger, such as a save or a
+`zaz restart`. So does every group behind it. A group that has not started does
+not start while a group it lists is restarting.
+
+A restart by name is different. `zaz restart <group>` acts at once, whatever
+state the dependencies are in. So does a restart of one service, once its group
+has started its services.
+
+A restart reaches every group that has begun, whatever its status. A group has
+begun once one of its tasks has run or its services have been started. A group
+with neither tasks nor services begins once it reads `Ready`. A restart also
+reaches a group that `zaz restart` with no group skipped while its services
+still run. A group that was skipped at startup stays skipped.
+
+A restarted group runs its startup tasks and then restarts its services. It
+does not run its `on_change_only` tasks. A group whose services have started
+and whose last task run failed is different. Its services respawn on what is on
+disk, no task reruns, and the group still reads `Failed`. Any other group
+reruns its startup tasks, even after a failed run. A group whose own task run
+fails restarts nothing behind it.
+
+Old services keep running during the wait. Status does not show that a restart
+is waiting, but the log does. Each service of the waiting group logs a line such
+as `restart waits for 'a' and 'b'`, and later `restart goes out`. A group
+without services logs these under each task. The first line appears once the
+dependency's services are signalled. A dependency without services has to pass
+its tasks first. A saved change that waits is logged at once.
+
+A file change to a group also waits while one of its dependencies is
+restarting. The whole change waits, tasks included. A task run that is already
+in progress finishes, and its service restart waits. Every save during the wait
+joins the change. The group then runs once. That run includes its
+`on_change_only` tasks, and `${zaz:files}` names the files of every save. One
+save that matches a group and a group behind it works the same way.
+
+A dependency can fail to come back. Its tasks fail, its `ready_check` times
+out, or its service cannot spawn. A group that has begun and waits for it is
+not skipped, except under `zaz restart` with no group. That command makes
+dependent groups wait as at startup, so the failure marks them `Skipped`. Their
+old services keep running, and their restarts stay waiting.
+
+In both cases the restart waits for the failed dependency. The group's log reads
+`restart waits for 'b', which failed`. The line says the same for a dependency
+that was skipped. The restart goes out once `b` is `Ready` again. A save that
+fixes `b`, a `zaz restart`, or a reload that rebuilds `b` can get it there. If
+`b` reads `Failed` from a task run, its tasks have to pass. Restarting its
+service is not enough.
+
+Once no other dependency is restarting, the waiting group holds up no group
+behind it. A change that was waiting runs then, and later changes run at once.
+
+To restart a waiting group sooner, run `zaz restart <group>`, call the
+`zaz_restart_group` MCP tool, or press `r` on the group in the TUI's Full
+style. For one service, call the `zaz_restart_process` MCP tool, or press `r`
+on the process in the TUI. The CLI has no command for one service. None of
+these cancels what waits. The waiting restart and any waiting change still
+follow.
+
+The cost of this order is time. A wait lasts as long as the slowest restarting
+dependency takes to be `Ready`. A long or hung task in a dependency holds the
+groups behind it, and saves to them. So does a service with a `ready_check`
+that keeps crashing before its restart has passed the check.
+
 ## Tasks (`[[group.task]]`)
 
 Tasks run to completion. Each task lives inside a group.
@@ -218,7 +293,8 @@ duplicate-task-name validator detects this and points at the
 ## Services (`[[group.service]]`)
 
 Services are long-running processes that zaz keeps alive and restarts on
-relevant file changes.
+relevant file changes. They also restart when a group that their group depends
+on restarts. See [Dependency order](#dependency-order).
 
 The TOML table `[[group.daemon]]` and the JSON `daemons` key are accepted as
 deprecated aliases for backwards compatibility. New configs should use
@@ -335,7 +411,8 @@ groups waiting on it. A group that depends on one being stopped does not start
 during the wait. A group that has not begun waits for the rebuilt group to be
 `Ready`. A group that has begun a task or a delayed start finishes it after the
 reload commits. A group that already started a service carries on, and a crash
-there restarts as usual. A file change is acted on once the reload returns.
+there restarts as usual. A file change is acted on once the reload returns. It
+may then wait for a restarting dependency.
 
 The reply comes once the stops are done. It does not wait for a service's
 `delay` or `cleanup_command`. A rebuilt group reads `Running`, and a service
@@ -353,10 +430,17 @@ skipped when one of them has failed or been skipped, and so is every group
 waiting behind it. A group the reload leaves alone keeps waiting through the
 reload, and starts once its dependency is `Ready`, including a dependency the
 reload rebuilt. A rebuilt group that was waiting does not restart the groups
-behind it that are already `Ready`. The exception is a group that a reload or
-an environment refresh rebuilt while a file change matching its `patterns` was
-waiting for that refresh. When it starts, it runs its `on_change_only` tasks,
-and the groups behind it that are `Ready` restart, as the file change asks.
+behind it, whatever their status. A restart that one of them already waited for
+stays in place through the reload, and goes out once the rebuilt group is
+`Ready`.
+
+One kind of rebuilt group does restart the groups behind it. It is a group that
+a reload or an environment refresh rebuilt while a file change to it was
+waiting. The change waited either for that refresh or for a restarting
+dependency. A change that waited for the refresh counts only while it still
+matches the group's `patterns`. When the group starts, it runs the change,
+`on_change_only` tasks included. The groups behind it then restart, as the file
+change asks. Each restarts once, after its dependencies are `Ready` again.
 
 Every hook is best-effort and never blocks the lifecycle step it belongs
 to. A nonzero exit is reported and the start or stop proceeds anyway.
@@ -424,9 +508,39 @@ better inside the window.
 A group holds at `Running` until every service in it that declares a
 `ready_check` has answered. Only then does it become `Ready`. Groups listing
 it in `depends_on` wait on that, which is the point of the feature: a
-dependent starts once the thing it depends on can actually take work. A check
-that runs out its window makes its group `Failed` and every group waiting
-behind it `Skipped`.
+dependent starts, or restarts, once the thing it depends on can actually take
+work. A check that runs out its window makes its group `Failed` and every group
+waiting behind it `Skipped`. A crash respawn after the group reached `Ready` is
+different, and is covered below. A running group that waits to restart behind a
+failed group is not skipped, except under `zaz restart` with no group. That
+command marks it `Skipped` while its old services keep running, and its restart
+stays waiting.
+
+A timeout does not fail a group whose restart is on its way because of a
+dependency. That restart is on its way once the dependency's services are
+signalled, or once its tasks pass when it has no services. It is on its way
+earlier when the group, or one of its processes, is restarted by name while a
+dependency is restarting. The timeout is then held before any signal. The boot
+that timed out is about to be replaced. The service still reads `Failed`, but the
+group does not. A pass before the restart goes out starts no group behind it
+either, and that holds for a group with no `ready_check` too. The restart's
+respawn gets a window of its own, and a timeout there fails the group.
+
+When the dependency fails instead, the earlier result stands. A pass makes the
+group `Ready`, and a timeout makes it `Failed`.
+
+With no such restart on its way, a timeout fails the group and skips the groups
+waiting behind it. That holds while a dependency restarts, and while a task of
+the group runs. It also holds when the group's own task run has passed and the
+service restart that follows waits for a dependency. That restart still goes
+out, and its respawn gets a window of its own. A group that also waits for
+another dependency is skipped once that one finishes, unless the failed group has
+recovered by then.
+
+A pass is different. A task of the group's own that is running or queued holds
+it. So does a service restart of the group's own that waits for a dependency. If
+that dependency fails, the pass makes the group `Ready` and the restart goes out.
+A group behind it starts only once that restart is up.
 
 Other things hold a group's first `Ready` too. A pending start does, including
 a service that waits out its `delay` or runs its `cleanup_command`. So does a
@@ -436,10 +550,19 @@ crash-restarts before the group's first `Ready` holds it only when it has a
 its backoff does not hold the group. A service that cannot start, because its
 command does not expand or will not spawn, fails its group.
 
-Only a group's first transition to `Ready` is gated. A group that has
-already reached it keeps it while a crashed service respawns and checks
-again, the same way it stays `Ready` through a restart backoff. A group that
-fails or is skipped loses that, so its next run is gated again.
+A restart is gated too, for the groups behind the restarting group. They wait
+until its checks pass again. A group with no tasks reads `Ready` all through
+its own restart, and the groups behind it still wait. A service with a
+`ready_check` that crashes before that pass holds them until a respawn passes.
+A crash after the pass holds no one. Neither does a crash loop in a service
+without a check.
+
+A group that has reached `Ready` keeps it while a crashed service respawns and
+checks again, the same way it stays `Ready` through a restart backoff. A timeout
+on that respawn marks the service `Failed`. The group stays `Ready`, and nothing
+is skipped. A crash while a restart of the group is still in progress is
+different, and a timeout there fails the group. A group that fails or is skipped
+loses that, so its next run is gated again.
 
 The service's own log names the check once per window, then carries either
 the pass or the give-up. The give-up line quotes the last failing probe's
@@ -673,8 +796,9 @@ For direnv, stderr is how a blocked `.envrc` is reported. The error carries dire
 
 zaz watches every `env_file` and every path in `env_watch`. A change re-evaluates the affected sources and everything
 below them, then rebuilds only the groups whose environment changed. It does not re-read `zaz.toml`. Run `zaz reload`
-for that. A group whose `patterns` also matched the same save runs once, after the new environment is applied. A
-rebuilt group waits on its `depends_on` groups the way it does after a reload.
+for that. A group whose `patterns` also matched the same save runs once, after the new environment is applied. Until
+then it counts as restarting, so the groups behind it wait too. A rebuilt group waits on its `depends_on` groups the
+way it does after a reload.
 
 ```toml
 [settings]

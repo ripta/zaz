@@ -76,6 +76,65 @@ pub struct Released {
     pub skip: Vec<String>,
 }
 
+/// What one group is doing that bears on whether it counts as restarting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Activity {
+    /// A run, a planned start, or the readiness window of the group's own is in progress.
+    pub running: bool,
+
+    /// That run restarts the groups behind it. A reload's run does not.
+    pub cascades: bool,
+
+    /// A dependency restarted and the group has yet to.
+    pub owed: bool,
+
+    /// The group's services failed to come up, and no start of them is planned.
+    pub failed_boot: bool,
+}
+
+impl Default for Activity {
+    fn default() -> Self {
+        Self {
+            running: false,
+            cascades: true,
+            owed: false,
+            failed_boot: false,
+        }
+    }
+}
+
+/// The groups that count as restarting, as one walk of the graph found them.
+#[derive(Debug, Clone, Default)]
+pub struct Restarting {
+    groups: HashSet<String>,
+
+    /// The ones whose dependents count as restarting too.
+    holding: HashSet<String>,
+}
+
+impl Restarting {
+    /// Whether `group` counts as restarting.
+    pub fn counts(&self, group: &str) -> bool {
+        self.groups.contains(group)
+    }
+
+    /// Whether the groups that depend on `group` have to wait for it.
+    pub fn holds(&self, group: &str) -> bool {
+        self.holding.contains(group)
+    }
+
+    /// How `group` reads to its dependents, given how it reads by its own state.
+    ///
+    /// A group that counts as restarting is neither ready nor failed yet.
+    pub fn standing(&self, group: &str, standing: Standing) -> Standing {
+        if standing.is_resolved() && self.counts(group) {
+            Standing::Unresolved
+        } else {
+            standing
+        }
+    }
+}
+
 /// The `depends_on` graph of a config.
 ///
 /// Its functions are pure. They read a `standing` view and return what the engine should do.
@@ -131,6 +190,71 @@ impl DependencyResolver {
         self.dependents.get(group).cloned().unwrap_or_default()
     }
 
+    /// Work out which of `groups` count as restarting.
+    ///
+    /// A group counts while its own run is in progress, while it is owed a restart, or while a
+    /// dependency holds it. An owed group behind a failed dependency does not count, since its
+    /// restart has no end in sight.
+    ///
+    /// A failed boot does not count either, so it reads as failed although a task or a queued
+    /// action of the group's own is in progress. The exception is an owed restart that is still on
+    /// its way, which replaces the boot.
+    ///
+    /// The result is worked out from the graph and the two views on every call, so no copy of it
+    /// can go stale.
+    pub fn restarting<'a>(
+        &self,
+        groups: impl IntoIterator<Item = &'a str>,
+        standing: &impl Fn(&str) -> Standing,
+        activity: &impl Fn(&str) -> Activity,
+    ) -> Restarting {
+        let mut found = Restarting::default();
+        let mut seen = HashSet::new();
+
+        for group in groups {
+            self.visit_restarting(group, standing, activity, &mut seen, &mut found);
+        }
+
+        found
+    }
+
+    /// Settle one group of [`DependencyResolver::restarting`], after the ones it depends on.
+    fn visit_restarting(
+        &self,
+        group: &str,
+        standing: &impl Fn(&str) -> Standing,
+        activity: &impl Fn(&str) -> Activity,
+        seen: &mut HashSet<String>,
+        found: &mut Restarting,
+    ) {
+        if !seen.insert(group.to_string()) {
+            return;
+        }
+
+        let dependencies = self.get_dependencies(group);
+        for dependency in &dependencies {
+            self.visit_restarting(dependency, standing, activity, seen, found);
+        }
+
+        let held = dependencies.iter().any(|dep| found.holds(dep));
+        let failed = dependencies
+            .iter()
+            .any(|dep| found.standing(dep, standing(dep)) == Standing::Blocked);
+        let own = activity(group);
+
+        let owed_on_its_way = own.owed && (held || !failed);
+        let failure_stands = own.failed_boot && !owed_on_its_way;
+        let counts = !failure_stands && (own.running || held || owed_on_its_way);
+
+        if counts {
+            found.groups.insert(group.to_string());
+        }
+
+        if held || (counts && own.cascades) {
+            found.holding.insert(group.to_string());
+        }
+    }
+
     /// The dependencies of `group` that are neither ready nor blocked.
     fn unresolved(&self, group: &str, standing: &impl Fn(&str) -> Standing) -> Vec<String> {
         self.get_dependencies(group)
@@ -162,24 +286,6 @@ impl DependencyResolver {
         } else {
             Gate::Wait(unresolved)
         }
-    }
-
-    /// Whether a dependent is waiting for this group.
-    ///
-    /// The engine reads it to tell a first start, which releases waiters, from a rerun of a
-    /// group that nothing waits for.
-    pub fn has_waiting_dependents(
-        &self,
-        group: &str,
-        standing: &impl Fn(&str) -> Standing,
-    ) -> bool {
-        if standing(group).is_resolved() {
-            return false;
-        }
-
-        self.get_dependents(group)
-            .iter()
-            .any(|dependent| standing(dependent) == Standing::Waiting)
     }
 
     /// The waiting dependents of `group` that have nothing left to wait for.
@@ -394,20 +500,6 @@ mod tests {
     }
 
     #[test]
-    fn a_group_with_a_waiting_dependent_reads_as_waited_for_until_it_resolves() {
-        let resolver = resolver(&[("a", &[]), ("b", &["a"])]);
-
-        let waiting = view(&[("a", Standing::Unresolved), ("b", Standing::Waiting)]);
-        assert!(resolver.has_waiting_dependents("a", &waiting));
-
-        let ready = view(&[("a", Standing::Ready), ("b", Standing::Waiting)]);
-        assert!(!resolver.has_waiting_dependents("a", &ready));
-
-        let nobody = view(&[("a", Standing::Unresolved), ("b", Standing::Ready)]);
-        assert!(!resolver.has_waiting_dependents("a", &nobody));
-    }
-
-    #[test]
     fn skip_walk_follows_a_chain() {
         let resolver = resolver(&[("a", &[]), ("b", &["a"]), ("c", &["b"])]);
         let standing = view(&[
@@ -483,5 +575,113 @@ mod tests {
         let skipped = resolver.skip_walk("a", &standing, Stopping::new(&names_stopping));
 
         assert_eq!(skipped, names(&["d"]));
+    }
+
+    /// The groups of `resolver` that count, given the few that are doing something.
+    fn walk(
+        resolver: &DependencyResolver,
+        groups: &[&str],
+        table: &[(&str, Standing)],
+        busy: &[(&str, Activity)],
+    ) -> Restarting {
+        let activity = |name: &str| {
+            busy.iter()
+                .find(|(group, _)| *group == name)
+                .map_or_else(Activity::default, |(_, activity)| *activity)
+        };
+
+        resolver.restarting(groups.iter().copied(), &view(table), &activity)
+    }
+
+    fn counted(found: &Restarting, groups: &[&str]) -> Vec<String> {
+        groups
+            .iter()
+            .filter(|group| found.counts(group))
+            .map(|group| group.to_string())
+            .collect()
+    }
+
+    const RUNNING: Activity = Activity {
+        running: true,
+        cascades: true,
+        owed: false,
+        failed_boot: false,
+    };
+
+    const OWED: Activity = Activity {
+        running: false,
+        cascades: true,
+        owed: true,
+        failed_boot: false,
+    };
+
+    /// Everything behind a running group counts, listed in any order. Catches a walk that stops
+    /// at direct dependents.
+    #[test]
+    fn a_running_group_counts_with_everything_behind_it() {
+        let resolver = resolver(&[("a", &[]), ("x", &["a"]), ("c", &["x"]), ("other", &[])]);
+        let groups = ["c", "other", "x", "a"];
+
+        let found = walk(&resolver, &groups, &[], &[("a", RUNNING)]);
+
+        assert_eq!(counted(&found, &groups), names(&["c", "x", "a"]));
+    }
+
+    /// A reload's run counts for its own group and for nothing behind it.
+    #[test]
+    fn a_run_that_does_not_cascade_counts_only_for_itself() {
+        let resolver = resolver(&[("a", &[]), ("b", &["a"])]);
+        let reload = Activity {
+            running: true,
+            cascades: false,
+            owed: false,
+            failed_boot: false,
+        };
+
+        let found = walk(&resolver, &["a", "b"], &[], &[("a", reload)]);
+
+        assert_eq!(counted(&found, &["a", "b"]), names(&["a"]));
+        assert!(!found.holds("a"));
+    }
+
+    /// An owed group behind only failed dependencies stops counting, so it holds up no one.
+    #[test]
+    fn an_owed_group_behind_a_failed_dependency_does_not_count() {
+        let resolver = resolver(&[("a", &[]), ("b", &["a"]), ("c", &["b"])]);
+        let standing = [("a", Standing::Blocked), ("b", Standing::Ready)];
+
+        let found = walk(&resolver, &["a", "b", "c"], &standing, &[("b", OWED)]);
+
+        assert_eq!(counted(&found, &["a", "b", "c"]), names(&[]));
+    }
+
+    /// With one failed and one restarting dependency the group still counts.
+    #[test]
+    fn one_restarting_dependency_outweighs_a_failed_one() {
+        let resolver = resolver(&[("a", &[]), ("x", &[]), ("b", &["a", "x"])]);
+        let standing = [("a", Standing::Blocked)];
+
+        let found = walk(
+            &resolver,
+            &["a", "x", "b"],
+            &standing,
+            &[("x", RUNNING), ("b", OWED)],
+        );
+
+        assert!(found.counts("b"));
+    }
+
+    /// A failed group that is still owed a restart is not failed yet, so a skip walk and a gate
+    /// read it as unresolved.
+    #[test]
+    fn a_restarting_group_is_neither_ready_nor_failed() {
+        let resolver = resolver(&[("a", &[]), ("c", &["a"])]);
+        let standing = [("c", Standing::Blocked)];
+
+        let found = walk(&resolver, &["a", "c"], &standing, &[("c", OWED)]);
+
+        assert_eq!(found.standing("c", Standing::Blocked), Standing::Unresolved);
+        assert_eq!(found.standing("c", Standing::Ready), Standing::Unresolved);
+        assert_eq!(found.standing("c", Standing::Waiting), Standing::Waiting);
     }
 }

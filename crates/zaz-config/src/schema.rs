@@ -252,7 +252,7 @@ pub struct Group {
     /// Glob patterns to ignore.
     pub ignore: Vec<String>,
 
-    /// Groups that must complete before this one runs.
+    /// Groups that must be `Ready` before this one starts or restarts.
     pub depends_on: Vec<String>,
 
     /// Working directory for commands (defaults to config file directory).
