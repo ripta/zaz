@@ -3300,7 +3300,7 @@ impl Engine {
 
                 // Planning settles the owed restart before its signals are out, and the next pass
                 // over the groups settles readiness before it comes back to this queue. The action
-                // stays queued until the signals are out, which holds a pass, though not a timeout.
+                // stays queued until the signals are out, which holds the result of the old boot.
                 if let Some(entry) = self.owed_service_actions.get_mut(at) {
                     entry.planned = true;
                     entry.plan = plan;

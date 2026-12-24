@@ -526,21 +526,24 @@ group does not. A pass before the restart goes out starts no group behind it
 either, and that holds for a group with no `ready_check` too. The restart's
 respawn gets a window of its own, and a timeout there fails the group.
 
+A service restart of the group's own that waits for a dependency holds a pass
+and a timeout too, such as the one that follows a passed task run. The boot that
+timed out is about to be replaced. The restart's respawn gets a window of its
+own, and a timeout there fails the group.
+
 When the dependency fails instead, the earlier result stands. A pass makes the
-group `Ready`, and a timeout makes it `Failed`.
+group `Ready`, and a timeout makes it `Failed`. A restart of the group's own
+that was waiting still goes out. After a pass, a group behind it starts only
+once that restart is up. After a timeout, a group waiting behind it is
+`Skipped`.
 
 With no such restart on its way, a timeout fails the group and skips the groups
-waiting behind it. That holds while a dependency restarts, and while a task of
-the group runs. It also holds when the group's own task run has passed and the
-service restart that follows waits for a dependency. That restart still goes
-out, and its respawn gets a window of its own. A group that also waits for
-another dependency is skipped once that one finishes, unless the failed group has
-recovered by then.
-
-A pass is different. A task of the group's own that is running or queued holds
-it. So does a service restart of the group's own that waits for a dependency. If
-that dependency fails, the pass makes the group `Ready` and the restart goes out.
-A group behind it starts only once that restart is up.
+waiting behind it, even while a dependency restarts. A task of the group's own
+that is running or queued does not hold a timeout. It holds only a pass. A
+timeout during a task run has therefore already failed the group when the run
+passes. The service restart that follows still goes out, and its respawn gets a
+window of its own. A group that also waits for another dependency is skipped
+once that one finishes, unless the failed group has recovered by then.
 
 Other things hold a group's first `Ready` too. A pending start does, including
 a service that waits out its `delay` or runs its `cleanup_command`. So does a

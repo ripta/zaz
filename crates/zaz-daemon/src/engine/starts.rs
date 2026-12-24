@@ -1186,29 +1186,30 @@ impl Engine {
     ///
     /// A group that holds records the transition and reads `Running`. The tick that sees the hold
     /// end settles it, with the cascade recorded here. A group that does not hold fails when a
-    /// service could not start, and reaches `Ready` otherwise. A restart the group still owes
-    /// holds it too, since what has booted is about to be replaced. A task still running or queued
-    /// holds only a group with no failed service, since the run has no result yet.
+    /// service could not start, and reaches `Ready` otherwise. A restart the group still owes, or
+    /// has queued, holds it too, since what has booted is about to be replaced. A task still
+    /// running or queued holds only a group with no failed service, since the run has no result
+    /// yet.
     pub(super) async fn settle_or_hold(
         &mut self,
         group_name: &str,
         cascade: bool,
         stopping: Stopping<'_>,
     ) {
-        let on_its_way = self.restart_on_its_way(group_name);
-        let unfinished = self.has_unfinished_tasks(group_name);
+        let failed = self.groups.get(group_name).is_some_and(|group| {
+            group
+                .state
+                .services
+                .iter()
+                .any(|s| s.status == ProcessStatus::Failed)
+        });
+        let must_wait = self.settling_must_wait(group_name, failed);
 
         let Some(group) = self.groups.get_mut(group_name) else {
             return;
         };
 
-        let failed = group
-            .state
-            .services
-            .iter()
-            .any(|s| s.status == ProcessStatus::Failed);
-
-        if on_its_way || group_holds(group) || unfinished && !failed {
+        if must_wait || group_holds(group) {
             group.pending_ready = Some(PendingReady { cascade });
 
             if group.state.status != GroupStatus::Ready && !restarts::keeps_failed(group) {
