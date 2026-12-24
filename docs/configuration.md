@@ -173,6 +173,16 @@ should react when those files change.
 A group with no `patterns`, no `tasks`, and no `services` is rejected by
 validation as empty.
 
+`patterns` and `ignore` are relative to the config directory, like every
+other relative path in the config. `go.mod` matches the `go.mod` beside
+`zaz.toml`, and `src/**/*.go` matches Go files under its `src`. A leading
+`./` names the config directory too, so `./go.mod` is the same pattern. A
+glob is also tested against the file's absolute path, so an absolute pattern
+for a path under the config directory matches as well. zaz watches only the
+config directory, so a pattern for a file outside it never fires.
+`working_dir` does not change what a pattern is relative to. `*` matches `/`, so `*.txt` matches a `.txt` file at
+any depth. Use `**/` to say so plainly.
+
 ```toml
 [[group]]
 name = "backend"
