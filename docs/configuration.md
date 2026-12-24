@@ -282,6 +282,11 @@ daemon shutdown also kill the hook.
 restart, on daemon shutdown, and on config reload. That is why setting
 `signal` beside it is rejected rather than silently ignored.
 
+A shutdown or reload stops only the services this daemon has spawned. A
+service that never started, such as one still waiting on its dependencies,
+gets no `stop_command` and no signal. A service whose process already
+exited still gets its `stop_command`, since what it launched may still run.
+
 A stop then proceeds in a fixed order:
 
 1. The stop runs: `stop_command` if set, otherwise the configured signal.

@@ -440,6 +440,9 @@ Runs every group's tasks once and exits, except tasks with
 long-running services). Useful for one-shot builds, lints, or test runs from a
 script without the TUI or a persistent daemon.
 
+No service starts, and no service hook runs, not even `stop_command` at exit.
+A group's dependents count it as done once its tasks pass.
+
 Tasks in one group run in parallel. A group with `depends_on` waits for the
 groups it names, and groups that wait for nothing start together. When a task
 fails, the other tasks keep running. Only the groups that depend on the failed

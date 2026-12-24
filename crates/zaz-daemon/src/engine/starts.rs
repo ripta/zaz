@@ -179,13 +179,6 @@ pub(super) fn record_exit(
     process.duration_ms = Some(exit.duration.as_millis() as u64);
     process.last_finish_carried = false;
 
-    let delay = group.services[idx].restart_delay();
-    tracing::info!(
-        service = %group.services[idx].name(),
-        delay_ms = delay.as_millis(),
-        "service exited, scheduling restart"
-    );
-
     let (id, plan, cause) = match group.pending_starts[idx].take() {
         Some(old) => (old.id, old.plan, old.cause),
         None => {
@@ -193,6 +186,18 @@ pub(super) fn record_exit(
             (*next_id, *next_id, StartCause::Crash)
         }
     };
+
+    // The backoff throttles a service that keeps dying by itself. A start a trigger asked for
+    // follows the exit it signalled for at once, however often triggers arrive.
+    let delay = match cause {
+        StartCause::Planned => Duration::ZERO,
+        StartCause::Crash => group.services[idx].restart_delay(),
+    };
+    tracing::info!(
+        service = %group.services[idx].name(),
+        delay_ms = delay.as_millis(),
+        "service exited, scheduling restart"
+    );
 
     group.pending_starts[idx] = Some(PendingStart {
         id,
