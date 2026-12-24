@@ -514,21 +514,26 @@ waiting behind it `Skipped`. A running group that waits to restart behind it is
 not skipped, except under `zaz restart` with no group. That command marks it
 `Skipped` while its old services keep running, and its restart stays waiting.
 
-A timeout does not fail a group whose restart is on its way. The restart is on
-its way once the dependency's services are signalled, or once its tasks pass
-when it has no services. It is also on its way when the group's own task run
-has passed and the service restart that follows waits for the dependency. The
-boot that timed out is about to be replaced. The service still reads `Failed`,
-but the group does not. A pass before the restart goes out starts no group
-behind it either. The restart's respawn gets a window of its own, and a timeout
-there fails the group. With no restart on its way and no task of its own
-running, a timeout fails the group and skips the groups waiting behind it, even
-while a dependency restarts.
+A timeout does not fail a group whose restart is on its way because of a
+dependency. That restart is on its way once the dependency's services are
+signalled, or once its tasks pass when it has no services. The boot that timed
+out is about to be replaced. The service still reads `Failed`, but the group does
+not. A pass before the restart goes out starts no group behind it either. The
+restart's respawn gets a window of its own, and a timeout there fails the group.
 
 When the dependency fails instead, the earlier result stands. A pass makes the
-group `Ready`, and a timeout makes it `Failed`. A restart that the group's own
-task run had waiting goes out then. After a pass, a group behind it starts only
-once that restart is up.
+group `Ready`, and a timeout makes it `Failed`.
+
+With no such restart on its way, a timeout fails the group and skips the groups
+waiting behind it. That holds while a dependency restarts, and while a task of
+the group runs. It also holds when the group's own task run has passed and the
+service restart that follows waits for a dependency. That restart still goes
+out, and its respawn gets a window of its own.
+
+A pass is different. A task of the group's own that is running or queued holds
+it. So does a service restart of the group's own that waits for a dependency. If
+that dependency fails, the pass makes the group `Ready` and the restart goes out.
+A group behind it starts only once that restart is up.
 
 Other things hold a group's first `Ready` too. A pending start does, including
 a service that waits out its `delay` or runs its `cleanup_command`. So does a

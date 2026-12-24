@@ -6,9 +6,9 @@
 //! [`RestartState`]. The other fields there only say how those two are carried out and reported.
 //!
 //! Three questions are asked of the walk, and they are not the same one. A change waits while a
-//! direct dependency is restarting, or waits for its own. A group is owed a restart for what it starts while a dependency restarts the groups
-//! behind it. An owed restart goes out, or is settled by a spawn, only once every dependency is
-//! `Ready`.
+//! direct dependency is restarting, or waits for its own. A group is owed a restart for what it
+//! starts while a dependency restarts the groups behind it. An owed restart goes out, or is settled
+//! by a spawn, only once every dependency is `Ready`.
 //!
 //! [`Engine::release_restarts`] does not await. It spawns tasks or queues a service action, so a
 //! tick cut short by a request loses nothing.
@@ -16,6 +16,16 @@
 use super::starts::{checked_crash_pending, StartCause};
 use super::*;
 use crate::dependency::Activity;
+
+/// What made a group fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Failure {
+    /// Its services did not come up.
+    Boot,
+
+    /// A task run failed.
+    TaskRun,
+}
 
 /// The restart a group owes and the change that waits with it.
 #[derive(Debug, Default)]
@@ -225,17 +235,21 @@ impl Engine {
     }
 
     /// Whether a readiness result of the group has to wait before it settles.
-    pub(super) fn settling_must_wait(&self, group_name: &str) -> bool {
-        self.has_owed_action(group_name)
-            || self.has_unfinished_tasks(group_name)
-            || self.restart_on_its_way(group_name)
+    ///
+    /// A restart a dependency caused holds a pass and a failure alike. A task or a queued service
+    /// action of the group's own holds only a pass, since a failed boot is a failure already.
+    pub(super) fn settling_must_wait(&self, group_name: &str, failed: bool) -> bool {
+        self.restart_on_its_way(group_name)
+            || !failed
+                && (self.has_owed_action(group_name) || self.has_unfinished_tasks(group_name))
     }
 
     /// Whether a failure of the group is its own result, so the groups behind it are skipped now.
     ///
-    /// The group may still count as restarting because a dependency does. With no restart owed to
-    /// it and no run of its own in progress, nothing is on its way that would replace the failure.
-    pub(super) fn failure_stands(&self, group_name: &str) -> bool {
+    /// The group may still count as restarting because a dependency does, or because a task of it
+    /// runs. With no restart owed to it and nothing of its own that would replace the failure, the
+    /// failure stands. A task run replaces the result of an earlier run, and never a failed boot.
+    pub(super) fn failure_stands(&self, group_name: &str, failure: Failure) -> bool {
         let starting = self.groups.get(group_name).is_some_and(|group| {
             group.queued_start.is_some()
                 || group
@@ -245,11 +259,14 @@ impl Engine {
                     .any(|start| start.cause == StartCause::Planned)
         });
 
-        !starting && !self.has_unfinished_tasks(group_name) && !self.restart_on_its_way(group_name)
+        let rerun = failure == Failure::TaskRun && self.has_unfinished_tasks(group_name);
+
+        !starting && !rerun && !self.restart_on_its_way(group_name)
     }
 
-    /// Whether the group has a readiness result that a delayed restart of its own was holding,
-    /// and the wait has ended in a failed dependency.
+    /// Whether the group has a readiness result still unsettled as a delayed restart of its own
+    /// comes free, and the wait has ended in a failed dependency. Usually that is a pass the restart
+    /// was holding.
     ///
     /// That result stands, so it settles before the restart goes out and replaces it.
     pub(super) fn held_result_stands(&self, group_name: &str) -> bool {
@@ -674,10 +691,6 @@ impl Engine {
 
             let trigger_ctx = self.service_restart_context(&source);
             self.spawn_group_tasks(group_name, &trigger_ctx);
-
-            if let Some(group) = self.groups.get_mut(group_name) {
-                group.restart.running_owed = true;
-            }
         } else if restarts_services || starts_services {
             self.queue_owed_action(group_name);
         } else {
@@ -2666,13 +2679,112 @@ mod tests {
         panic!("the boot of {group} never timed out");
     }
 
-    /// A passed run of `c` has queued its restart, which the wait on `a` delays. The old boot of
-    /// `c` passes or times out meanwhile and settles nothing. When `a` fails, that result stands,
-    /// and the queued restart still goes out. A pass makes `c` `Ready`, and `d` starts once the
-    /// restart is up. A timeout skips `d`.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum HeldTask {
+        PassesAfterTimeout,
+        FailsAfterTimeout,
+        FailsAfterPass,
+    }
+
+    /// `c` answers its boot while a task of its own runs, and no restart is owed. The task holds a
+    /// pass, and a failed run then clears it. It does not hold a timeout, so `c` reads `Failed` and
+    /// `d` is skipped at once. A later pass of the task restarts the service with a window of its
+    /// own, and a later failure leaves `c` `Failed`. Catches a running task that keeps a timed out
+    /// `c` `Running` and `d` `Waiting`.
     #[tokio::test]
-    async fn a_boot_result_is_held_while_the_groups_own_restart_is_delayed() {
-        for passes in [true, false] {
+    async fn a_running_task_holds_a_boot_pass_and_not_a_timeout() {
+        for case in [
+            HeldTask::PassesAfterTimeout,
+            HeldTask::FailsAfterTimeout,
+            HeldTask::FailsAfterPass,
+        ] {
+            let dir = TempDir::new().unwrap();
+            let [c_gate, go, fail, trace] =
+                ["c", "go", "fail", "trace"].map(|n| dir.path().join(n));
+            touch(&go);
+
+            let mut c = gated_group("c", &[], &c_gate);
+            c.tasks = vec![TaskCommand::new("build", held_open(&trace, &go, &fail))];
+            let mut engine = create_test_engine(vec![c, service_group("d", &["c"])]);
+            engine.startup().await.unwrap();
+            let booting = pump_until(&mut engine, |e| pid(e, "c").is_some()).await;
+            assert!(booting, "{case:?}");
+
+            let old = pid(&engine, "c");
+            remove(&go);
+            save(&mut engine, "x.c").await;
+            until_running(&mut engine, "c:build").await;
+
+            if case == HeldTask::FailsAfterPass {
+                touch(&c_gate);
+                let up = pump_until(&mut engine, |e| {
+                    e.groups["c"].state.services[0].status == ProcessStatus::Running
+                })
+                .await;
+                assert!(up);
+                tick(&mut engine, 5).await;
+                assert_eq!(group_status(&engine, "c"), GroupStatus::Running);
+                assert_eq!(group_status(&engine, "d"), GroupStatus::Waiting);
+            } else {
+                expire_service(&mut engine, "c").await;
+                tick(&mut engine, 5).await;
+                assert!(engine.running_tasks.contains("c:build"), "{case:?}");
+                assert_eq!(group_status(&engine, "c"), GroupStatus::Failed, "{case:?}");
+                assert_eq!(group_status(&engine, "d"), GroupStatus::Skipped, "{case:?}");
+            }
+
+            if case != HeldTask::PassesAfterTimeout {
+                touch(&fail);
+            }
+            touch(&go);
+            engine.wait_for_tasks().await;
+
+            if case == HeldTask::PassesAfterTimeout {
+                let back =
+                    pump_until(&mut engine, |e| pid(e, "c").is_some() && pid(e, "c") != old).await;
+                assert!(back, "{:?}", engine.state().groups);
+                assert_eq!(group_status(&engine, "c"), GroupStatus::Running);
+
+                touch(&c_gate);
+                let up =
+                    pump_until(&mut engine, |e| group_status(e, "c") == GroupStatus::Ready).await;
+                assert!(up, "{:?}", engine.state().groups);
+            } else {
+                tick(&mut engine, 10).await;
+                assert_eq!(group_status(&engine, "c"), GroupStatus::Failed, "{case:?}");
+                assert_eq!(pid(&engine, "c"), old, "{case:?}");
+            }
+            assert_eq!(group_status(&engine, "d"), GroupStatus::Skipped, "{case:?}");
+
+            engine.shutdown().await.unwrap();
+        }
+    }
+
+    /// The settlement after a service action fails a group whose service could not come up,
+    /// although a task of it still runs. Catches a failure held for the task.
+    #[tokio::test]
+    async fn a_service_action_does_not_hold_a_failure_for_a_running_task() {
+        let mut engine =
+            create_test_engine(vec![service_group("c", &[]), service_group("d", &["c"])]);
+        engine.mark_waiting("d");
+        engine.running_tasks.insert("c:build".to_string());
+        engine.groups.get_mut("c").unwrap().state.services[0].status = ProcessStatus::Failed;
+
+        engine.settle_or_hold("c", false, Stopping::NONE).await;
+
+        assert_eq!(group_status(&engine, "c"), GroupStatus::Failed);
+        assert_eq!(group_status(&engine, "d"), GroupStatus::Skipped);
+    }
+
+    /// A passed run of `c` has queued its restart, which the wait on `a` delays. The old boot of
+    /// `c` passes or times out meanwhile. A pass settles nothing until `a` fails. It then makes `c`
+    /// `Ready`, and `d` starts once the restart is up. A timeout fails `c` and skips `d` at once,
+    /// and the queued restart still goes out, whether `a` then fails or comes back. Catches a
+    /// delayed restart that holds a timeout, or one that a failed group drops.
+    #[tokio::test]
+    async fn a_delayed_restart_of_its_own_holds_a_boot_pass_and_not_a_timeout() {
+        for (passes, a_fails) in [(true, true), (false, true), (false, false)] {
+            let case = format!("passes={passes} a_fails={a_fails}");
             let dir = TempDir::new().unwrap();
             let [c_gate, a_go, a_fail, c_go, c_fail, trace] =
                 ["c", "a-go", "a-fail", "c-go", "c-fail", "trace"].map(|n| dir.path().join(n));
@@ -2714,29 +2826,42 @@ mod tests {
                 expire_service(&mut engine, "c").await;
             }
 
-            assert_eq!(group_status(&engine, "c"), GroupStatus::Running, "{passes}");
-            assert_eq!(group_status(&engine, "d"), GroupStatus::Waiting, "{passes}");
-            assert_eq!(pid(&engine, "c"), old);
+            let (c_status, d_status) = if passes {
+                (GroupStatus::Running, GroupStatus::Waiting)
+            } else {
+                (GroupStatus::Failed, GroupStatus::Skipped)
+            };
+            assert_eq!(group_status(&engine, "c"), c_status, "{case}");
+            assert_eq!(group_status(&engine, "d"), d_status, "{case}");
+            assert_eq!(pid(&engine, "c"), old, "{case}");
 
             // With the check shut again, only the held result can settle `c`.
             if passes {
                 remove(&c_gate);
             }
 
-            touch(&a_fail);
+            if a_fails {
+                touch(&a_fail);
+            }
             touch(&a_go);
+            let a_status = if a_fails {
+                GroupStatus::Failed
+            } else {
+                GroupStatus::Ready
+            };
             let restarted = pump_until(&mut engine, |e| {
-                pid(e, "c").is_some()
-                    && pid(e, "c") != old
-                    && group_status(e, "a") == GroupStatus::Failed
+                pid(e, "c").is_some() && pid(e, "c") != old && group_status(e, "a") == a_status
             })
             .await;
-            assert!(restarted, "{passes}: {:?}", engine.state().groups);
+            assert!(restarted, "{case}: {:?}", engine.state().groups);
 
             // The delayed restart is under way, so a first start of `d` waits for it as any does.
+            // After a timeout, the respawn has a window of its own.
             if passes {
                 assert_eq!(group_status(&engine, "c"), GroupStatus::Ready);
                 assert_eq!(group_status(&engine, "d"), GroupStatus::Waiting);
+            } else {
+                assert_eq!(group_status(&engine, "c"), GroupStatus::Running, "{case}");
             }
 
             touch(&c_gate);
@@ -2745,7 +2870,10 @@ mod tests {
                     pump_until(&mut engine, |e| group_status(e, "d") == GroupStatus::Ready).await;
                 assert!(started, "{:?}", engine.state().groups);
             } else {
-                assert_eq!(group_status(&engine, "d"), GroupStatus::Skipped);
+                let up =
+                    pump_until(&mut engine, |e| group_status(e, "c") == GroupStatus::Ready).await;
+                assert!(up, "{case}: {:?}", engine.state().groups);
+                assert_eq!(group_status(&engine, "d"), GroupStatus::Skipped, "{case}");
             }
 
             engine.shutdown().await.unwrap();

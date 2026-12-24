@@ -35,7 +35,7 @@ use zaz_watch::{FileEvent, PatternSet, Watcher, WatcherConfig};
 mod restarts;
 mod starts;
 
-use restarts::RestartState;
+use restarts::{Failure, RestartState};
 use starts::{group_holds, PendingStart, StartChain, StartPhase};
 
 const SERVICE_START_TASK_ID: &str = "__service_start__";
@@ -1175,8 +1175,13 @@ pub struct TriggerContext {
     pub should_cascade: bool,
     /// Whether the run's service restart goes out without waiting for a dependency that restarts.
     ///
-    /// `true` for a restart the user asked for, of one group or process.
+    /// `true` for a restart the user asked for, of one group or process. What such a run starts
+    /// while a dependency restarts is restarted again afterwards.
     pub acts_at_once: bool,
+    /// Whether this is the run of a restart a group owed, whose signals wait for its tasks.
+    ///
+    /// Those signals are left out when the dependency has failed by the time the tasks finish.
+    pub runs_owed_restart: bool,
 }
 
 impl TriggerContext {
@@ -2623,6 +2628,13 @@ impl Engine {
             self.finish_ready(group_name, trigger_ctx.should_cascade, Stopping::NONE)
                 .await;
         }
+
+        // Noted after the groups have run, so what they started is what gets restarted again.
+        if trigger_ctx.acts_at_once {
+            for group_name in groups {
+                self.follow_manual_restart(group_name);
+            }
+        }
     }
 
     /// Spawn all tasks in a group. Each task runs in parallel with per-task deduplication.
@@ -2658,7 +2670,7 @@ impl Engine {
             group.waiting_trigger = None;
             group.left_to_batch = false;
             group.restart.at_once = trigger_ctx.acts_at_once;
-            group.restart.running_owed = false;
+            group.restart.running_owed = trigger_ctx.runs_owed_restart;
             let executors: Vec<Executor> = (0..group.config.tasks.len())
                 .map(|idx| group.task_executor(idx))
                 .collect();
@@ -3201,7 +3213,7 @@ impl Engine {
 
         // Skip everything waiting behind a group whose task failed
         for group_name in failed_groups {
-            self.cascade_failure(&group_name, stopping);
+            self.cascade_failure(&group_name, Failure::TaskRun, stopping);
         }
 
         self.run_owed_actions(stopping).await;
@@ -3516,7 +3528,6 @@ impl Engine {
             .iter()
             .filter(|(name, _)| !self.held_by(name, stopping))
             .filter(|(_, group)| group.pending_ready.is_some() && !group_holds(group))
-            .filter(|(name, _)| !self.settling_must_wait(name))
             .map(|(name, group)| {
                 let failed = group
                     .state
@@ -3526,6 +3537,7 @@ impl Engine {
 
                 (name.clone(), !failed)
             })
+            .filter(|(name, all_ready)| !self.settling_must_wait(name, !all_ready))
             .collect();
 
         for (group_name, all_ready) in settled {
@@ -3565,7 +3577,7 @@ impl Engine {
                 &self.notification_config,
                 crate::notify::NotifyEvent::group_failed(group_name),
             );
-            self.cascade_failure(group_name, stopping);
+            self.cascade_failure(group_name, Failure::Boot, stopping);
 
             return;
         }
@@ -3852,7 +3864,6 @@ impl Engine {
         let mut chain = StartChain::default();
         self.execute_groups(&[group_name.to_string()], &trigger_ctx, &mut chain)
             .await;
-        self.follow_manual_restart(group_name);
         Ok(())
     }
 
@@ -4714,7 +4725,7 @@ impl Engine {
             .get(group_name)
             .is_some_and(restarts::keeps_failed)
         {
-            self.cascade_failure(group_name, stopping);
+            self.cascade_failure(group_name, Failure::TaskRun, stopping);
             return;
         }
 
@@ -4740,6 +4751,7 @@ impl Engine {
             run_on_change_tasks: false, // Don't run on_change_only tasks during startup
             should_cascade: true,
             acts_at_once: false,
+            runs_owed_restart: false,
         }
     }
 
@@ -4757,6 +4769,7 @@ impl Engine {
             run_on_change_tasks: true, // Run all tasks including on_change_only
             should_cascade: true,
             acts_at_once: false,
+            runs_owed_restart: false,
         }
     }
 
@@ -4773,6 +4786,7 @@ impl Engine {
             should_cascade: true,       // Manual restarts cascade to dependents
             // A restart of every group orders them as a start does, so none of them jumps ahead.
             acts_at_once,
+            runs_owed_restart: false,
         }
     }
 
@@ -4791,6 +4805,7 @@ impl Engine {
             run_on_change_tasks: false, // Don't run on_change_only tasks during reload
             should_cascade: false,      // Reload only executes added/modified groups directly
             acts_at_once: false,
+            runs_owed_restart: false,
         }
     }
 
@@ -4809,6 +4824,7 @@ impl Engine {
             run_on_change_tasks: false,
             should_cascade: false,
             acts_at_once: false,
+            runs_owed_restart: false,
         }
     }
 
@@ -4827,6 +4843,7 @@ impl Engine {
             run_on_change_tasks: false,
             should_cascade: false,
             acts_at_once: false,
+            runs_owed_restart: false,
         }
     }
 
@@ -4843,6 +4860,7 @@ impl Engine {
             run_on_change_tasks: false, // Don't run on_change_only for dependency triggers
             should_cascade: true,
             acts_at_once: false,
+            runs_owed_restart: false,
         }
     }
 
@@ -4859,6 +4877,7 @@ impl Engine {
             run_on_change_tasks: false, // Re-run startup tasks only
             should_cascade: true,
             acts_at_once: false,
+            runs_owed_restart: true,
         }
     }
 
@@ -4965,10 +4984,10 @@ impl Engine {
     /// The group that broke keeps `Failed` while everything waiting behind it is skipped. An
     /// operator looking at a run of skipped groups needs to see which one caused them, and
     /// folding the source into the skip it triggered hides exactly that.
-    fn cascade_failure(&mut self, group_name: &str, stopping: Stopping<'_>) {
+    fn cascade_failure(&mut self, group_name: &str, failure: Failure, stopping: Stopping<'_>) {
         self.mark_blocked(group_name, GroupStatus::Failed);
 
-        if !self.failure_stands(group_name) {
+        if !self.failure_stands(group_name, failure) {
             self.skip_waiting_dependents(group_name, stopping);
             return;
         }
@@ -14498,8 +14517,8 @@ no_pty = true
         assert_eq!(group_status(&engine, "behind"), GroupStatus::Waiting);
     }
 
-    /// An owed restart signals no dependent in the stopping set and owes nothing to one. Catches
-    /// a release that re-arms a stopping service's deadline.
+    /// An owed restart signals no dependent in the stopping set. Catches a release that re-arms a
+    /// stopping service's deadline.
     #[tokio::test]
     async fn an_owed_restart_signals_nothing_in_a_stopping_group() {
         let mut engine = create_test_engine(vec![
@@ -15303,7 +15322,7 @@ no_pty = true
             engine.mark_waiting("s");
 
             if failure {
-                engine.cascade_failure("a", Stopping::new(&stopping));
+                engine.cascade_failure("a", Failure::TaskRun, Stopping::new(&stopping));
             } else {
                 engine.cascade_skip("a", Stopping::new(&stopping));
             }
