@@ -33,8 +33,8 @@ pub(super) struct Hold {
     /// the service ends it.
     pub(super) replaced: bool,
 
-    /// A passing run gave `save` back, and no plan has met it since. That plan logs as if no save
-    /// were owed.
+    /// A passing run gave `save` back, and no plan has met it since. The next plan logs as if no
+    /// save were owed.
     pub(super) restored: bool,
 
     /// A plan settled a dependency's restart, and this service has yet to spawn for it. Only status
