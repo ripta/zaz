@@ -400,7 +400,7 @@ impl Running {
 }
 
 /// Whether the leader has exited, without reaping it.
-fn leader_has_exited(pid: u32) -> io::Result<bool> {
+pub(crate) fn leader_has_exited(pid: u32) -> io::Result<bool> {
     // SAFETY: `siginfo_t` is plain data that the kernel fills in, and all zeroes is a valid value.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
 

@@ -484,7 +484,11 @@ SIGTERM and SIGHUP shut the daemon down the same way Ctrl+C does. It stops
 every service, through its `stop_command` where one is set. Everything a
 `stop_command` printed is kept: the daemon waits while the output is still
 arriving, for up to 5 s. It sends SIGTERM to
-every running task, and SIGKILL two seconds later to any that remain. A task
+every running task, and SIGKILL two seconds later to any that remain. Both
+signals go to the task's whole process group, so they reach what the task
+started. Once the task's own shell has exited and its output is closed, zaz
+kills whatever is left in the group at once, without waiting out the two
+seconds. A task
 that was about to start does not start. A workspace supervisor does the same,
 and waits for each member daemon to finish stopping. A member daemon also shuts
 down when its supervisor dies, however the supervisor died.

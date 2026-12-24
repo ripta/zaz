@@ -1,19 +1,28 @@
 //! Command execution.
 
+use crate::capture::leader_has_exited;
+use crate::groups::{GroupGuard, GroupRegistry};
 use crate::pty::ManagedChild;
-use crate::ProcessError;
+use crate::{ProcessError, SignalHandler};
+use nix::sys::signal::Signal;
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::io;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use tokio::signal::unix::{signal, Signal as UnixSignal, SignalKind};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 /// How long a finished command's output readers get to reach EOF before the run gives up on
 /// them and returns what it has.
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(250);
+
+/// How often a run whose leader has exited looks for a stop of its registry.
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Output from a command execution.
 #[derive(Debug, Clone)]
@@ -235,7 +244,11 @@ impl Executor {
 
         let pgid = child.id();
 
-        Ok(StreamingRun { child, pgid })
+        Ok(StreamingRun {
+            child,
+            pgid,
+            tracked: None,
+        })
     }
 }
 
@@ -246,12 +259,25 @@ impl Executor {
 pub struct StreamingRun {
     child: tokio::process::Child,
     pgid: Option<u32>,
+    tracked: Option<GroupGuard>,
 }
 
 impl StreamingRun {
     /// Process group of the spawned command, absent once it has been reaped.
     pub fn pgid(&self) -> Option<u32> {
         self.pgid
+    }
+
+    /// Record the run's group in `registry` until the run is over, so a stop of the registry
+    /// reaches it.
+    ///
+    /// A stop holds the run past its leader's exit. The leader stays unreaped, and the group
+    /// recorded, while a member of the group still holds the command's output open. The stop's
+    /// SIGKILL then reaches that member, and the group ID cannot have been recycled by then.
+    /// The run ends once the output closes or the registry has sent SIGKILL.
+    pub fn tracked_in(mut self, registry: &GroupRegistry) -> Self {
+        self.tracked = self.pgid.map(|pgid| registry.track(pgid));
+        self
     }
 
     /// Drive the command to completion, streaming output through an unbounded channel.
@@ -280,6 +306,8 @@ impl StreamingRun {
         F: Fn(OutputLine) + Send + 'static,
     {
         let mut child = self.child;
+        let pgid = self.pgid;
+        let mut tracked = self.tracked;
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -323,60 +351,127 @@ impl StreamingRun {
         let mut stdout_lines = Vec::new();
         let mut stderr_lines = Vec::new();
 
+        let mut children = signal(SignalKind::child()).map_err(ProcessError::Spawn)?;
+
         // Process output as it arrives
         tracing::debug!("streaming run: entering select loop");
-        loop {
-            tokio::select! {
-                biased;  // Prefer earlier branches to ensure we drain output before checking wait
+        {
+            let exited = leader_exit(pgid, &mut children);
+            tokio::pin!(exited);
 
-                Some(line) = stdout_rx.recv() => {
-                    on_output(OutputLine::Stdout(line.clone()));
-                    stdout_lines.push(line);
-                }
-                Some(line) = stderr_rx.recv() => {
-                    on_output(OutputLine::Stderr(line.clone()));
-                    stderr_lines.push(line);
-                }
-                status = child.wait() => {
-                    tracing::debug!("streaming run: child.wait() returned");
-                    let status = status.map_err(ProcessError::Spawn)?;
+            loop {
+                tokio::select! {
+                    biased;  // Prefer earlier branches to ensure we drain output before checking wait
 
-                    // The child is gone, but its readers may still be working through what it
-                    // left in the pipes. Each closes its sender at EOF, which is what ends this
-                    // drain, so a command that exits the instant it prints still reports what
-                    // it printed.
-                    //
-                    // The wait is bounded because a grandchild that inherited the pipe holds it
-                    // open past the child's own exit. A command that backgrounds something must
-                    // not hang the run that started it.
-                    let drain = async {
-                        while let Some(line) = stdout_rx.recv().await {
-                            on_output(OutputLine::Stdout(line.clone()));
-                            stdout_lines.push(line);
-                        }
-                        while let Some(line) = stderr_rx.recv().await {
-                            on_output(OutputLine::Stderr(line.clone()));
-                            stderr_lines.push(line);
-                        }
-                    };
-
-                    if tokio::time::timeout(OUTPUT_DRAIN_GRACE, drain).await.is_err() {
-                        tracing::debug!("streaming run: output drain timed out, pipe still held");
+                    Some(line) = stdout_rx.recv() => {
+                        on_output(OutputLine::Stdout(line.clone()));
+                        stdout_lines.push(line);
                     }
-
-                    tracing::debug!(exit_code = ?status.code(), "streaming run: returning");
-                    // Always return output, even on non-zero exit.
-                    // Caller can check exit_code to determine success/failure.
-                    return Ok(CommandOutput {
-                        stdout: stdout_lines,
-                        stderr: stderr_lines,
-                        exit_code: status.code(),
-                        signal: std::os::unix::process::ExitStatusExt::signal(&status),
-                    });
+                    Some(line) = stderr_rx.recv() => {
+                        on_output(OutputLine::Stderr(line.clone()));
+                        stderr_lines.push(line);
+                    }
+                    exited = &mut exited => {
+                        exited.map_err(ProcessError::Spawn)?;
+                        break;
+                    }
                 }
             }
         }
+        tracing::debug!("streaming run: the leader has exited");
+
+        // The child is gone, but its readers may still be working through what it left in the
+        // pipes. Each closes its sender at EOF, which is what ends this drain, so a command that
+        // exits the instant it prints still reports what it printed.
+        //
+        // The wait is bounded because a grandchild that inherited the pipe holds it open past the
+        // child's own exit. A command that backgrounds something must not hang the run that
+        // started it.
+        //
+        // A stop of the run's registry lifts the bound until the stop has sent SIGKILL. Whatever
+        // holds the pipe may be a member of the group that ignored SIGTERM, and the run has to
+        // keep the leader unreaped until that last signal is sent.
+        let exited_at = Instant::now();
+        let mut killed_at = None;
+        let mut stdout_open = true;
+        let mut stderr_open = true;
+
+        while stdout_open || stderr_open {
+            let now = Instant::now();
+
+            let give_up_at = match tracked.as_ref().and_then(GroupGuard::stop) {
+                Some(Signal::SIGKILL) => Some(*killed_at.get_or_insert(now) + OUTPUT_DRAIN_GRACE),
+                Some(_) => None,
+                None => Some(exited_at + OUTPUT_DRAIN_GRACE),
+            };
+
+            if give_up_at.is_some_and(|at| now >= at) {
+                tracing::debug!("streaming run: output drain timed out, pipe still held");
+                break;
+            }
+
+            tokio::select! {
+                biased;
+
+                line = stdout_rx.recv(), if stdout_open => match line {
+                    Some(line) => {
+                        on_output(OutputLine::Stdout(line.clone()));
+                        stdout_lines.push(line);
+                    }
+                    None => stdout_open = false,
+                },
+                line = stderr_rx.recv(), if stderr_open => match line {
+                    Some(line) => {
+                        on_output(OutputLine::Stderr(line.clone()));
+                        stderr_lines.push(line);
+                    }
+                    None => stderr_open = false,
+                },
+                _ = tokio::time::sleep(STOP_POLL_INTERVAL) => {}
+            }
+        }
+
+        // The group leaves the registry before the leader is reaped, so the registry never
+        // signals a group ID that may have been recycled. The leader is still a zombie here, so
+        // the ID is still this run's. A member that closed its output and ignored SIGTERM gets the
+        // stop's last signal now.
+        if let Some(guard) = tracked.take() {
+            if let (Some(_), Some(pgid)) = (guard.release(), pgid) {
+                let _ = SignalHandler::send_to_group(pgid as i32, Signal::SIGKILL);
+            }
+        }
+
+        let status = child.wait().await.map_err(ProcessError::Spawn)?;
+
+        tracing::debug!(exit_code = ?status.code(), "streaming run: returning");
+        // Always return output, even on non-zero exit.
+        // Caller can check exit_code to determine success/failure.
+        Ok(CommandOutput {
+            stdout: stdout_lines,
+            stderr: stderr_lines,
+            exit_code: status.code(),
+            signal: std::os::unix::process::ExitStatusExt::signal(&status),
+        })
     }
+}
+
+/// Wait until the command's leader has exited, without reaping it.
+///
+/// The zombie leader keeps its process group ID taken, so a signal to the group can never reach
+/// a recycled ID. Each SIGCHLD prompts one check. The listener exists before the first check, so
+/// an exit between a check and the wait still wakes it.
+async fn leader_exit(pid: Option<u32>, children: &mut UnixSignal) -> io::Result<()> {
+    let Some(pid) = pid else {
+        return Ok(());
+    };
+
+    while !leader_has_exited(pid)? {
+        if children.recv().await.is_none() {
+            tokio::time::sleep(STOP_POLL_INTERVAL).await;
+        }
+    }
+
+    Ok(())
 }
 
 /// A line of output from a running command.
