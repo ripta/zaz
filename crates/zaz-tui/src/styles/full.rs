@@ -254,10 +254,7 @@ impl FullStyle {
             }
 
             for service in &group.services {
-                let suffix_len = service
-                    .pid
-                    .map(|p| format!(" (pid {})", p).len())
-                    .unwrap_or(0);
+                let suffix_len = service_suffix(service).chars().count();
                 let service_width = 10 + service.name.len() + suffix_len;
                 max_width = max_width.max(service_width);
             }
@@ -457,15 +454,7 @@ impl FullStyle {
                     zaz_daemon::ProcessStatus::Backoff => Color::Yellow,
                 };
 
-                let suffix = match service.status {
-                    zaz_daemon::ProcessStatus::Starting | zaz_daemon::ProcessStatus::Running => {
-                        service
-                            .pid
-                            .map(|p| format!(" (pid {})", p))
-                            .unwrap_or_default()
-                    }
-                    _ => String::new(),
-                };
+                let suffix = service_suffix(service);
 
                 let name_style = if is_selected {
                     Style::default()
@@ -803,6 +792,17 @@ fn task_suffix(task: &zaz_daemon::ProcessState) -> String {
     }
 }
 
+/// The pid after a service's name. It shows only while the service starts or runs.
+fn service_suffix(service: &zaz_daemon::ProcessState) -> String {
+    match service.status {
+        zaz_daemon::ProcessStatus::Starting | zaz_daemon::ProcessStatus::Running => service
+            .pid
+            .map(|p| format!(" (pid {})", p))
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -849,6 +849,33 @@ mod tests {
         assert_eq!(measure(Success, Some(1234)), 21);
         assert_eq!(measure(Pending, Some(1234)), 15);
         assert_eq!(measure(Running, Some(1234)), 15);
+    }
+
+    #[test]
+    fn the_groups_width_reserves_a_service_pid_only_where_it_draws_it() {
+        use zaz_daemon::ProcessStatus::*;
+
+        let measure = |status| {
+            let mut app = App::default();
+            let service = zaz_daemon::ProcessState {
+                pid: Some(4242),
+                ..task(status, None)
+            };
+            let group = zaz_daemon::GroupState {
+                name: "g".to_string(),
+                services: vec![service],
+                ..Default::default()
+            };
+            app.state.groups.insert("g".to_string(), group);
+
+            FullStyle.calculate_groups_width(&app)
+        };
+
+        assert_eq!(measure(Running), 25);
+        assert_eq!(measure(Starting), 25);
+
+        // A service that missed its readiness window keeps its process and reads `Failed`.
+        assert_eq!(measure(Failed), 15);
     }
 
     #[test]
