@@ -27,6 +27,7 @@ ignore = ["**/*_test.go"]
   ready_check = "docker inspect -f '{{.State.Health.Status}}' ${container} | grep -qx healthy"
   ready_poll_interval = "1s"
   ready_timeout = "90s"
+  restart_hold = "until_ready"
   stop_command = "docker stop ${container}"
   kill_command = "docker kill ${container}"
   stop_timeout = "45s"

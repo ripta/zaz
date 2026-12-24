@@ -225,12 +225,15 @@ disk, no task reruns, and the group still reads `Failed`. Any other group
 reruns its startup tasks, even after a failed run. A group whose own task run
 fails restarts nothing behind it.
 
-Old services keep running during the wait. Status does not show that a restart
-is waiting, but the log does. Each service of the waiting group logs a line such
-as `restart waits for 'a' and 'b'`, and later `restart goes out`. A group
-without services logs these under each task. The first line appears once the
+Old services keep running during the wait. The log says what the restart waits
+for. Each service of the waiting group logs a line such as
+`restart waits for 'a' and 'b'`, and later `restart goes out`. A group without
+services logs these under each task. The first line appears once the
 dependency's services are signalled. A dependency without services has to pass
 its tasks first. A saved change that waits is logged at once.
+
+[`zaz status`](cli.md#zaz-status) also marks each process that is owed a
+restart. A saved change that waits has no mark until the group is owed one.
 
 A file change to a group also waits while one of its dependencies is
 restarting. The whole change waits, tasks included. A task run that is already
@@ -265,7 +268,9 @@ follow.
 The cost of this order is time. A wait lasts as long as the slowest restarting
 dependency takes to be `Ready`. A long or hung task in a dependency holds the
 groups behind it, and saves to them. So does a service with a `ready_check`
-that keeps crashing before its restart has passed the check.
+that keeps crashing before its restart has passed the check. A
+[`restart_hold`](#holding-a-restart-during-a-boot) in a dependency adds to that
+wait.
 
 ## Tasks (`[[group.task]]`)
 
@@ -294,7 +299,9 @@ duplicate-task-name validator detects this and points at the
 
 Services are long-running processes that zaz keeps alive and restarts on
 relevant file changes. They also restart when a group that their group depends
-on restarts. See [Dependency order](#dependency-order).
+on restarts. See [Dependency order](#dependency-order). A service can hold
+either restart while it boots. See
+[Holding a restart during a boot](#holding-a-restart-during-a-boot).
 
 The TOML table `[[group.daemon]]` and the JSON `daemons` key are accepted as
 deprecated aliases for backwards compatibility. New configs should use
@@ -313,6 +320,7 @@ deprecated aliases for backwards compatibility. New configs should use
 | `kill_timeout` | duration | `10s` | How long `kill_command` gets to end the service before SIGKILL takes over. Requires `kill_command`. |
 | `ready_poll_interval` | duration | `100ms` | How long to wait between `ready_check` runs. Requires `ready_check`; must be non-zero. |
 | `ready_timeout` | duration | `30s` | How long `ready_check` may keep failing before the service is treated as failed to start. Requires `ready_check`. |
+| `restart_hold` | string or duration | `"off"` | Holds back a restart while the service is still booting. Takes `"off"`, `"until_ready"`, or a duration. Any value but `"off"` requires `ready_check`. See [Holding a restart during a boot](#holding-a-restart-during-a-boot). |
 | `no_pty` | bool | `false` | Disable PTY allocation. PTY is on by default so tools like `tailwind --watch` work. Without a PTY, the service's stdout and stderr are logged as separate streams. |
 | `silence` | enum | `none` | Which output streams to hide from displays, for the service and its hooks. Hidden lines stay in the log store, and the API returns them. See [`Silence`](#silence). |
 | `delay` | duration | unset | Wait this long after preceding tasks before starting. A start that follows another start in the same apply waits for that one to spawn first, so delays add up in start order. A new trigger replaces a pending start and restarts its delay. Alias: `delay_ms`. |
@@ -495,11 +503,12 @@ closes. So a service that became ready during the pause is not marked
 `Failed`. A service that became ready only after its `ready_timeout`, but
 before that late check, is treated as ready too.
 
-A service reads `Starting` while its window is open. A zero exit promotes it
-to `Running`. A window that closes without one marks it `Failed` and leaves
-the process alone. Stopping it would feed it straight back into the restart
-path, which would spawn it, arm a fresh window, and reach the same timeout
-again. A slow-booting service is also usually still worth inspecting.
+A service reads `Starting` while its window is open. A zero exit promotes it to
+`Running`. A window that closes without one marks it `Failed` and leaves the
+process alone, unless a [held restart](#holding-a-restart-during-a-boot) is
+waiting for it. Stopping the process would feed it straight back into the
+restart path, which would spawn it, arm a fresh window, and reach the same
+timeout again. A slow-booting service is also usually still worth inspecting.
 
 A check whose variables do not expand, or whose shell will not spawn, fails
 the service immediately rather than polling to the timeout. Neither gets
@@ -510,7 +519,8 @@ A group holds at `Running` until every service in it that declares a
 it in `depends_on` wait on that, which is the point of the feature: a
 dependent starts, or restarts, once the thing it depends on can actually take
 work. A check that runs out its window makes its group `Failed` and every group
-waiting behind it `Skipped`. A crash respawn after the group reached `Ready` is
+waiting behind it `Skipped`, unless an owed restart holds that result back, as
+described below. A crash respawn after the group reached `Ready` is
 different, and is covered below. A running group that waits to restart behind a
 failed group is not skipped, except under `zaz restart` with no group. That
 command marks it `Skipped` while its old services keep running, and its restart
@@ -537,21 +547,29 @@ that was waiting still goes out. After a pass, a group behind it starts only
 once that restart is up. After a timeout, a group waiting behind it is
 `Skipped`.
 
-With no such restart on its way, a timeout fails the group and skips the groups
-waiting behind it, even while a dependency restarts. A task of the group's own
-that is running or queued does not hold a timeout. It holds only a pass. A
-timeout during a task run has therefore already failed the group when the run
-passes. The service restart that follows still goes out, and its respawn gets a
-window of its own. A group that also waits for another dependency is skipped
-once that one finishes, unless the failed group has recovered by then.
+A [held restart](#timeouts-while-a-restart-is-held) can hold a timeout too.
+
+With no such restart on its way and none held, a timeout fails the group and
+skips the groups waiting behind it, even while a dependency restarts. A task of
+the group's own that is running or queued holds a pass. Outside the cases in
+[Timeouts while a restart is held](#timeouts-while-a-restart-is-held), it does
+not hold a timeout. A timeout during such a run has therefore already failed
+the group when that run passes. The service restart that follows still goes
+out, and its respawn gets a window of its own. A group that also waits for
+another dependency is skipped once that one finishes, unless the failed group
+has recovered by then.
 
 Other things hold a group's first `Ready` too. A pending start does, including
 a service that waits out its `delay` or runs its `cleanup_command`. So does a
-service that a restart signalled and has not respawned. A service that
-crash-restarts before the group's first `Ready` holds it only when it has a
-`ready_check`. One without a check counts as ready the instant it spawns, so
-its backoff does not hold the group. A service that cannot start, because its
-command does not expand or will not spawn, fails its group.
+service that a restart signalled and has not respawned. So does a [held
+restart](#holding-a-restart-during-a-boot), and the task run that took its
+place. A dependency's restart that waits behind a failed dependency does not,
+as [Timeouts while a restart is held](#timeouts-while-a-restart-is-held)
+describes. A service that crash-restarts before the group's first `Ready` holds
+it only when it has a `ready_check`. One without a check counts as ready the
+instant it spawns, so its backoff does not hold the group. A service that
+cannot start, because its command does not expand or will not spawn, fails its
+group.
 
 A restart is gated too, for the groups behind the restarting group. They wait
 until its checks pass again. A group with no tasks reads `Ready` all through
@@ -577,6 +595,150 @@ suppress here.
 Worked configurations for both cases:
 [http-service-readiness](examples/http-service-readiness/README.md) and
 [docker-service-readiness](examples/docker-service-readiness/README.md).
+
+### Holding a restart during a boot
+
+A save during a slow boot stops the process before it is ever ready. The next
+save does the same to its replacement. `restart_hold` lets the boot finish
+first. zaz records that a restart is owed, and sends it when the hold ends.
+Several saves during one boot lead to one more restart, not one each.
+
+```toml
+[[group.service]]
+command = "./bin/server"
+ready_check = "curl -sf localhost:8080/health"
+ready_timeout = "60s"
+restart_hold = "until_ready"
+```
+
+The field takes three forms.
+
+| Value | Effect |
+|-------|--------|
+| `"off"` | Restart at once. This is the default. |
+| `"until_ready"` | Hold until the readiness window closes, by a passed check or by `ready_timeout`. |
+| A duration, such as `"5s"` | The same, but hold for at most this long. |
+
+A hold covers a running service whose readiness window is open. A service that
+was already told to stop still reads `Starting`, and starts no hold. A service
+without a hold in the same group restarts at once.
+
+A duration counts from the first restart that is held back. In a group with
+tasks, that is when the tasks pass, not when the file changed. Later saves do
+not extend it, and neither does a task run that takes the held restart's place.
+Only the next spawn resets it. A save that finds the duration already over
+restarts at once.
+
+The service's log says `restart held until ready` when a hold begins. Under a
+duration it says `restart held until ready, for at most 5s`. Log lines and
+statuses give a duration in seconds, so `"1m30s"` reads `90s`.
+
+#### What ends a hold
+
+| What happens | The service's log |
+|--------------|-------------------|
+| The `ready_check` passes. The restart goes out. | `sending the held restart: the service is ready` |
+| The window closes without a pass, by `ready_timeout` or because the check cannot run. The restart goes out. | `sending the held restart: the service did not become ready` |
+| The duration passes. The restart goes out. | `sending the held restart: held for 5s` |
+| You restart the service, or its group when it has no startup tasks or a dependency caused the held restart. Your restart replaces the held one. | `sending the held restart: the restart you asked for replaces it` |
+| A task of the group starts, for any reason. Its run takes the held restart's place. | `a newer task run takes the held restart's place` |
+| The process exits by itself. The respawn is the restart a save asked for, and no second one follows. | The exit line ends with `; the respawn is the held restart` |
+| A reload or an environment refresh rebuilds the group, or zaz shuts down. | No line. |
+
+A held restart does not go out while a dependency of the group is restarting.
+It goes out once that dependency is `Ready`. A save's restart also goes out
+when the dependency has failed, once the hold ends.
+
+#### When a task run takes the restart's place
+
+A held restart would run whatever the newer build has left on disk. So zaz drops
+it when a task of the group starts, and lets that run ask again.
+
+- A run that passes restarts the service as usual. The restart is held again if
+  the service is still booting and any duration has not passed.
+- A run that fails restarts nothing. The service keeps the code it has, and logs
+  `the task run failed; the service keeps its older code`.
+
+A restart that a dependency caused is different. A task run does not drop it.
+It goes out once no task of the group runs and the hold has ended. After a
+failed run the service logs
+`the task run failed; the restart for 'db' still goes out`, naming the
+dependency. The restart goes out once that dependency is `Ready`. A run for
+such a restart can also pass after the dependency has stopped being ready. The
+run may have taken the place of a save's restart. That restart is then owed
+again, and the log says
+`the task run restarts nothing yet; the held restart still goes out`.
+
+An exit or a restart by name does not settle a dependency's restart while that
+dependency is restarting or has failed. A process that exits with only a
+dependency's restart owed respawns after the usual crash backoff.
+
+#### Which restarts skip the hold
+
+While a hold lasts, a boot is protected from every restart except one that you
+ask for by name.
+
+| Restart | CLI | MCP tool | TUI |
+|---------|-----|----------|-----|
+| One group | `zaz restart <group>` | `zaz_restart_group` | `r` on the group, in the Full style |
+| Every group | `zaz restart` | `zaz_restart_all` | `R` |
+| One service | none | `zaz_restart_process` | `r` on the service |
+
+The CLI has no command for one service. A group restart runs the group's startup
+tasks first. The service restarts once they pass, without a hold.
+
+These are held: a restart from a file change, a restart that a dependency
+caused, and the service restart that follows a restart of one task. Restarting a
+group by name does not cut short the boot of a group behind it.
+
+A rebuild is not a restart, and nothing holds it. A `zaz reload` of a changed
+config can rebuild the group during a boot. So can a change to a
+[watched environment source](#watching-sources). Either one ends the boot.
+
+#### Timeouts while a restart is held
+
+A timeout does not fail the group while a restart is owed. The boot that timed
+out is about to be replaced. The service reads `Failed` until the old process
+exits, then `Backoff` until it respawns. No waiting group is skipped. A task
+run that took a held restart's place keeps the same boot from failing the group
+while the run is in progress.
+
+The respawn gets a window of its own, and a timeout there fails the group when
+no further restart is owed, even while such a run is still going.
+
+One owed restart is the exception. A dependency's restart that waits behind a
+failed dependency holds nothing. When it is the only one owed, a timeout fails
+the group, and a pass makes it `Ready`.
+
+In a group with tasks, a save owes no restart until the tasks pass. A timeout
+while that first run is still going fails the group, as it does without a hold.
+
+#### What a hold costs
+
+- A save that fixes a hung boot waits for the hold to end. Under `"until_ready"`
+  that can be the whole `ready_timeout`, 30 seconds by default. A duration caps
+  the wait, and a restart of the service by name skips it.
+- A `ready_timeout` shorter than the boot still cuts the boot when a restart is
+  owed. The window closes, the restart goes out, and the boot ends there. Set
+  `ready_timeout` above the longest boot.
+- The hold does not keep a service up through a burst of saves. A service that
+  is saved at least once per boot is still never usefully up.
+- The hold does not bring the newest code sooner. It brings it later. Take a
+  20-second boot. A save at 0 seconds starts it, and a second save lands at 3
+  seconds. Without a hold, the second save stops the boot, and the new code is
+  ready at about 23 seconds. With `"until_ready"`, the old code is ready at
+  about 20 seconds, and the new code at about 40.
+- A long task run can delay an owed restart. The service keeps its older code
+  for that time, and the groups behind it keep waiting. A restart of the service
+  by name gets it moving, but those groups still wait for the run.
+- A good build can miss the service. When a later run takes the held restart's
+  place and fails, the service is not restarted for the earlier build. Any task
+  of the group counts, a linter included. A restart of the service by name runs
+  what is on disk.
+- A save to a group behind the held service waits, tasks included. A group that
+  is owed a restart counts as restarting, as in [Dependency
+  order](#dependency-order). A dependency's restart that waits behind a failed
+  dependency does not make its group count.
 
 ## Environment loading
 
@@ -973,6 +1135,9 @@ Duration-typed fields (`debounce`, `delay`, `stop_timeout`, `kill_timeout`,
 - The legacy `*_ms` alias key (`debounce_ms`, `delay_ms`), which only
   accepts integer milliseconds. The aliases exist for backwards
   compatibility; new configs should prefer the human-readable form.
+
+`restart_hold` accepts the first two forms, beside `"off"` and `"until_ready"`.
+It has no `*_ms` alias.
 
 ```toml
 [settings]

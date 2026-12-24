@@ -25,6 +25,10 @@ zaz tracks. A `docker run` service wants both sets of fields.
 - `ready_timeout = "90s"` widens the 30-second default, because the window
   has to cover the entrypoint, the process boot, and the image's own
   `--start-period` before the first health check even runs.
+- `restart_hold = "until_ready"` lets a boot finish before a save restarts the
+  container. The image still builds at once, and only the restart waits. A save
+  that fixes a hung boot can wait for the whole 90-second window. See
+  [Holding a restart during a boot](../../configuration.md#holding-a-restart-during-a-boot).
 - `cleanup_command`, `stop_command`, `kill_command`, and `stop_timeout`
   address the container by name instead of by signal. See
   [docker-service](../docker-service/README.md) for why each one is there.
@@ -45,8 +49,10 @@ docker inspect -f '{{json .State.Health}}' myapp-api
 That returns the last few health-check runs with their output and exit
 codes, which is the detail the readiness log deliberately does not carry.
 
-The container keeps running. zaz gives up on waiting, not on the process, so
-there is something left to inspect.
+The container keeps running, unless a restart was held for it. zaz gives up on
+waiting, not on the process, so there is something left to inspect. A held
+restart goes out when the window closes. It stops this container and starts the
+next one.
 
 ## Try it
 
@@ -54,6 +60,7 @@ there is something left to inspect.
 zaz check                     # validate the config without running anything
 zaz                           # default mode: TUI with the watcher attached
 zaz status                    # api reads starting until the container is healthy
+                              # a save during the boot adds "restart owed" once built
 zaz restart api               # stop, clean up, run, then wait on the check again
 ```
 
