@@ -42,5 +42,21 @@ if [ "$files" -le "$max_files" ] && [ "$mb" -le "$((max_gb * 1024))" ]; then
   exit 0
 fi
 
-cargo clean --quiet --target-dir "$target_dir"
-echo "clean-over: cleaned $target_dir, which held $usage (limits: $max_files files, $max_gb GB)"
+# --quiet would hide cargo's error as well as its summary. So cargo runs without it, and its
+# output is shown only when it fails.
+if output="$(cargo clean --target-dir "$target_dir" 2>&1)"; then
+  echo "clean-over: cleaned $target_dir, which held $usage (limits: $max_files files, $max_gb GB)"
+  exit 0
+else
+  status=$?
+fi
+
+{
+  echo "clean-over: cargo clean failed on $target_dir, which holds $usage:"
+  echo "$output"
+  echo "clean-over: nothing was removed"
+  echo "clean-over: if cargo names a missing CACHEDIR.TAG, it is guarding against deleting unrelated files"
+  echo "clean-over: check that $target_dir holds only build output, then remove it by hand"
+} >&2
+
+exit "$status"
