@@ -510,16 +510,21 @@ A group holds at `Running` until every service in it that declares a
 it in `depends_on` wait on that, which is the point of the feature: a
 dependent starts, or restarts, once the thing it depends on can actually take
 work. A check that runs out its window makes its group `Failed` and every group
-waiting behind it `Skipped`. A running group that waits to restart behind it is
-not skipped, except under `zaz restart` with no group. That command marks it
-`Skipped` while its old services keep running, and its restart stays waiting.
+waiting behind it `Skipped`. A crash respawn after the group reached `Ready` is
+different, and is covered below. A running group that waits to restart behind a
+failed group is not skipped, except under `zaz restart` with no group. That
+command marks it `Skipped` while its old services keep running, and its restart
+stays waiting.
 
 A timeout does not fail a group whose restart is on its way because of a
 dependency. That restart is on its way once the dependency's services are
-signalled, or once its tasks pass when it has no services. The boot that timed
-out is about to be replaced. The service still reads `Failed`, but the group does
-not. A pass before the restart goes out starts no group behind it either. The
-restart's respawn gets a window of its own, and a timeout there fails the group.
+signalled, or once its tasks pass when it has no services. It is on its way
+earlier when the group, or one of its processes, is restarted by name while a
+dependency is restarting. The timeout is then held before any signal. The boot
+that timed out is about to be replaced. The service still reads `Failed`, but the
+group does not. A pass before the restart goes out starts no group behind it
+either, and that holds for a group with no `ready_check` too. The restart's
+respawn gets a window of its own, and a timeout there fails the group.
 
 When the dependency fails instead, the earlier result stands. A pass makes the
 group `Ready`, and a timeout makes it `Failed`.
@@ -528,7 +533,9 @@ With no such restart on its way, a timeout fails the group and skips the groups
 waiting behind it. That holds while a dependency restarts, and while a task of
 the group runs. It also holds when the group's own task run has passed and the
 service restart that follows waits for a dependency. That restart still goes
-out, and its respawn gets a window of its own.
+out, and its respawn gets a window of its own. A group that also waits for
+another dependency is skipped once that one finishes, unless the failed group has
+recovered by then.
 
 A pass is different. A task of the group's own that is running or queued holds
 it. So does a service restart of the group's own that waits for a dependency. If
@@ -551,8 +558,11 @@ A crash after the pass holds no one. Neither does a crash loop in a service
 without a check.
 
 A group that has reached `Ready` keeps it while a crashed service respawns and
-checks again, the same way it stays `Ready` through a restart backoff. A group
-that fails or is skipped loses that, so its next run is gated again.
+checks again, the same way it stays `Ready` through a restart backoff. A timeout
+on that respawn marks the service `Failed`. The group stays `Ready`, and nothing
+is skipped. A crash while a restart of the group is still in progress is
+different, and a timeout there fails the group. A group that fails or is skipped
+loses that, so its next run is gated again.
 
 The service's own log names the check once per window, then carries either
 the pass or the give-up. The give-up line quotes the last failing probe's

@@ -2669,8 +2669,7 @@ impl Engine {
             group.queued_start = None;
             group.waiting_trigger = None;
             group.left_to_batch = false;
-            group.restart.at_once = trigger_ctx.acts_at_once;
-            group.restart.running_owed = trigger_ctx.runs_owed_restart;
+            group.restart.begin_run(trigger_ctx);
             let executors: Vec<Executor> = (0..group.config.tasks.len())
                 .map(|idx| group.task_executor(idx))
                 .collect();
@@ -3299,6 +3298,9 @@ impl Engine {
                     (0, Vec::new())
                 };
 
+                // Planning settles the owed restart before its signals are out, and the next pass
+                // over the groups settles readiness before it comes back to this queue. The action
+                // stays queued until the signals are out, which holds a pass, though not a timeout.
                 if let Some(entry) = self.owed_service_actions.get_mut(at) {
                     entry.planned = true;
                     entry.plan = plan;
@@ -4399,7 +4401,7 @@ impl Engine {
             self.spawn_task(group_name, process_name, command, executor, silence, &files);
 
             if let Some(group) = self.groups.get_mut(group_name) {
-                group.restart.at_once = trigger_ctx.acts_at_once;
+                group.restart.begin_run(&trigger_ctx);
             }
 
             self.follow_manual_restart(group_name);

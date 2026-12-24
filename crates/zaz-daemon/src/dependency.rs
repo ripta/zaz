@@ -87,6 +87,9 @@ pub struct Activity {
 
     /// A dependency restarted and the group has yet to.
     pub owed: bool,
+
+    /// The group's services failed to come up, and no start of them is planned.
+    pub failed_boot: bool,
 }
 
 impl Default for Activity {
@@ -95,6 +98,7 @@ impl Default for Activity {
             running: false,
             cascades: true,
             owed: false,
+            failed_boot: false,
         }
     }
 }
@@ -190,8 +194,14 @@ impl DependencyResolver {
     ///
     /// A group counts while its own run is in progress, while it is owed a restart, or while a
     /// dependency holds it. An owed group behind a failed dependency does not count, since its
-    /// restart has no end in sight. The result is worked out from the graph and the two views on
-    /// every call, so no copy of it can go stale.
+    /// restart has no end in sight.
+    ///
+    /// A failed boot does not count either, so it reads as failed although a task or a queued
+    /// action of the group's own is in progress. The exception is an owed restart that is still on
+    /// its way, which replaces the boot.
+    ///
+    /// The result is worked out from the graph and the two views on every call, so no copy of it
+    /// can go stale.
     pub fn restarting<'a>(
         &self,
         groups: impl IntoIterator<Item = &'a str>,
@@ -232,7 +242,9 @@ impl DependencyResolver {
             .any(|dep| found.standing(dep, standing(dep)) == Standing::Blocked);
         let own = activity(group);
 
-        let counts = own.running || held || (own.owed && !failed);
+        let owed_on_its_way = own.owed && (held || !failed);
+        let failure_stands = own.failed_boot && !owed_on_its_way;
+        let counts = !failure_stands && (own.running || held || owed_on_its_way);
 
         if counts {
             found.groups.insert(group.to_string());
@@ -593,12 +605,14 @@ mod tests {
         running: true,
         cascades: true,
         owed: false,
+        failed_boot: false,
     };
 
     const OWED: Activity = Activity {
         running: false,
         cascades: true,
         owed: true,
+        failed_boot: false,
     };
 
     /// Everything behind a running group counts, listed in any order. Catches a walk that stops
@@ -621,6 +635,7 @@ mod tests {
             running: true,
             cascades: false,
             owed: false,
+            failed_boot: false,
         };
 
         let found = walk(&resolver, &["a", "b"], &[], &[("a", reload)]);
