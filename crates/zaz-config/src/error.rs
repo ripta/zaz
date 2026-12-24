@@ -809,6 +809,40 @@ mod tests {
         );
     }
 
+    /// Every code a validation error can report has a row in the CLI reference.
+    ///
+    /// `zaz check --json` readers look the codes up there. They are read from `code()` in this
+    /// file, so a new variant needs no second list. Rows are not checked for what they say.
+    #[test]
+    fn test_every_validation_code_is_in_the_cli_reference() {
+        let source = include_str!("error.rs");
+        let (_, arms) = source
+            .split_once("impl ValidationErrorKind {")
+            .expect("the impl that holds code()");
+        let (arms, _) = arms
+            .split_once("impl fmt::Display for ValidationErrorKind")
+            .expect("the Display impl after it");
+        let codes: Vec<&str> = arms
+            .lines()
+            .filter_map(|line| line.split_once("=> \""))
+            .filter_map(|(_, rest)| rest.split('"').next())
+            .collect();
+        assert_eq!(
+            codes.len(),
+            arms.matches("=>").count(),
+            "an arm of code() does not hold its code on the line of its arrow: {codes:?}"
+        );
+
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/cli.md");
+        let reference = std::fs::read_to_string(path).unwrap();
+        let missing: Vec<&str> = codes
+            .into_iter()
+            .filter(|code| !reference.contains(&format!("\n| `{code}` |")))
+            .collect();
+
+        assert!(missing.is_empty(), "no row in docs/cli.md for {missing:?}");
+    }
+
     #[test]
     fn test_validation_errors_collection() {
         let mut errors = ValidationErrors::new();

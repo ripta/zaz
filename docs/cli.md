@@ -784,13 +784,24 @@ Validation error codes (from `crates/zaz-config/src/error.rs`):
 | `duplicate_service_name` | Two services in the same group share an explicit name. |
 | `duplicate_process_name` | A task and a service in the same group share a name. |
 | `service_command_file_builtin` | A service command field references a file-context built-in. |
+| `undefined_variable` | A task or service command field uses a name that `[variables]` lacks. |
 | `conflicting_stop_mechanism` | Service sets both `signal` and `stop_command`. |
 | `kill_timeout_without_command` | Service sets `kill_timeout` without a `kill_command`. |
 | `ready_tuning_without_check` | Service sets `ready_poll_interval` or `ready_timeout` without a `ready_check`. |
 | `zero_ready_poll_interval` | Service sets a `ready_poll_interval` of zero. |
+| `env_command_timeout_without_command` | `env_command_timeout` is set and no `env_command` exists. |
+| `env_watch_without_command` | `env_watch` at a level with no `env_command`. |
+| `env_command_file_builtin` | An `env_command` references a file-context built-in. |
+| `env_command_undefined_variable` | An `env_command` uses a name that `[variables]` lacks. |
+| `env_command_malformed_variable` | An `env_command` has a `${` with no closing brace. |
+| `invalid_env_passthrough` | An `env_passthrough` entry is not a name or a `PREFIX_*` pattern. |
+| `unknown_key` | A key that no config table defines. |
 
-Parse-level failures (TOML/JSON syntax errors, unknown fields, I/O errors)
-are reported as a single error with code `parse_error`.
+Parse-level failures, such as TOML or JSON syntax errors and I/O errors, are
+reported as a single error with code `parse_error`.
+
+An `env_file` that cannot be loaded reports an `env_file_*` code. Those are listed under
+[Error codes](configuration.md#error-codes) in the configuration reference.
 
 <!-- BEGIN: zaz check -->
 **Positional arguments**
