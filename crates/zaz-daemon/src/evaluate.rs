@@ -1252,7 +1252,7 @@ mod tests {
         let toml = format!(
             "[[group]]\nname = \"a\"\npatterns = [\"*\"]\nenv_command = \"{ga}\"\n\n\
              [[group.task]]\ncommand = \"x\"\nenv_command = \"{ta}\"\n\n\
-             [[group.service]]\ncommand = \"x\"\nenv_command = \"{sa}\"\n\n\
+             [[group.service]]\ncommand = \"y\"\nenv_command = \"{sa}\"\n\n\
              [[group]]\nname = \"b\"\npatterns = [\"*\"]\nenv_command = \"{gb}\"\n\n\
              [[group.task]]\ncommand = \"x\"\nenv_command = \"{tb}\"\n\n\
              [settings]\nenv_command = \"{s}\"\n",
