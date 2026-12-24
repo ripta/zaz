@@ -3,7 +3,7 @@
 //! The engine ties together configuration, file watching, and process management.
 
 use crate::api::{LogLine, OutputKind};
-use crate::dependency::{DependencyResolver, Gate, Standing, Stopping};
+use crate::dependency::{DependencyResolver, Gate, Restarting, Standing, Stopping};
 use crate::env::{self, GroupEnv, ProcessRef};
 use crate::evaluate::{self, EvaluatedEnv, Prepared};
 use crate::log_storage::{LogQuery, LogQueryResult, NumberedRead};
@@ -32,8 +32,10 @@ use zaz_process::{
 use zaz_vars::Context;
 use zaz_watch::{FileEvent, PatternSet, Watcher, WatcherConfig};
 
+mod restarts;
 mod starts;
 
+use restarts::RestartState;
 use starts::{group_holds, PendingStart, StartChain, StartPhase};
 
 const SERVICE_START_TASK_ID: &str = "__service_start__";
@@ -1063,11 +1065,6 @@ pub enum TriggerSource {
         /// Files that changed.
         files: Vec<PathBuf>,
     },
-    /// Task completed successfully, triggering dependents.
-    TaskCompletion {
-        /// Group whose task completed.
-        group: String,
-    },
     /// Service restarted, triggering dependent groups.
     ServiceRestart {
         /// Group whose service restarted.
@@ -1105,9 +1102,6 @@ impl fmt::Display for TriggerSource {
             TriggerSource::Startup => write!(f, "startup"),
             TriggerSource::FileChange { files } => {
                 write!(f, "file change ({} files)", files.len())
-            }
-            TriggerSource::TaskCompletion { group } => {
-                write!(f, "task completion in '{}'", group)
             }
             TriggerSource::ServiceRestart { group } => {
                 write!(f, "service restart in '{}'", group)
@@ -1162,18 +1156,6 @@ impl fmt::Display for RestartScope {
     }
 }
 
-/// Lifecycle phase determines how triggers propagate to dependents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LifecyclePhase {
-    /// Initial startup - groups go Pending -> Waiting -> Running -> Ready.
-    /// A group that reaches `Ready` starts the groups waiting for it.
-    Startup,
-    /// Runtime phase - groups already Ready, being re-triggered.
-    /// A group that reaches `Ready` restarts its dependents that are `Ready`, when the trigger
-    /// cascades.
-    Runtime,
-}
-
 /// Complete context for processing a trigger event.
 ///
 /// This replaces the scattered `is_change_triggered` boolean parameter with
@@ -1191,6 +1173,10 @@ pub struct TriggerContext {
     pub run_on_change_tasks: bool,
     /// Whether to cascade/propagate to dependent groups after completion.
     pub should_cascade: bool,
+    /// Whether the run's service restart goes out without waiting for a dependency that restarts.
+    ///
+    /// `true` for a restart the user asked for, of one group or process.
+    pub acts_at_once: bool,
 }
 
 impl TriggerContext {
@@ -1420,14 +1406,11 @@ impl OwedAction {
 
 /// The `Ready` transition a service's readiness check is holding back.
 ///
-/// Both fields are decided where the starts are planned. The tick that eventually settles
-/// readiness runs far from that decision and cannot rebuild it: the two planning sites read the
-/// lifecycle phase at different points relative to `services_started`, and a suppressed
-/// cascade is not recoverable at all. The transition waits for every pending start to spawn and
-/// for every readiness check to answer.
+/// The cascade is decided where the starts are planned. The tick that eventually settles
+/// readiness runs far from that decision, and a suppressed cascade is not recoverable there. The
+/// transition waits for every pending start to spawn and for every readiness check to answer.
 #[derive(Debug, Clone, Copy)]
 struct PendingReady {
-    phase: LifecyclePhase,
     cascade: bool,
 }
 
@@ -1441,7 +1424,7 @@ struct QueuedStart {
     /// Start the services, rather than signal them to restart.
     start: bool,
 
-    /// Restart the `Ready` dependents once the group is ready again.
+    /// Restart the dependents along with this group.
     cascade: bool,
 }
 
@@ -1510,6 +1493,10 @@ struct ManagedGroup {
     /// Whether an apply is stopping this instance. Until the commit drops it, the group reads to
     /// its dependents as not ready.
     stopping: bool,
+
+    /// The restart the group owes and the change that waits with it. A kept group carries it
+    /// through an apply, and no new run or wait clears it by itself.
+    restart: RestartState,
 }
 
 impl ManagedGroup {
@@ -2376,6 +2363,10 @@ impl Engine {
     }
 
     /// Run the file-change triggers for `affected_groups`.
+    ///
+    /// A group waits with its change while a dependency restarts, or while the same save restarts
+    /// one. The waiting changes are recorded before the first run is awaited, so a call cut short
+    /// loses none.
     async fn run_changes(
         &mut self,
         events: Vec<FileEvent>,
@@ -2391,34 +2382,39 @@ impl Engine {
             return;
         }
 
-        // Dedupe affected groups to only root groups, because dependents get
-        // triggered through cascade
-        let roots = filter_affected_to_roots(&affected_groups, |g| self.get_group_dependencies(g));
-
-        // A rebuilt group that an apply left to this batch has not run yet, so no cascade can
-        // reach it. It runs in its own right, once its dependencies allow.
         let targets: Vec<String> = self
             .execution_order
             .iter()
-            .filter(|group| {
-                affected_groups.contains(*group)
-                    && (roots.contains(*group)
-                        || self.groups.get(*group).is_some_and(|g| g.left_to_batch))
-            })
+            .filter(|group| affected_groups.contains(*group))
             .cloned()
             .collect();
 
         tracing::info!(
             files = changed_paths.len(),
-            affected = ?affected_groups,
-            roots = ?roots,
-            "processing file changes (dependents will cascade)"
+            affected = ?targets,
+            "processing file changes"
         );
 
-        // Build trigger context for command expansion
-        let trigger_ctx = self.file_change_context(changed_paths);
+        // A rebuilt group that an apply left to this batch has not run yet, and takes its gate in
+        // turn below.
+        let waiting: HashSet<String> = targets
+            .iter()
+            .filter(|group| {
+                !self.groups.get(*group).is_some_and(|g| g.left_to_batch)
+                    && self.change_must_wait(group, &targets)
+            })
+            .cloned()
+            .collect();
 
-        for group_name in &targets {
+        for group_name in &waiting {
+            self.fold_change(group_name, &changed_paths);
+        }
+
+        for group_name in targets.iter().filter(|group| !waiting.contains(*group)) {
+            // A change that waited and has not been released yet joins this run.
+            let files = self.take_waiting_change(group_name, &changed_paths);
+            let trigger_ctx = self.file_change_context(files);
+
             if self.take_left_to_batch(group_name) {
                 self.run_gated(std::slice::from_ref(group_name), &trigger_ctx, chain)
                     .await;
@@ -2427,6 +2423,8 @@ impl Engine {
                     .await;
             }
         }
+
+        self.report_restart_waits();
     }
 
     /// Run the batches that waited for a refresh, against the environment now in place.
@@ -2500,6 +2498,10 @@ impl Engine {
         for group_name in groups {
             match self.gate(group_name) {
                 Gate::Run => {
+                    // A change that waited through the apply runs now, and cascades as a change.
+                    let waited = self.waiting_change_context(group_name);
+                    let trigger_ctx = waited.as_ref().unwrap_or(trigger_ctx);
+
                     if !trigger_ctx.should_cascade
                         && self.group_has_runnable_tasks(group_name, trigger_ctx)
                     {
@@ -2593,8 +2595,6 @@ impl Engine {
                 continue;
             }
 
-            let phase = self.determine_lifecycle_phase(group_name);
-
             if self.group_has_services(group_name) {
                 let should_start = self
                     .groups
@@ -2602,28 +2602,26 @@ impl Engine {
                     .map(|group| !group.services_started)
                     .unwrap_or(true);
 
+                if trigger_ctx.should_cascade {
+                    self.mark_dependents_owed(group_name, Stopping::NONE);
+                }
+
                 self.plan_service_action(group_name, should_start, chain)
                     .await;
-                self.settle_or_hold(
-                    group_name,
-                    phase,
-                    trigger_ctx.should_cascade,
-                    Stopping::NONE,
-                )
-                .await;
+                self.settle_or_hold(group_name, trigger_ctx.should_cascade, Stopping::NONE)
+                    .await;
 
                 continue;
             }
 
             // A group with nothing runnable still becomes Ready, so dependency markers and
             // task-only service groups can unblock dependents.
-            self.finish_ready(
-                group_name,
-                phase,
-                trigger_ctx.should_cascade,
-                Stopping::NONE,
-            )
-            .await;
+            if self.dependencies_ready(group_name) {
+                self.settle_owed_restart(group_name);
+            }
+
+            self.finish_ready(group_name, trigger_ctx.should_cascade, Stopping::NONE)
+                .await;
         }
     }
 
@@ -2639,6 +2637,16 @@ impl Engine {
 
         self.drop_owed_actions(group_name);
 
+        // A group with no running service to signal later restarts by this run.
+        let settles_restart = self
+            .groups
+            .get(group_name)
+            .is_some_and(|group| !group.services_started || group.services.is_empty());
+
+        if settles_restart && self.dependencies_ready(group_name) {
+            self.settle_owed_restart(group_name);
+        }
+
         // Get group configuration
         let (tasks, executors) = {
             let Some(group) = self.groups.get_mut(group_name) else {
@@ -2649,6 +2657,8 @@ impl Engine {
             group.queued_start = None;
             group.waiting_trigger = None;
             group.left_to_batch = false;
+            group.restart.at_once = trigger_ctx.acts_at_once;
+            group.restart.running_owed = false;
             let executors: Vec<Executor> = (0..group.config.tasks.len())
                 .map(|idx| group.task_executor(idx))
                 .collect();
@@ -3138,6 +3148,11 @@ impl Engine {
 
                 let files: Vec<PathBuf> = files.into_iter().collect();
 
+                if self.fold_queued_rerun(&completion.group_name, &files) {
+                    self.update_state();
+                    continue;
+                }
+
                 let group_name = completion.group_name.as_str();
                 let task_name = completion.task_name.as_str();
 
@@ -3189,9 +3204,19 @@ impl Engine {
             self.cascade_failure(&group_name, stopping);
         }
 
-        // Each action leaves the queue once it is done. A drain cut short at an await finds the
-        // unfinished one still there on the next call. It resumes after the part already done, and
-        // drops an action whose group a reload has rebuilt since.
+        self.run_owed_actions(stopping).await;
+        self.release_restarts_and_run(stopping).await;
+
+        self.update_state();
+    }
+
+    /// Carry out the service actions that runs have queued, in order.
+    ///
+    /// Each action leaves the queue once it is done. A drain cut short at an await finds the
+    /// unfinished one still there on the next call. It resumes after the part already done, and
+    /// drops an action whose group a reload has rebuilt since. An action stays queued while its
+    /// group waits for a dependency that restarts.
+    async fn run_owed_actions(&mut self, stopping: Stopping<'_>) {
         loop {
             let before = self.owed_service_actions.len();
             self.owed_service_actions
@@ -3201,11 +3226,10 @@ impl Engine {
                 tracing::debug!("dropped owed service actions for groups being stopped");
             }
 
-            let Some(at) = self
-                .owed_service_actions
-                .iter()
-                .position(|owed| !self.held_by(&owed.group, stopping))
-            else {
+            let Some(at) = self.owed_service_actions.iter().position(|owed| {
+                !self.held_by(&owed.group, stopping)
+                    && (owed.planned || !self.action_must_wait(&owed.group))
+            }) else {
                 break;
             };
             let owed = self.owed_service_actions[at].clone();
@@ -3224,12 +3248,40 @@ impl Engine {
                 continue;
             }
 
+            if !owed.planned && self.held_result_stands(&owed.group) {
+                let failed = self.groups.get(&owed.group).is_some_and(|group| {
+                    group
+                        .state
+                        .services
+                        .iter()
+                        .any(|s| s.status == ProcessStatus::Failed)
+                });
+
+                // The action steps out of the queue meanwhile, so it does not count the group as
+                // still restarting.
+                let Some(action) = self.owed_service_actions.remove(at) else {
+                    break;
+                };
+                self.settle_group_readiness(&owed.group, !failed, stopping)
+                    .await;
+                let back = at.min(self.owed_service_actions.len());
+                self.owed_service_actions.insert(back, action);
+
+                continue;
+            }
+
             if !owed.planned {
                 let has_services = self
                     .groups
                     .get(&owed.group)
                     .is_some_and(|g| !g.services.is_empty());
-                let (plan, signals) = if has_services {
+                let (plan, signals) = if has_services
+                    && !self.restart_lost_its_dependency(&owed.group)
+                {
+                    if owed.cascade {
+                        self.mark_dependents_owed(&owed.group, stopping);
+                    }
+
                     self.plan_service_starts(&owed.group, owed.start, &mut StartChain::default())
                 } else {
                     (0, Vec::new())
@@ -3255,24 +3307,20 @@ impl Engine {
                 }
             }
 
-            // The group is ready now, so its waiting dependents start. A runtime phase also
-            // restarts the dependents that are already Ready, when the trigger cascades.
-            let phase = self.determine_lifecycle_phase(&owed.group);
-            let trigger_ctx = self.task_completion_context(&owed.group);
+            // The group is ready now, so its waiting dependents start. The action leaves first, so
+            // it does not count the group as still restarting.
             tracing::debug!(
                 group = %owed.group,
-                phase = ?phase,
-                trigger_source = ?trigger_ctx.source,
                 should_cascade = owed.cascade,
-                "propagating task completion to dependents"
+                "settling a group after its run"
             );
-
-            self.settle_or_hold(&owed.group, phase, owed.cascade, stopping)
-                .await;
             self.drop_owed_actions(&owed.group);
+            if let Some(group) = self.groups.get_mut(&owed.group) {
+                group.restart.at_once = false;
+            }
+            self.settle_or_hold(&owed.group, owed.cascade, stopping)
+                .await;
         }
-
-        self.update_state();
     }
 
     /// The process groups of the tasks that are running, for a caller that must stop them.
@@ -3368,6 +3416,7 @@ impl Engine {
         self.poll_services(now, stopping).await;
         self.advance_starts_outside(now, stopping);
         self.settle_groups(stopping).await;
+        self.release_restarts_and_run(stopping).await;
 
         self.update_state();
     }
@@ -3467,6 +3516,7 @@ impl Engine {
             .iter()
             .filter(|(name, _)| !self.held_by(name, stopping))
             .filter(|(_, group)| group.pending_ready.is_some() && !group_holds(group))
+            .filter(|(name, _)| !self.settling_must_wait(name))
             .map(|(name, group)| {
                 let failed = group
                     .state
@@ -3486,9 +3536,7 @@ impl Engine {
 
     /// Finish the `Ready` transition a group's readiness checks were holding back.
     ///
-    /// A group whose every check passed reaches `Ready` and releases its waiting dependents. A
-    /// runtime phase also restarts the dependents that are `Ready`, when its spawn's cascade
-    /// decision allows.
+    /// A group whose every check passed reaches `Ready` and releases its waiting dependents.
     ///
     /// A group where one check timed out failed to come up. It is reported failed and everything
     /// waiting behind it is skipped, the same treatment a group whose task failed gets.
@@ -3524,7 +3572,7 @@ impl Engine {
 
         tracing::info!(group = %group_name, "group ready, every readiness check passed");
 
-        self.finish_ready(group_name, pending.phase, pending.cascade, stopping)
+        self.finish_ready(group_name, pending.cascade, stopping)
             .await;
     }
 
@@ -3804,6 +3852,7 @@ impl Engine {
         let mut chain = StartChain::default();
         self.execute_groups(&[group_name.to_string()], &trigger_ctx, &mut chain)
             .await;
+        self.follow_manual_restart(group_name);
         Ok(())
     }
 
@@ -4272,6 +4321,7 @@ impl Engine {
 
                         if let Some(old) = old_groups.get(&group.name) {
                             carry_finished_runs(&old.state, &mut rebuilt.state);
+                            rebuilt.restart.carry_change(&old.restart);
                             adopt_service_silence(old, &mut rebuilt);
                         }
 
@@ -4337,6 +4387,12 @@ impl Engine {
             let files = trigger_ctx.changed_files().to_vec();
             self.spawn_task(group_name, process_name, command, executor, silence, &files);
 
+            if let Some(group) = self.groups.get_mut(group_name) {
+                group.restart.at_once = trigger_ctx.acts_at_once;
+            }
+
+            self.follow_manual_restart(group_name);
+
             return Ok(());
         }
 
@@ -4360,21 +4416,8 @@ impl Engine {
                 LogLine::daemon(process_name, "restarting").with_group(group_name.to_string()),
             )?;
 
-            self.restart_service(group_name, service_idx).await;
-
-            // Cascade restart to dependent groups if enabled
-            if trigger_ctx.should_cascade {
-                if let Err(e) = self
-                    .cascade_service_restart(group_name, Stopping::NONE)
-                    .await
-                {
-                    tracing::error!(
-                        group = %group_name,
-                        error = %e,
-                        "failed to cascade service restart"
-                    );
-                }
-            }
+            self.restart_service(group_name, service_idx, trigger_ctx.should_cascade)
+                .await;
 
             self.update_state();
             return Ok(());
@@ -4476,19 +4519,16 @@ impl Engine {
     // Dependency helper methods
     // =========================================================================
 
-    /// Get the dependencies for a group.
-    fn get_group_dependencies(&self, group_name: &str) -> Vec<String> {
-        self.dependency_resolver.get_dependencies(group_name)
-    }
-
     /// A snapshot of how every group reads to its dependents.
     ///
     /// The snapshot is taken once, so a caller can change group state while it walks the result.
+    /// A group that counts as restarting reads as neither ready nor failed.
     fn standing_view(&self) -> impl Fn(&str) -> Standing + 'static {
+        let restarting: Restarting = self.restarting();
         let standings: HashMap<String, Standing> = self
             .groups
             .iter()
-            .map(|(name, group)| (name.clone(), group.standing()))
+            .map(|(name, group)| (name.clone(), restarting.standing(name, group.standing())))
             .collect();
 
         move |name| standings.get(name).copied().unwrap_or(Standing::Unresolved)
@@ -4548,12 +4588,17 @@ impl Engine {
             group.queued_start = None;
             group.waiting_trigger = None;
             group.left_to_batch = false;
+            group.restart.at_once = false;
         }
     }
 
     /// Write `Failed` or `Skipped`. The group stops counting as ready, and its next `Ready` is a
     /// first one again.
     fn mark_blocked(&mut self, group_name: &str, status: GroupStatus) {
+        if status == GroupStatus::Skipped {
+            self.owe_skipped_group(group_name);
+        }
+
         if let Some(group) = self.groups.get_mut(group_name) {
             group.state.status = status;
             group.reached_ready = false;
@@ -4577,6 +4622,7 @@ impl Engine {
             group.queued_start = None;
             group.waiting_trigger = None;
             group.left_to_batch = false;
+            group.restart.at_once = false;
         }
     }
 
@@ -4658,27 +4704,25 @@ impl Engine {
 
     /// Finish a group's `Ready` transition.
     ///
-    /// Every first `Ready` starts the waiting dependents whose dependencies are all ready. Only
-    /// `cascade` decides whether a group that was already running restarts its `Ready`
-    /// dependents, and only a runtime phase does.
-    async fn finish_ready(
-        &mut self,
-        group_name: &str,
-        phase: LifecyclePhase,
-        cascade: bool,
-        stopping: Stopping<'_>,
-    ) {
-        self.reach_ready(group_name, stopping);
-
-        if cascade && phase == LifecyclePhase::Runtime {
-            if let Err(e) = self.cascade_service_restart(group_name, stopping).await {
-                tracing::error!(
-                    group = %group_name,
-                    error = %e,
-                    "failed to cascade restart to dependents"
-                );
-            }
+    /// Every first `Ready` starts the waiting dependents whose dependencies are all ready. A group
+    /// with services owes its dependents a restart when the services are signalled. A group
+    /// without them owes it here, once its run has passed, when `cascade` allows. A group whose
+    /// last task run failed stays `Failed` through a restart of its services.
+    async fn finish_ready(&mut self, group_name: &str, cascade: bool, stopping: Stopping<'_>) {
+        if self
+            .groups
+            .get(group_name)
+            .is_some_and(restarts::keeps_failed)
+        {
+            self.cascade_failure(group_name, stopping);
+            return;
         }
+
+        if cascade && !self.group_has_services(group_name) {
+            self.mark_dependents_owed(group_name, stopping);
+        }
+
+        self.reach_ready(group_name, stopping);
     }
 
     // =========================================================================
@@ -4695,6 +4739,7 @@ impl Engine {
                 .with_root(config_dir.to_path_buf()),
             run_on_change_tasks: false, // Don't run on_change_only tasks during startup
             should_cascade: true,
+            acts_at_once: false,
         }
     }
 
@@ -4711,12 +4756,14 @@ impl Engine {
                 .with_root(config_dir.to_path_buf()),
             run_on_change_tasks: true, // Run all tasks including on_change_only
             should_cascade: true,
+            acts_at_once: false,
         }
     }
 
     /// Create a trigger context for manual restart requests.
     fn manual_restart_context(&self, scope: RestartScope) -> TriggerContext {
         let config_dir = self.config_path.parent().unwrap_or(Path::new("."));
+        let acts_at_once = !matches!(scope, RestartScope::All);
         TriggerContext {
             source: TriggerSource::ManualRestart { scope },
             vars: Context::new()
@@ -4724,6 +4771,8 @@ impl Engine {
                 .with_root(config_dir.to_path_buf()),
             run_on_change_tasks: false, // Don't run on_change_only tasks for manual restarts
             should_cascade: true,       // Manual restarts cascade to dependents
+            // A restart of every group orders them as a start does, so none of them jumps ahead.
+            acts_at_once,
         }
     }
 
@@ -4741,6 +4790,7 @@ impl Engine {
                 .with_root(config_dir.to_path_buf()),
             run_on_change_tasks: false, // Don't run on_change_only tasks during reload
             should_cascade: false,      // Reload only executes added/modified groups directly
+            acts_at_once: false,
         }
     }
 
@@ -4758,6 +4808,7 @@ impl Engine {
                 .with_root(config_dir.to_path_buf()),
             run_on_change_tasks: false,
             should_cascade: false,
+            acts_at_once: false,
         }
     }
 
@@ -4775,6 +4826,7 @@ impl Engine {
                 .with_root(config_dir.to_path_buf()),
             run_on_change_tasks: false,
             should_cascade: false,
+            acts_at_once: false,
         }
     }
 
@@ -4790,6 +4842,7 @@ impl Engine {
                 .with_root(config_dir.to_path_buf()),
             run_on_change_tasks: false, // Don't run on_change_only for dependency triggers
             should_cascade: true,
+            acts_at_once: false,
         }
     }
 
@@ -4805,59 +4858,8 @@ impl Engine {
                 .with_root(config_dir.to_path_buf()),
             run_on_change_tasks: false, // Re-run startup tasks only
             should_cascade: true,
+            acts_at_once: false,
         }
-    }
-
-    /// Create a trigger context for task completion events.
-    fn task_completion_context(&self, completed_group: &str) -> TriggerContext {
-        let config_dir = self.config_path.parent().unwrap_or(Path::new("."));
-        TriggerContext {
-            source: TriggerSource::TaskCompletion {
-                group: completed_group.to_string(),
-            },
-            vars: Context::new()
-                .with_variables(self.config.variables.clone())
-                .with_root(config_dir.to_path_buf()),
-            run_on_change_tasks: false,
-            should_cascade: true,
-        }
-    }
-
-    /// Determine the lifecycle phase for a group.
-    ///
-    /// A group is in Runtime phase if it has already completed initial startup:
-    /// - For groups with services: when services have been started at least once
-    /// - For groups without services: when no dependents are waiting for it
-    ///
-    /// The key insight is that during startup, dependent groups are `Waiting` for the group.
-    /// During runtime, dependents are already `Ready` and are not waiting.
-    fn determine_lifecycle_phase(&self, group_name: &str) -> LifecyclePhase {
-        self.groups
-            .get(group_name)
-            .map(|g| {
-                if self
-                    .dependency_resolver
-                    .has_waiting_dependents(group_name, &self.standing_view())
-                {
-                    return LifecyclePhase::Startup;
-                }
-
-                // Check if group has services
-                let has_services = !g.services.is_empty();
-
-                if has_services {
-                    // Groups with services: runtime after first start, unless a
-                    // dependency-ordered rerun wave still has blocked dependents.
-                    if g.services_started {
-                        LifecyclePhase::Runtime
-                    } else {
-                        LifecyclePhase::Startup
-                    }
-                } else {
-                    LifecyclePhase::Runtime
-                }
-            })
-            .unwrap_or(LifecyclePhase::Startup)
     }
 
     /// Start the groups that were waiting only for `completed_group`, and skip the ones a
@@ -4901,9 +4903,11 @@ impl Engine {
 
     /// Start a group that was waiting for dependencies.
     ///
-    /// It runs under the trigger that sent it to wait, when one was kept, and otherwise under
-    /// `trigger_ctx`, which does not cascade. So a group a reload or a refresh rebuilt does not
-    /// restart the dependents that are already `Ready`, and one a file change rebuilt does.
+    /// A change that waited with the group runs it as a change. Otherwise it runs under the
+    /// trigger that sent it to wait, when one was kept, and under `released_by` when none was. A
+    /// reload or a refresh keeps its trigger, which does not cascade, so a group it rebuilt
+    /// restarts no dependent that is already `Ready`. Startup and `restart_all` keep none, and
+    /// the dependency trigger they release under cascades.
     fn start_waiting_group(
         &mut self,
         group_name: &str,
@@ -4914,11 +4918,12 @@ impl Engine {
             return;
         }
 
+        let waited = self.waiting_change_context(group_name);
         let kept = self
             .groups
             .get(group_name)
             .and_then(|group| group.waiting_trigger.clone());
-        let released_ctx = kept.unwrap_or_else(|| released_by.clone());
+        let released_ctx = waited.or(kept).unwrap_or_else(|| released_by.clone());
         let trigger_ctx = &released_ctx;
         let cascade = trigger_ctx.should_cascade;
 
@@ -4929,6 +4934,12 @@ impl Engine {
             }
             self.spawn_group_tasks(group_name, trigger_ctx);
         } else if !self.group_has_services(group_name) {
+            self.settle_owed_restart(group_name);
+
+            if cascade {
+                self.mark_dependents_owed(group_name, stopping);
+            }
+
             self.reach_ready(group_name, stopping);
         } else {
             let should_start = self
@@ -4956,90 +4967,47 @@ impl Engine {
     /// folding the source into the skip it triggered hides exactly that.
     fn cascade_failure(&mut self, group_name: &str, stopping: Stopping<'_>) {
         self.mark_blocked(group_name, GroupStatus::Failed);
-        self.skip_waiting_dependents(group_name, stopping);
+
+        if !self.failure_stands(group_name) {
+            self.skip_waiting_dependents(group_name, stopping);
+            return;
+        }
+
+        let view = self.standing_view();
+        let failed = group_name.to_string();
+        self.skip_waiting_in(
+            group_name,
+            &move |name| {
+                if name == failed {
+                    Standing::Blocked
+                } else {
+                    view(name)
+                }
+            },
+            stopping,
+        );
     }
 
     /// Skip every waiting group that a blocked group leaves with nothing to wait for.
     fn skip_waiting_dependents(&mut self, group_name: &str, stopping: Stopping<'_>) {
-        let skipped =
-            self.dependency_resolver
-                .skip_walk(group_name, &self.standing_view(), stopping);
+        let view = self.standing_view();
+        self.skip_waiting_in(group_name, &view, stopping);
+    }
+
+    /// [`Engine::skip_waiting_dependents`] as the groups read in `view`.
+    fn skip_waiting_in(
+        &mut self,
+        group_name: &str,
+        view: &impl Fn(&str) -> Standing,
+        stopping: Stopping<'_>,
+    ) {
+        let skipped = self
+            .dependency_resolver
+            .skip_walk(group_name, view, stopping);
 
         for skipped_group in skipped {
             self.mark_blocked(&skipped_group, GroupStatus::Skipped);
         }
-    }
-
-    /// Cascade restart to dependent groups.
-    ///
-    /// When a group is restarted, this propagates the restart to all dependent
-    /// groups (transitively). For each dependent:
-    /// - If it has startup tasks: spawn those tasks (cascade continues when they complete)
-    /// - If it has no tasks but has services: signal services directly and continue cascade
-    ///
-    /// A dependent in `stopping` is left alone, along with everything that depends on it only
-    /// through that group. Signalling it would arm its stop deadline again.
-    async fn cascade_service_restart(
-        &mut self,
-        source_group: &str,
-        stopping: Stopping<'_>,
-    ) -> Result<(), DaemonError> {
-        let dependents = self.dependency_resolver.get_dependents(source_group);
-        if dependents.is_empty() {
-            return Ok(());
-        }
-
-        let trigger_ctx = self.service_restart_context(source_group);
-
-        for dependent in dependents {
-            if stopping.contains(&dependent) {
-                continue;
-            }
-
-            // Get dependent group info
-            let (is_ready, has_startup_tasks, has_running_services) = self
-                .groups
-                .get(&dependent)
-                .map(|g| {
-                    let is_ready = g.state.status == GroupStatus::Ready;
-                    let has_startup_tasks = g.config.tasks.iter().any(|t| !t.on_change_only);
-                    let has_running_services = g.services_started && !g.services.is_empty();
-                    (is_ready, has_startup_tasks, has_running_services)
-                })
-                .unwrap_or((false, false, false));
-
-            // Only cascade if the dependent is Ready (completed initial startup)
-            // and has something to trigger (tasks to run or services to restart)
-            let should_cascade = is_ready && (has_startup_tasks || has_running_services);
-
-            if should_cascade {
-                if has_startup_tasks {
-                    tracing::info!(
-                        from = %source_group,
-                        to = %dependent,
-                        "cascading restart: spawning tasks for dependent group"
-                    );
-
-                    // Spawn tasks - when they complete, services will be signaled
-                    // and cascade will continue through process_task_completions
-                    self.spawn_group_tasks(&dependent, &trigger_ctx);
-                } else {
-                    tracing::info!(
-                        from = %source_group,
-                        to = %dependent,
-                        "cascading restart: signaling services directly (no tasks)"
-                    );
-
-                    // No tasks - signal services directly (without cascade, we handle it below)
-                    self.signal_group_services_no_cascade(&dependent).await;
-
-                    // Recursively cascade to further dependents
-                    Box::pin(self.cascade_service_restart(&dependent, stopping)).await?;
-                }
-            }
-        }
-
-        Ok(())
     }
 
     /// Queue a start or restart of a group's services for the next drain of completions.
@@ -5082,52 +5050,6 @@ impl Engine {
                 })
                 .await;
         });
-    }
-
-    /// Signal all services in a group to restart (without cascading).
-    ///
-    /// This is a low-level method used internally by cascade_service_restart. Every running
-    /// service is attempted. A signal that fails is logged with the service's name and does not
-    /// keep the later services of the group from being signalled.
-    async fn signal_group_services_no_cascade(&mut self, group_name: &str) {
-        let config_dir = self
-            .config_path
-            .parent()
-            .unwrap_or(Path::new("."))
-            .to_path_buf();
-        let var_context = Context::new()
-            .with_variables(self.config.variables.clone())
-            .with_root(config_dir);
-        let expander = zaz_vars::Expander::new(&var_context);
-        let log_tx = self.log_store.sender();
-
-        let Some(group) = self.groups.get_mut(group_name) else {
-            return;
-        };
-
-        for service in &mut group.services {
-            if !service.is_running() {
-                continue;
-            }
-
-            let stopped = stop_service(
-                service,
-                group_name,
-                StopFallback::Restart,
-                &expander,
-                &log_tx,
-            )
-            .await;
-
-            if let Err(e) = stopped {
-                tracing::error!(
-                    service = %service.name(),
-                    group = %group_name,
-                    error = %e,
-                    "failed to signal the service to restart"
-                );
-            }
-        }
     }
 
     /// Update the internal state from group states, and publish it.
@@ -5248,30 +5170,8 @@ fn build_managed_group(
         waiting_trigger: None,
         left_to_batch: false,
         stopping: false,
+        restart: RestartState::default(),
     }
-}
-
-/// Filter affected groups to only root groups (groups with no affected dependencies).
-///
-/// When multiple groups are affected by file changes, we only want to trigger the "root"
-/// groups - those whose dependencies are NOT also affected. Dependents will be triggered
-/// through the cascade mechanism when their dependencies complete.
-fn filter_affected_to_roots<F>(affected_groups: &[String], get_dependencies: F) -> Vec<String>
-where
-    F: Fn(&str) -> Vec<String>,
-{
-    use std::collections::HashSet;
-
-    let affected_set: HashSet<&String> = affected_groups.iter().collect();
-    affected_groups
-        .iter()
-        .filter(|g| {
-            let deps = get_dependencies(g);
-            // Keep this group only if none of its dependencies are also affected
-            !deps.iter().any(|dep| affected_set.contains(dep))
-        })
-        .cloned()
-        .collect()
 }
 
 /// Carry each process's last finished run from a group's old state into its rebuilt state.
@@ -5549,7 +5449,7 @@ mod tests {
     /// Create a minimal Engine for testing.
     ///
     /// Uses a temp directory for file watching to avoid needing real files.
-    fn create_test_engine(groups: Vec<Group>) -> Engine {
+    pub(super) fn create_test_engine(groups: Vec<Group>) -> Engine {
         use std::fs;
 
         // Create temp directory for watcher
@@ -5604,7 +5504,7 @@ mod tests {
         }
     }
 
-    fn test_config(groups: Vec<Group>) -> Config {
+    pub(super) fn test_config(groups: Vec<Group>) -> Config {
         Config {
             settings: zaz_config::Settings::default(),
             variables: HashMap::new(),
@@ -5613,11 +5513,11 @@ mod tests {
     }
 
     /// Create a test group with specified tasks.
-    fn test_group(name: &str, task_names: &[&str]) -> Group {
+    pub(super) fn test_group(name: &str, task_names: &[&str]) -> Group {
         test_group_with_command(name, task_names, "echo test")
     }
 
-    fn test_group_with_command(name: &str, task_names: &[&str], command: &str) -> Group {
+    pub(super) fn test_group_with_command(name: &str, task_names: &[&str], command: &str) -> Group {
         Group {
             name: name.to_string(),
             tasks: task_names
@@ -5639,7 +5539,11 @@ mod tests {
     }
 
     /// Create a test group with dependencies.
-    fn test_group_with_deps(name: &str, task_names: &[&str], depends_on: &[&str]) -> Group {
+    pub(super) fn test_group_with_deps(
+        name: &str,
+        task_names: &[&str],
+        depends_on: &[&str],
+    ) -> Group {
         let mut group = test_group(name, task_names);
         group.depends_on = depends_on.iter().map(|s| s.to_string()).collect();
         group
@@ -5669,7 +5573,7 @@ mod tests {
     ///
     /// The hook and the service command both append to the same file, so the line order is
     /// what proves the hook ran before the spawn rather than merely alongside it.
-    fn read_trace(path: &Path) -> Vec<String> {
+    pub(super) fn read_trace(path: &Path) -> Vec<String> {
         std::fs::read_to_string(path)
             .map(|read| read.lines().map(str::to_string).collect())
             .unwrap_or_default()
@@ -5689,7 +5593,7 @@ mod tests {
     }
 
     /// Create a TaskCompletion for testing.
-    fn task_completion(group: &str, task: &str, success: bool) -> TaskCompletion {
+    pub(super) fn task_completion(group: &str, task: &str, success: bool) -> TaskCompletion {
         TaskCompletion {
             task_id: format!("{}:{}", group, task),
             group_name: group.to_string(),
@@ -6959,118 +6863,6 @@ mod tests {
     }
 
     // =========================================================================
-    // filter_affected_to_roots() tests
-    // =========================================================================
-
-    #[test]
-    fn test_filter_roots_single_group_no_deps() {
-        let affected = vec!["a".to_string()];
-        let get_deps = |_: &str| Vec::new();
-
-        let roots = filter_affected_to_roots(&affected, get_deps);
-        assert_eq!(roots, vec!["a"]);
-    }
-
-    #[test]
-    fn test_filter_roots_independent_groups() {
-        let affected = vec!["a".to_string(), "b".to_string()];
-        let get_deps = |_: &str| Vec::new();
-
-        let roots = filter_affected_to_roots(&affected, get_deps);
-        assert_eq!(roots.len(), 2);
-        assert!(roots.contains(&"a".to_string()));
-        assert!(roots.contains(&"b".to_string()));
-    }
-
-    #[test]
-    fn test_filter_roots_dependent_filtered_out() {
-        // a depends on b, both affected -> only b is root
-        let affected = vec!["a".to_string(), "b".to_string()];
-        let get_deps = |g: &str| {
-            if g == "a" {
-                vec!["b".to_string()]
-            } else {
-                vec![]
-            }
-        };
-
-        let roots = filter_affected_to_roots(&affected, get_deps);
-        assert_eq!(roots, vec!["b"]);
-    }
-
-    #[test]
-    fn test_filter_roots_chain_only_first() {
-        // a -> b -> c, all affected -> only c is root
-        let affected = vec!["a".to_string(), "b".to_string(), "c".to_string()];
-        let get_deps = |g: &str| match g {
-            "a" => vec!["b".to_string()],
-            "b" => vec!["c".to_string()],
-            _ => vec![],
-        };
-
-        let roots = filter_affected_to_roots(&affected, get_deps);
-        assert_eq!(roots, vec!["c"]);
-    }
-
-    #[test]
-    fn test_filter_roots_diamond_both_middle() {
-        // Diamond: a -> b,c -> d. If b,c,d affected, only d is root
-        let affected = vec!["b".to_string(), "c".to_string(), "d".to_string()];
-        let get_deps = |g: &str| match g {
-            "a" => vec!["b".to_string(), "c".to_string()],
-            "b" => vec!["d".to_string()],
-            "c" => vec!["d".to_string()],
-            _ => vec![],
-        };
-
-        let roots = filter_affected_to_roots(&affected, get_deps);
-        assert_eq!(roots, vec!["d"]);
-    }
-
-    #[test]
-    fn test_filter_roots_partial_chain() {
-        // a -> b -> c, only a and c affected -> both are roots (b not affected)
-        let affected = vec!["a".to_string(), "c".to_string()];
-        let get_deps = |g: &str| match g {
-            "a" => vec!["b".to_string()],
-            "b" => vec!["c".to_string()],
-            _ => vec![],
-        };
-
-        let roots = filter_affected_to_roots(&affected, get_deps);
-        // a's dependency (b) is not affected, so a is a root
-        // c has no dependencies, so c is a root
-        assert_eq!(roots.len(), 2);
-        assert!(roots.contains(&"a".to_string()));
-        assert!(roots.contains(&"c".to_string()));
-    }
-
-    #[test]
-    fn test_filter_roots_unaffected_dependency() {
-        // a depends on b, but only a is affected -> a is root
-        let affected = vec!["a".to_string()];
-        let get_deps = |g: &str| {
-            if g == "a" {
-                vec!["b".to_string()]
-            } else {
-                vec![]
-            }
-        };
-
-        let roots = filter_affected_to_roots(&affected, get_deps);
-        assert_eq!(roots, vec!["a"]);
-    }
-
-    #[test]
-    fn test_filter_roots_empty_affected() {
-        let affected: Vec<String> = vec![];
-        let get_deps = |_: &str| Vec::new();
-
-        let roots = filter_affected_to_roots(&affected, get_deps);
-        assert!(roots.is_empty());
-    }
-
-    // =========================================================================
     // startup() integration tests
     // =========================================================================
 
@@ -7602,7 +7394,8 @@ on_change_only = true
     }
 
     #[tokio::test]
-    async fn test_restart_group_service_only_uses_shared_execution_and_cascades() {
+    async fn test_restart_group_service_only_uses_shared_execution_and_restarts_dependents() {
+        // The dependent restarts from the release pass, on the first tick.
         let groups = vec![
             test_service_group("a", "sleep 1"),
             test_group_with_deps_and_command("b", &["task1"], &["a"], "sleep 0.05"),
@@ -7612,8 +7405,11 @@ on_change_only = true
         engine.groups.get_mut("a").unwrap().services_started = true;
         engine.groups.get_mut("a").unwrap().state.status = GroupStatus::Ready;
         engine.groups.get_mut("b").unwrap().state.status = GroupStatus::Ready;
+        engine.groups.get_mut("a").unwrap().reached_ready = true;
+        engine.groups.get_mut("b").unwrap().reached_ready = true;
 
         engine.restart_group("a").await.unwrap();
+        engine.check_services().await.unwrap();
 
         assert!(engine.groups.get("a").unwrap().services_started);
         assert_eq!(
@@ -8132,7 +7928,7 @@ command = "sleep 30"
     }
 
     // =========================================================================
-    // cascade_service_restart tests
+    // Restarting dependents tests
     // =========================================================================
 
     #[tokio::test]
@@ -10258,8 +10054,8 @@ command = "true"
 
     #[tokio::test]
     async fn test_reach_ready_on_restart_does_nothing_for_ready_groups() {
-        // This test documents the current behavior: reach_ready only releases groups that are
-        // waiting. For restart cascading, use cascade_service_restart.
+        // reach_ready only releases groups that are waiting. A restart is owed to a dependent when
+        // its dependency is signalled, not when it turns ready.
         let groups = vec![
             test_group("a", &["task1"]),
             test_group_with_deps("b", &["task1"], &["a"]),
@@ -10274,11 +10070,11 @@ command = "true"
         engine.reach_ready("a", Stopping::NONE);
 
         // b should still be Ready (not Running) because it wasn't waiting
-        // The cascade for restarts should go through cascade_service_restart instead
         assert_eq!(
             engine.groups.get("b").unwrap().state.status,
             GroupStatus::Ready
         );
+        assert!(engine.groups["b"].restart.owed.is_none());
     }
 
     /// Write a config whose lone service waits on a readiness check the test controls.
@@ -10604,7 +10400,7 @@ command = "touch '{marker}'"
         std::fs::write(config_path, config).unwrap();
     }
 
-    fn group_status(engine: &Engine, group: &str) -> GroupStatus {
+    pub(super) fn group_status(engine: &Engine, group: &str) -> GroupStatus {
         engine.groups.get(group).unwrap().state.status
     }
 
@@ -11067,7 +10863,7 @@ command = "true"
     }
 
     /// Swap `groups` in for the running ones the way a reload does, without running them.
-    fn rebuild_for_test(engine: &mut Engine, groups: Vec<Group>) {
+    pub(super) fn rebuild_for_test(engine: &mut Engine, groups: Vec<Group>) {
         let new_config = test_config(groups);
         let diff = compute_config_diff(
             &engine.config,
@@ -12297,7 +12093,10 @@ command = "{other_command}"
     }
 
     /// Drive the daemon loop's two steps until `done` holds, or give up after five seconds.
-    async fn pump_until(engine: &mut Engine, mut done: impl FnMut(&mut Engine) -> bool) -> bool {
+    pub(super) async fn pump_until(
+        engine: &mut Engine,
+        mut done: impl FnMut(&mut Engine) -> bool,
+    ) -> bool {
         for _ in 0..200 {
             engine.check_services().await.unwrap();
             engine.process_task_completions().await;
@@ -12503,13 +12302,18 @@ command = "{other_command}"
         assert!(!started);
     }
 
-    /// Two service groups, `r` and `d` depending on `r`, with a held batch that covers both.
+    /// Two service groups, `r` and `d` depending on `r`.
     fn held_pair_engine() -> Engine {
         let r = test_service_group("r", "sleep 30");
         let mut d = test_service_group("d", "sleep 30");
         d.depends_on = vec!["r".to_string()];
 
-        let mut engine = create_test_engine(vec![r, d]);
+        create_test_engine(vec![r, d])
+    }
+
+    /// Hold one batch that covers both groups of [`held_pair_engine`]. The pair starts first,
+    /// since a group with a held change counts as restarting, and its dependents wait for it.
+    fn hold_pair(engine: &mut Engine) {
         engine.stale_groups.insert("r".to_string());
         engine.stale_groups.insert("d".to_string());
         engine.held.push(HeldBatch {
@@ -12520,7 +12324,6 @@ command = "{other_command}"
             }],
             groups: vec!["r".to_string(), "d".to_string()],
         });
-        engine
     }
 
     async fn rebuild_held_pair(engine: &mut Engine, rebuild_r: bool) {
@@ -12546,6 +12349,7 @@ command = "{other_command}"
         engine.startup().await.unwrap();
         assert!(pump_until(&mut engine, |e| service_is_running(e, "d")).await);
         assert!(service_is_running(&mut engine, "r"));
+        hold_pair(&mut engine);
 
         rebuild_held_pair(&mut engine, false).await;
         assert!(
@@ -12566,6 +12370,7 @@ command = "{other_command}"
         let mut engine = held_pair_engine();
         engine.startup().await.unwrap();
         assert!(pump_until(&mut engine, |e| service_is_running(e, "d")).await);
+        hold_pair(&mut engine);
 
         rebuild_held_pair(&mut engine, true).await;
         assert!(!service_is_running(&mut engine, "d"));
@@ -13752,7 +13557,7 @@ no_pty = true
         engine.shutdown().await.unwrap();
     }
 
-    fn svc(name: &str, command: &str) -> ServiceCommand {
+    pub(super) fn svc(name: &str, command: &str) -> ServiceCommand {
         let mut service = ServiceCommand::new(name, command);
         service.no_pty = true;
         service
@@ -13763,7 +13568,7 @@ no_pty = true
         service
     }
 
-    fn group_of(name: &str, deps: &[&str], services: Vec<ServiceCommand>) -> Group {
+    pub(super) fn group_of(name: &str, deps: &[&str], services: Vec<ServiceCommand>) -> Group {
         Group {
             name: name.to_string(),
             patterns: vec!["*.test".to_string()],
@@ -13827,7 +13632,7 @@ no_pty = true
             );
 
             match outcome {
-                "replacement" => engine.restart_service("g", 0).await,
+                "replacement" => engine.restart_service("g", 0, false).await,
                 "cancelling stop" => engine.cancel_starts("g", false),
                 "rebuild" => {
                     let mut changed = g.clone();
@@ -14059,7 +13864,7 @@ no_pty = true
 
             match outcome {
                 "stop" => engine.cancel_starts("g", false),
-                "replacement" => engine.restart_service("g", 0).await,
+                "replacement" => engine.restart_service("g", 0, false).await,
                 "rebuild" => {
                     let mut changed = g.clone();
                     changed.patterns = vec!["*.changed".to_string()];
@@ -14138,7 +13943,7 @@ no_pty = true
             "{logged:?}"
         );
 
-        engine.restart_service("g", 0).await;
+        engine.restart_service("g", 0, false).await;
         engine.advance_starts(Instant::now());
         engine.advance_starts(Instant::now() + Duration::from_secs(5));
         assert_eq!(running_services(&engine, "g"), [false, true]);
@@ -14182,7 +13987,7 @@ no_pty = true
                 tokio::time::sleep(Duration::from_millis(100)).await;
 
                 if phase == "exiting" {
-                    engine.restart_service("g", 0).await;
+                    engine.restart_service("g", 0, false).await;
                     assert!(
                         engine.groups["g"].pending_starts[0]
                             .as_ref()
@@ -14251,7 +14056,7 @@ no_pty = true
             Some(starts::StartCause::Crash)
         );
 
-        engine.restart_service("crash", 0).await;
+        engine.restart_service("crash", 0, false).await;
         assert_eq!(
             engine.groups["crash"].state.services[0].status,
             ProcessStatus::Backoff
@@ -14509,7 +14314,7 @@ no_pty = true
     // Polling the untouched groups during a reload's stop wait
     // =========================================================================
 
-    fn names_of(names: &[&str]) -> Vec<String> {
+    pub(super) fn names_of(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| name.to_string()).collect()
     }
 
@@ -14597,10 +14402,7 @@ no_pty = true
             let group = engine.groups.get_mut(name).unwrap();
             group.state.status = GroupStatus::Running;
             group.reached_ready = false;
-            group.pending_ready = Some(PendingReady {
-                phase: LifecyclePhase::Startup,
-                cascade: false,
-            });
+            group.pending_ready = Some(PendingReady { cascade: false });
         }
 
         let stopping = names_of(&["s"]);
@@ -14696,10 +14498,10 @@ no_pty = true
         assert_eq!(group_status(&engine, "behind"), GroupStatus::Waiting);
     }
 
-    /// A restart cascade signals no dependent in the stopping set and goes no further through it.
-    /// Catches a cascade that re-arms a stopping service's deadline.
+    /// An owed restart signals no dependent in the stopping set and owes nothing to one. Catches
+    /// a release that re-arms a stopping service's deadline.
     #[tokio::test]
-    async fn a_restart_cascade_signals_nothing_in_a_stopping_group() {
+    async fn an_owed_restart_signals_nothing_in_a_stopping_group() {
         let mut engine = create_test_engine(vec![
             group_of("a", &[], vec![svc("a", "sleep 30")]),
             group_of("s", &["a"], vec![svc("s", "sleep 30")]),
@@ -14717,10 +14519,13 @@ no_pty = true
         assert!(all_ready, "the chain starts before the cascade is tried");
 
         let stopping = names_of(&["s"]);
+        engine.mark_dependents_owed("a", Stopping::new(&stopping));
+        for name in ["s", "behind"] {
+            engine.groups.get_mut(name).unwrap().restart.owed = Some("a".to_string());
+        }
         engine
-            .cascade_service_restart("a", Stopping::new(&stopping))
-            .await
-            .unwrap();
+            .release_restarts_and_run(Stopping::new(&stopping))
+            .await;
 
         let signalled =
             |engine: &Engine, name: &str| engine.groups[name].services[0].has_stop_deadline();
@@ -15221,10 +15026,8 @@ no_pty = true
             test_group_with_deps("after", &[], &["held"]),
         ]);
         engine.mark_waiting("after");
-        engine.groups.get_mut("held").unwrap().pending_ready = Some(PendingReady {
-            phase: LifecyclePhase::Startup,
-            cascade: false,
-        });
+        engine.groups.get_mut("held").unwrap().pending_ready =
+            Some(PendingReady { cascade: false });
 
         let stopping = names_of(&["r"]);
         engine.settle_groups(Stopping::new(&stopping)).await;
@@ -15331,12 +15134,7 @@ no_pty = true
         let stopping = names_of(&["s"]);
 
         engine
-            .finish_ready(
-                "a",
-                LifecyclePhase::Startup,
-                false,
-                Stopping::new(&stopping),
-            )
+            .finish_ready("a", false, Stopping::new(&stopping))
             .await;
 
         assert_eq!(group_status(&engine, "k"), GroupStatus::Ready);
@@ -15344,9 +15142,11 @@ no_pty = true
     }
 
     #[tokio::test]
-    async fn finish_ready_forwards_the_set_to_the_restart_cascade() {
+    async fn finish_ready_owes_no_restart_to_a_stopping_dependent() {
+        // Only a group without services owes its dependents from here. One with services owes
+        // them at its signal.
         let mut engine = create_test_engine(vec![
-            group_of("a", &[], vec![svc("a", "sleep 30")]),
+            group_of("a", &[], vec![]),
             group_of("s", &["a"], vec![svc("s", "sleep 30")]),
             group_of("k", &["a"], vec![svc("k", "sleep 30")]),
         ]);
@@ -15361,7 +15161,11 @@ no_pty = true
 
         let stopping = names_of(&["s"]);
         engine
-            .finish_ready("a", LifecyclePhase::Runtime, true, Stopping::new(&stopping))
+            .finish_ready("a", true, Stopping::new(&stopping))
+            .await;
+        assert!(engine.groups["s"].restart.owed.is_none());
+        engine
+            .release_restarts_and_run(Stopping::new(&stopping))
             .await;
 
         assert!(engine.groups["k"].services[0].has_stop_deadline());
@@ -15390,10 +15194,7 @@ no_pty = true
     #[tokio::test]
     async fn a_failed_readiness_forwards_the_set_to_the_failure_cascade() {
         let mut engine = engine_with_stopping_waiter(None);
-        engine.groups.get_mut("a").unwrap().pending_ready = Some(PendingReady {
-            phase: LifecyclePhase::Startup,
-            cascade: false,
-        });
+        engine.groups.get_mut("a").unwrap().pending_ready = Some(PendingReady { cascade: false });
 
         let stopping = names_of(&["s"]);
         engine
@@ -15408,10 +15209,7 @@ no_pty = true
     #[tokio::test]
     async fn a_passed_readiness_forwards_the_set_to_finish_ready() {
         let mut engine = engine_with_stopping_waiter(None);
-        engine.groups.get_mut("a").unwrap().pending_ready = Some(PendingReady {
-            phase: LifecyclePhase::Startup,
-            cascade: false,
-        });
+        engine.groups.get_mut("a").unwrap().pending_ready = Some(PendingReady { cascade: false });
 
         let stopping = names_of(&["s"]);
         engine
@@ -15425,10 +15223,7 @@ no_pty = true
     #[tokio::test]
     async fn settling_the_groups_forwards_the_set_to_the_readiness_step() {
         let mut engine = engine_with_stopping_waiter(None);
-        engine.groups.get_mut("a").unwrap().pending_ready = Some(PendingReady {
-            phase: LifecyclePhase::Startup,
-            cascade: false,
-        });
+        engine.groups.get_mut("a").unwrap().pending_ready = Some(PendingReady { cascade: false });
 
         let stopping = names_of(&["s"]);
         engine.settle_groups(Stopping::new(&stopping)).await;
@@ -15443,12 +15238,7 @@ no_pty = true
 
         let mut engine = engine_with_stopping_waiter(None);
         engine
-            .settle_or_hold(
-                "a",
-                LifecyclePhase::Startup,
-                false,
-                Stopping::new(&stopping),
-            )
+            .settle_or_hold("a", false, Stopping::new(&stopping))
             .await;
         assert_eq!(group_status(&engine, "k"), GroupStatus::Ready);
         assert_eq!(group_status(&engine, "s"), GroupStatus::Waiting);
@@ -15462,12 +15252,7 @@ no_pty = true
         failing.mark_waiting("k");
         failing.groups.get_mut("a").unwrap().state.services[0].status = ProcessStatus::Failed;
         failing
-            .settle_or_hold(
-                "a",
-                LifecyclePhase::Startup,
-                false,
-                Stopping::new(&stopping),
-            )
+            .settle_or_hold("a", false, Stopping::new(&stopping))
             .await;
         assert_eq!(group_status(&failing, "k"), GroupStatus::Skipped);
         assert_eq!(group_status(&failing, "s"), GroupStatus::Waiting);
@@ -15532,7 +15317,7 @@ no_pty = true
     }
 
     #[tokio::test]
-    async fn the_restart_cascade_forwards_the_set_down_its_recursion() {
+    async fn a_stopping_group_is_not_owed_the_restart_of_the_one_behind_a_dependent() {
         let mut engine = create_test_engine(vec![
             group_of("a", &[], vec![svc("a", "sleep 30")]),
             group_of("m", &["a"], vec![svc("m", "sleep 30")]),
@@ -15548,11 +15333,12 @@ no_pty = true
         assert!(all_ready);
 
         let stopping = names_of(&["s"]);
+        engine.mark_dependents_owed("a", Stopping::new(&stopping));
         engine
-            .cascade_service_restart("a", Stopping::new(&stopping))
-            .await
-            .unwrap();
+            .release_restarts_and_run(Stopping::new(&stopping))
+            .await;
 
+        assert!(engine.groups["s"].restart.owed.is_none());
         assert!(engine.groups["m"].services[0].has_stop_deadline());
         assert!(!engine.groups["s"].services[0].has_stop_deadline());
 
@@ -15587,7 +15373,9 @@ no_pty = true
         }
         assert!(moved.exists(), "the first service never left its group");
 
-        engine.signal_group_services_no_cascade("g").await;
+        engine
+            .plan_service_action("g", false, &mut StartChain::default())
+            .await;
 
         assert!(
             engine.groups["g"].services[1].has_stop_deadline(),

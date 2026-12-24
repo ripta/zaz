@@ -110,9 +110,10 @@ struct AdvanceContext<'a> {
 /// Whether a group still owes its `Ready` to something that has yet to happen.
 ///
 /// A readiness check in flight holds it. So does a planned start, which includes the respawn a
-/// signal asked for. A crash restart holds only a group's first `Ready`, and only for a service
-/// with a `ready_check`, since one without it counts as ready the instant it spawns. It holds only
-/// while no service has failed, so a crash loop beside a failed sibling cannot hide the failure.
+/// signal asked for. A crash restart holds only a group's first `Ready` and the `Ready` of a
+/// restart still in progress, and only for a service with a `ready_check`, since one without it
+/// counts as ready the instant it spawns. It holds only while no service has failed, so a crash
+/// loop beside a failed sibling cannot hide the failure.
 pub(super) fn group_holds(group: &ManagedGroup) -> bool {
     if group.services.iter().any(|s| s.awaiting_readiness()) {
         return true;
@@ -124,6 +125,13 @@ pub(super) fn group_holds(group: &ManagedGroup) -> bool {
         return true;
     }
 
+    let settling = !group.reached_ready || group.pending_ready.is_some();
+
+    settling && checked_crash_pending(group)
+}
+
+/// Whether a service with a `ready_check` waits out a crash restart, with no service failed.
+pub(super) fn checked_crash_pending(group: &ManagedGroup) -> bool {
     let failed = group
         .state
         .services
@@ -137,7 +145,7 @@ pub(super) fn group_holds(group: &ManagedGroup) -> bool {
             && group.services[idx].ready_check_template().is_some()
     });
 
-    checked_crash && !group.reached_ready && !failed
+    checked_crash && !failed
 }
 
 /// Whether a group was released to start and has begun nothing.
@@ -440,7 +448,7 @@ fn spawn_start(
 
             // A group whose services are still proving themselves has not finished starting. One
             // that already reached `Ready` keeps it, as it does through a backoff.
-            if awaiting && !group.reached_ready {
+            if awaiting && !group.reached_ready && !restarts::keeps_failed(group) {
                 group.state.status = GroupStatus::Running;
             }
         }
@@ -656,7 +664,10 @@ impl Engine {
             }
         }
 
+        let spawned: Vec<String> = fx.outputs.iter().map(|out| out.process.clone()).collect();
+
         self.apply_start_effects(fx);
+        self.settle_owed_restart_on_spawn(group_name, &spawned);
 
         moved
     }
@@ -953,6 +964,11 @@ impl Engine {
             group.left_to_batch = false;
         }
 
+        // Every service of the group is now signalled or has a start planned.
+        if self.dependencies_ready(group_name) {
+            self.settle_owed_restart(group_name);
+        }
+
         self.advance_group(group_name, now);
         self.report_waits();
         self.update_state();
@@ -1040,7 +1056,7 @@ impl Engine {
     /// service that failed to start, and frees the starts chained behind one stuck on a hung
     /// cleanup hook. A group that has not started its services yet is left alone, so a group
     /// still waiting on its dependencies keeps its gate.
-    pub(super) async fn restart_service(&mut self, group_name: &str, idx: usize) {
+    pub(super) async fn restart_service(&mut self, group_name: &str, idx: usize, cascade: bool) {
         let now = Instant::now();
 
         self.observe_exit(group_name, idx, now);
@@ -1056,6 +1072,9 @@ impl Engine {
 
             if !signalled {
                 let plan = self.fresh_start_id();
+
+                // Recorded ahead of the signal, so a call cut short loses neither.
+                self.follow_direct_restart(group_name, cascade);
                 self.signal_for_restart(group_name, idx, plan).await;
             }
 
@@ -1071,6 +1090,7 @@ impl Engine {
         }
 
         let plan = self.fresh_start_id();
+        self.follow_direct_restart(group_name, cascade);
         self.install_start(group_name, idx, plan, None, now);
         self.advance_group(group_name, now);
         self.report_waits();
@@ -1165,23 +1185,27 @@ impl Engine {
     /// Finish a group's `Ready` transition, or hold it for what is still pending.
     ///
     /// A group that holds records the transition and reads `Running`. The tick that sees the hold
-    /// end settles it, with the phase and cascade recorded here. A group that does not hold fails
-    /// when a service could not start, and reaches `Ready` otherwise.
+    /// end settles it, with the cascade recorded here. A group that does not hold fails when a
+    /// service could not start, and reaches `Ready` otherwise. A restart the group still owes
+    /// holds it too, since what has booted is about to be replaced. So does a task still running
+    /// or queued, since the run has no result yet.
     pub(super) async fn settle_or_hold(
         &mut self,
         group_name: &str,
-        phase: LifecyclePhase,
         cascade: bool,
         stopping: Stopping<'_>,
     ) {
+        let on_its_way = self.restart_on_its_way(group_name);
+        let unfinished = self.has_unfinished_tasks(group_name);
+
         let Some(group) = self.groups.get_mut(group_name) else {
             return;
         };
 
-        if group_holds(group) {
-            group.pending_ready = Some(PendingReady { phase, cascade });
+        if on_its_way || unfinished || group_holds(group) {
+            group.pending_ready = Some(PendingReady { cascade });
 
-            if group.state.status != GroupStatus::Ready {
+            if group.state.status != GroupStatus::Ready && !restarts::keeps_failed(group) {
                 group.state.status = GroupStatus::Running;
             }
 
@@ -1195,14 +1219,13 @@ impl Engine {
             .any(|s| s.status == ProcessStatus::Failed);
 
         if failed {
-            group.pending_ready = Some(PendingReady { phase, cascade });
+            group.pending_ready = Some(PendingReady { cascade });
             self.settle_group_readiness(group_name, false, stopping)
                 .await;
 
             return;
         }
 
-        self.finish_ready(group_name, phase, cascade, stopping)
-            .await;
+        self.finish_ready(group_name, cascade, stopping).await;
     }
 }
