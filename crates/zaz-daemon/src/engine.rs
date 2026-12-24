@@ -1461,6 +1461,14 @@ struct ManagedGroup {
     /// has at most one.
     pending_starts: Vec<Option<PendingStart>>,
 
+    /// Which services, by index, failed the boot that failed the group.
+    ///
+    /// Only the cascade of a failed boot sets it. A new start of the service clears its entry, and
+    /// a new run of the group, a `Ready`, a skip, or a wait clears them all. A run of a single task
+    /// replaces no boot, so it leaves them. A service that reads `Failed` alone says nothing, since
+    /// a respawn can time out under a group that stays `Ready`.
+    failed_boot: Vec<bool>,
+
     /// Which build of the group this is. A run records the generation it spawned under, and a
     /// finish from an older generation than the group's current one is a carried result.
     ///
@@ -1505,6 +1513,11 @@ struct ManagedGroup {
 }
 
 impl ManagedGroup {
+    /// Forget a failed boot that the group's next result replaces.
+    fn clear_failed_boot(&mut self) {
+        self.failed_boot.fill(false);
+    }
+
     /// How the group reads to the groups that depend on it.
     ///
     /// A group an apply is stopping is not ready, and not failed either, so a dependent neither
@@ -2666,6 +2679,7 @@ impl Engine {
                 return;
             };
             group.state.status = GroupStatus::Running;
+            group.clear_failed_boot();
             group.queued_start = None;
             group.waiting_trigger = None;
             group.left_to_batch = false;
@@ -4567,6 +4581,7 @@ impl Engine {
 
         if let Some(group) = self.groups.get_mut(group_name) {
             group.state.status = GroupStatus::Waiting;
+            group.clear_failed_boot();
             group.queued_start = None;
             group.waiting_trigger = None;
             group.left_to_batch = false;
@@ -4596,6 +4611,7 @@ impl Engine {
     fn mark_ready(&mut self, group_name: &str) {
         if let Some(group) = self.groups.get_mut(group_name) {
             group.state.status = GroupStatus::Ready;
+            group.clear_failed_boot();
             group.reached_ready = true;
             group.pending_ready = None;
             group.queued_start = None;
@@ -4614,6 +4630,9 @@ impl Engine {
 
         if let Some(group) = self.groups.get_mut(group_name) {
             group.state.status = status;
+            if status == GroupStatus::Skipped {
+                group.clear_failed_boot();
+            }
             group.reached_ready = false;
             group.pending_ready = None;
             group.queued_start = None;
@@ -4630,6 +4649,7 @@ impl Engine {
 
         for group in self.groups.values_mut() {
             group.state.status = GroupStatus::Pending;
+            group.clear_failed_boot();
             group.reached_ready = false;
             group.pending_ready = None;
             group.queued_start = None;
@@ -4989,6 +5009,11 @@ impl Engine {
     fn cascade_failure(&mut self, group_name: &str, failure: Failure, stopping: Stopping<'_>) {
         self.mark_blocked(group_name, GroupStatus::Failed);
 
+        // Recorded ahead of the walks below, which read it.
+        if failure == Failure::Boot {
+            self.record_failed_boot(group_name);
+        }
+
         if !self.failure_stands(group_name, failure) {
             self.skip_waiting_dependents(group_name, stopping);
             return;
@@ -5007,6 +5032,18 @@ impl Engine {
             },
             stopping,
         );
+    }
+
+    /// Note which services failed the boot that just failed the group.
+    fn record_failed_boot(&mut self, group_name: &str) {
+        if let Some(group) = self.groups.get_mut(group_name) {
+            group.failed_boot = group
+                .state
+                .services
+                .iter()
+                .map(|service| service.status == ProcessStatus::Failed)
+                .collect();
+        }
     }
 
     /// Skip every waiting group that a blocked group leaves with nothing to wait for.
@@ -5184,6 +5221,7 @@ fn build_managed_group(
         state: build_group_state(group),
         services_started: false,
         pending_starts: vec![None; service_count],
+        failed_boot: vec![false; service_count],
         generation: 0,
         pending_ready: None,
         reached_ready: false,

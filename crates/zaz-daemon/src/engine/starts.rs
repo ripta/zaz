@@ -187,6 +187,8 @@ pub(super) fn record_exit(
     process.duration_ms = Some(exit.duration.as_millis() as u64);
     process.last_finish_carried = false;
 
+    group.failed_boot[idx] = false;
+
     let (id, plan, cause) = match group.pending_starts[idx].take() {
         Some(old) => (old.id, old.plan, old.cause),
         None => {
@@ -855,6 +857,7 @@ impl Engine {
             phase,
             told: None,
         });
+        group.failed_boot[idx] = false;
 
         let process = &mut group.state.services[idx];
         process.pid = None;
@@ -1047,6 +1050,7 @@ impl Engine {
             phase: StartPhase::Exiting,
             told: None,
         });
+        group.failed_boot[idx] = false;
     }
 
     /// Restart one service on request.
