@@ -664,10 +664,10 @@ It goes out once no task of the group runs and the hold has ended. After a
 failed run the service logs
 `the task run failed; the restart for 'db' still goes out`, naming the
 dependency. The restart goes out once that dependency is `Ready`. A run for
-such a restart can also pass after the dependency has stopped being ready. The
-run may have taken the place of a save's restart. That restart is then owed
-again, and the log says
-`the task run restarts nothing yet; the held restart still goes out`.
+such a restart may take the place of a save's restart. When it passes, the
+save's restart is owed again, and a dependency that fails later does not drop
+it. When the dependency has already stopped being ready as the run ends, the log
+says `the task run restarts nothing yet; the held restart still goes out`.
 
 An exit or a restart by name does not settle a dependency's restart while that
 dependency is restarting or has failed. A process that exits with only a

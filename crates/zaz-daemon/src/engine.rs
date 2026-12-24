@@ -1399,7 +1399,8 @@ struct OwedAction {
     /// The services still to signal for a restart.
     signals: Vec<usize>,
 
-    /// Only a restart a dependency caused asked for this action. No change of the group's own did.
+    /// The dependency whose restart alone asked for this action. It is unset when a change of the
+    /// group's own asked for it.
     for_owed: Option<String>,
 }
 

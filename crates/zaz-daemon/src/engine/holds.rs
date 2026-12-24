@@ -8,7 +8,8 @@
 //! A record lasts past the signal, until a spawn answers it. A release records its work
 //! as an owed service action before anything awaits.
 //!
-//! The same per-service record carries the one mark that no engine decision reads, for status.
+//! The same per-service record carries two marks that no engine decision reads. One is for status,
+//! and one is for the log.
 
 use super::*;
 
@@ -31,6 +32,10 @@ pub(super) struct Hold {
     /// A task run that is in progress took the place of a restart this hold withheld. A spawn of
     /// the service ends it.
     pub(super) replaced: bool,
+
+    /// A passing run gave `save` back, and no plan has met it since. That plan logs as if no save
+    /// were owed.
+    pub(super) restored: bool,
 
     /// A plan settled a dependency's restart, and this service has yet to spawn for it. Only status
     /// reads it, since the group owes nothing by then, whether or not the service holds.
@@ -275,7 +280,7 @@ impl Engine {
     }
 
     /// Drop, for a task run that begins, each held restart that no dependency caused. The run
-    /// takes its place, and asks for a restart of its own when it passes.
+    /// takes its place, and gives it back when it passes.
     pub(super) fn take_held_places(&mut self, group_name: &str) {
         let Some(group) = self.groups.get_mut(group_name) else {
             return;
@@ -288,6 +293,7 @@ impl Engine {
             if hold.save && group.pending_starts[idx].is_none() {
                 hold.save = false;
                 hold.replaced = true;
+                hold.restored = false;
                 taken.push(idx);
             }
         }
@@ -306,8 +312,10 @@ impl Engine {
     /// No run has the place of a held restart any more. After a failure the services keep the code
     /// they have, and a restart that a dependency caused is still owed.
     ///
-    /// A run for a dependency's restart sends no signal when that dependency is no longer ready. A
-    /// held restart whose place it took is then owed again, since it waits for no dependency.
+    /// After a pass, a held restart whose place a run took is owed again until the service spawns.
+    /// The run may have been for a dependency's restart. That restart waits for the dependency,
+    /// which can fail at any time before the signal. A save's restart does not wait for it, so it
+    /// needs a record of its own.
     pub(super) fn end_runs(&mut self, group_name: &str) {
         if self.has_unfinished_tasks(group_name) {
             return;
@@ -330,13 +338,18 @@ impl Engine {
             let replaced = std::mem::take(&mut hold.replaced);
 
             if !failed {
-                if replaced && unsent {
+                if replaced {
+                    // A run that sends no signal says so here, and nothing is left unsaid.
+                    hold.restored = !unsent && !hold.save;
                     hold.save = true;
-                    lines.push((
-                        idx,
-                        "the task run restarts nothing yet; the held restart still goes out"
-                            .to_string(),
-                    ));
+
+                    if unsent {
+                        lines.push((
+                            idx,
+                            "the task run restarts nothing yet; the held restart still goes out"
+                                .to_string(),
+                        ));
+                    }
                 }
 
                 continue;
@@ -976,13 +989,22 @@ mod tests {
     #[tokio::test]
     async fn only_the_service_that_holds_is_kept_back_from_a_passing_run() {
         let dir = TempDir::new().unwrap();
-        let [gate, go, fail, trace] = ["gate", "go", "fail", "trace"].map(|n| dir.path().join(n));
+        let [gate, go, once, fail, trace] =
+            ["gate", "go", "once", "fail", "trace"].map(|n| dir.path().join(n));
         touch(&go);
+
+        // `once` lets a single run through, so the rerun behind it stays in progress.
+        let build = format!(
+            "test -f '{}' || {{ {}; }}; rm -f '{}'",
+            once.display(),
+            held_open(&trace, &go, &fail),
+            once.display()
+        );
         let mut group = held_group("a", &[], &gate);
         group
             .services
             .push(super::super::tests::svc("plain", "sleep 30"));
-        group.tasks = vec![TaskCommand::new("build", held_open(&trace, &go, &fail))];
+        group.tasks = vec![TaskCommand::new("build", build)];
         let mut engine = create_test_engine(vec![group]);
         spawned(&mut engine, &["a"]).await;
 
@@ -1008,15 +1030,19 @@ mod tests {
         until_respawned(&mut engine, "a", held).await;
         settle(&mut engine, &["a"]).await;
 
-        // Up now, it is signalled by a passing run with a rerun queued behind it.
+        // Up now, it is restarted by a passing run with a rerun behind it, and by the rerun.
         let up = pid(&engine, "a");
         remove(&go);
+        touch(&once);
         save(&mut engine, "x.a").await;
         save(&mut engine, "x.a").await;
+        let second = until_respawned(&mut engine, "a", up).await;
+        until_status(&mut engine, "a", ProcessStatus::Running).await;
+        assert!(engine.running_tasks.contains("a:build"));
+
         touch(&go);
-        let first = pump_until(&mut engine, |e| signalled(e, "a") || pid(e, "a") != up).await;
-        assert!(first);
         assert!(engine.wait_for_tasks().await);
+        until_respawned(&mut engine, "a", second).await;
         settle(&mut engine, &["a"]).await;
 
         engine.shutdown().await.unwrap();
@@ -1269,6 +1295,118 @@ mod tests {
                 assert!(engine.groups["c"].restart.owed.is_some(), "{how:?}");
                 assert!(!engine.groups["c"].holds[0].replaced, "{how:?}");
             }
+
+            engine.shutdown().await.unwrap();
+        }
+    }
+
+    /// A save held before a dependency's run takes its place still goes out when that run passes
+    /// and the dependency fails afterwards. One restart follows whether the dependency fails or
+    /// stays ready. Catches a save that only the dependency's record remembers, and a second signal
+    /// for the two records.
+    #[tokio::test]
+    async fn a_held_save_outlives_a_dependency_that_fails_after_its_run() {
+        for fails in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let [a_gate, c_gate, go, fail, trace] =
+                ["a", "c", "go", "fail", "trace"].map(|n| dir.path().join(n));
+            touch(&a_gate);
+            touch(&go);
+            let mut c = held_group("c", &["a"], &c_gate);
+            c.services =
+                vec![gated_for("c", &c_gate, 300_000).with_restart_hold(RestartHold::UntilReady)];
+            c.tasks = vec![TaskCommand::new("build", held_open(&trace, &go, &fail))];
+            let mut engine = create_test_engine(vec![gated_group("a", &[], &a_gate), c]);
+            spawned(&mut engine, &["a", "c"]).await;
+
+            let old = pid(&engine, "c");
+            save(&mut engine, "x.c").await;
+            assert!(engine.wait_for_tasks().await);
+            tick(&mut engine, 3).await;
+            assert_untouched(&engine, "c", old);
+
+            // The run for the dependency's restart takes the held restart's place, and passes.
+            remove(&a_gate);
+            save(&mut engine, "x.a").await;
+            touch(&a_gate);
+            let held =
+                pump_until(&mut engine, |e| e.groups["c"].holds[0].dependency.is_some()).await;
+            assert!(held, "fails={fails}");
+            assert_untouched(&engine, "c", old);
+            assert_eq!(logged(&mut engine, "c", "restart held until ready"), 2);
+
+            if fails {
+                remove(&a_gate);
+                save(&mut engine, "x.a").await;
+                expire(&mut engine, "a").await;
+            }
+            touch(&c_gate);
+
+            let respawns = count_respawns(&mut engine, "c", old, |e| {
+                pid(e, "c").is_some()
+                    && pid(e, "c") != old
+                    && status(e, "c") == ProcessStatus::Running
+            })
+            .await;
+            assert_eq!(respawns, 1, "fails={fails}");
+            assert_eq!(
+                engine.groups["c"].restart.owed.is_some(),
+                fails,
+                "fails={fails}"
+            );
+
+            engine.shutdown().await.unwrap();
+        }
+    }
+
+    /// A restart held again after a newer run says so again, and a run that passes once the service
+    /// is up restarts it without saying a restart was held. Catches a record restored at the end of
+    /// a run that changes what the log says.
+    #[tokio::test]
+    async fn a_newer_run_leaves_the_lines_of_a_hold_as_they_were() {
+        for up in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let [gate, go, fail, trace] =
+                ["gate", "go", "fail", "trace"].map(|n| dir.path().join(n));
+            touch(&go);
+            let mut group = held_group("a", &[], &gate);
+            group.tasks = vec![TaskCommand::new("build", held_open(&trace, &go, &fail))];
+            let mut engine = create_test_engine(vec![group]);
+            spawned(&mut engine, &["a"]).await;
+
+            let old = pid(&engine, "a");
+            save(&mut engine, "x.a").await;
+            assert!(engine.wait_for_tasks().await);
+            tick(&mut engine, 3).await;
+
+            remove(&go);
+            save(&mut engine, "x.a").await;
+            until_running(&mut engine, "a:build").await;
+            if up {
+                touch(&gate);
+                until_status(&mut engine, "a", ProcessStatus::Running).await;
+            }
+            touch(&go);
+            assert!(engine.wait_for_tasks().await);
+
+            let (held, sent) = if up { (1, 0) } else { (2, 1) };
+            if !up {
+                tick(&mut engine, 3).await;
+                assert_untouched(&engine, "a", old);
+                touch(&gate);
+            }
+            until_respawned(&mut engine, "a", old).await;
+
+            assert_eq!(
+                logged(&mut engine, "a", "restart held until ready"),
+                held,
+                "up={up}"
+            );
+            assert_eq!(
+                logged(&mut engine, "a", "sending the held restart"),
+                sent,
+                "up={up}"
+            );
 
             engine.shutdown().await.unwrap();
         }

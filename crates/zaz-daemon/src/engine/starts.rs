@@ -476,6 +476,7 @@ fn spawn_start(
             hold.save = false;
             hold.since = None;
             hold.replaced = false;
+            hold.restored = false;
             hold.on_its_way = false;
 
             let process = &mut group.state.services[idx];
@@ -1175,11 +1176,16 @@ impl Engine {
                 group.holds[idx].replaced = false;
             }
 
+            // A save that a passing run gave back has no line yet, so the lines below leave it out.
+            let restored = std::mem::take(&mut group.holds[idx].restored);
+            let hold = &group.holds[idx];
+            let was_owed = hold.dependency.is_some() || hold.save && !restored;
+
             if skips || !holds::holds_restart(group, idx, now) {
                 // One signalled already has nothing left to send.
                 let unsent = group.pending_starts[idx].is_none();
 
-                if group.holds[idx].is_owed() && unsent && group.services[idx].is_running() {
+                if was_owed && unsent && group.services[idx].is_running() {
                     let why = if skips {
                         "the restart you asked for replaces it".to_string()
                     } else {
@@ -1195,7 +1201,6 @@ impl Engine {
 
             let line = holds::held_line(group.services[idx].restart_hold());
             let hold = &mut group.holds[idx];
-            let was_owed = hold.is_owed();
 
             hold.since.get_or_insert(now);
             hold.cascade |= cascade;
