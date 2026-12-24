@@ -787,7 +787,9 @@ Validation error codes (from `crates/zaz-config/src/error.rs`):
 | `undefined_variable` | A task or service command field uses a name that `[variables]` lacks. |
 | `conflicting_stop_mechanism` | Service sets both `signal` and `stop_command`. |
 | `kill_timeout_without_command` | Service sets `kill_timeout` without a `kill_command`. |
-| `ready_tuning_without_check` | Service sets `ready_poll_interval` or `ready_timeout` without a `ready_check`. |
+| `ready_tuning_without_check` | Service sets `ready_poll_interval`, `ready_timeout`, or a `restart_hold` other than `"off"` without a `ready_check`. |
+| `zero_restart_hold` | Service sets a `restart_hold` of zero. |
+| `invalid_restart_hold` | Service sets a `restart_hold` that is not `"off"`, `"until_ready"`, or a duration. |
 | `zero_ready_poll_interval` | Service sets a `ready_poll_interval` of zero. |
 | `env_command_timeout_without_command` | `env_command_timeout` is set and no `env_command` exists. |
 | `env_watch_without_command` | `env_watch` at a level with no `env_command`. |

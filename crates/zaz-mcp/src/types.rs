@@ -530,6 +530,8 @@ pub struct ConfigService {
     pub kill_timeout_ms: Option<u64>,
     pub ready_poll_interval_ms: Option<u64>,
     pub ready_timeout_ms: Option<u64>,
+    /// `off`, `until_ready`, or a duration such as `5s`.
+    pub restart_hold: String,
     pub env_file: Option<String>,
     pub env_command: Option<String>,
     /// Literal paths whose changes re-run the `env_command`, as written.
@@ -973,6 +975,7 @@ impl From<&ServiceCommand> for ConfigService {
             kill_timeout_ms: d.kill_timeout_ms(),
             ready_poll_interval_ms: d.ready_poll_interval_ms(),
             ready_timeout_ms: d.ready_timeout_ms(),
+            restart_hold: d.restart_hold().to_string(),
             env: d.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         }
     }
@@ -1012,6 +1015,27 @@ mod tests {
     use zaz_daemon::MemberError;
 
     const NOW: EpochMillis = EpochMillis::from_millis(1_700_000_005_000);
+
+    #[test]
+    fn config_service_reports_the_restart_hold_in_each_form() {
+        use zaz_config::RestartHold;
+
+        let service = || ServiceCommand::new("web", "./web");
+        let after = RestartHold::AtMost(std::time::Duration::from_secs(90));
+        let cases = [
+            (service(), "off"),
+            (service().with_restart_hold(RestartHold::Off), "off"),
+            (
+                service().with_restart_hold(RestartHold::UntilReady),
+                "until_ready",
+            ),
+            (service().with_restart_hold(after), "1m 30s"),
+        ];
+
+        for (service, expected) in cases {
+            assert_eq!(ConfigService::from(&service).restart_hold, expected);
+        }
+    }
 
     fn sample_state() -> DaemonState {
         let mut groups = IndexMap::new();

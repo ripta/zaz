@@ -19,7 +19,8 @@ pub use env_file::{
 };
 pub use error::{ConfigError, Span, ValidationError, ValidationErrorKind, ValidationErrors};
 pub use schema::{
-    Config, Group, HumanDuration, LogFormat, ServiceCommand, Settings, Signal, Silence, TaskCommand,
+    Config, Group, HumanDuration, LogFormat, RestartHold, ServiceCommand, Settings, Signal,
+    Silence, TaskCommand,
 };
 pub use toml_spanned::SpanInfo;
 pub use user::{
@@ -839,6 +840,7 @@ stop_timeout = "30s"
 kill_timeout = "20s"
 ready_poll_interval = "250ms"
 ready_timeout = "1m"
+restart_hold = "until_ready"
 "#;
         let config = parse_toml(toml).unwrap();
         let reserialized = toml::to_string(&config).unwrap();
@@ -1136,6 +1138,164 @@ env_file = "service.env"
 
             let hint = errors.iter().next().unwrap().hint.clone();
             assert_eq!(hint.as_deref(), Some("did you mean 'env_file'?"), "{toml}");
+        }
+    }
+
+    /// Load one service through the file entry point, which validates. `hold` and `check` are raw
+    /// literals that TOML and JSON spell the same way.
+    fn load_hold(
+        format: &str,
+        check: bool,
+        hold: Option<&str>,
+    ) -> Result<ServiceCommand, ConfigError> {
+        let contents = if format == "toml" {
+            let mut service = String::from("name = \"web\"\ncommand = \"./web\"\n");
+            if check {
+                service.push_str("ready_check = \"./healthz\"\n");
+            }
+            if let Some(hold) = hold {
+                service.push_str(&format!("restart_hold = {hold}\n"));
+            }
+            format!(
+                "[[group]]\nname = \"api\"\npatterns = [\"*.rs\"]\n\n[[group.service]]\n{service}"
+            )
+        } else {
+            let mut service = String::from(r#""name": "web", "command": "./web""#);
+            if check {
+                service.push_str(r#", "ready_check": "./healthz""#);
+            }
+            if let Some(hold) = hold {
+                service.push_str(&format!(r#", "restart_hold": {hold}"#));
+            }
+            format!(
+                r#"{{"groups": [{{"name": "api", "patterns": ["*.rs"], "services": [{{{service}}}]}}]}}"#
+            )
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(format!("zaz.{format}"));
+        std::fs::write(&path, contents).unwrap();
+
+        load(&path).map(|mut config| config.groups.remove(0).services.remove(0))
+    }
+
+    #[test]
+    fn test_restart_hold_loads_in_each_form() {
+        let five_seconds = RestartHold::AtMost(std::time::Duration::from_secs(5));
+        let cases = [
+            (None, RestartHold::Off),
+            (Some(r#""off""#), RestartHold::Off),
+            (Some(r#""until_ready""#), RestartHold::UntilReady),
+            (Some(r#""5s""#), five_seconds.clone()),
+            (Some("5000"), five_seconds),
+        ];
+
+        for format in ["toml", "json"] {
+            for (literal, expected) in &cases {
+                let service = load_hold(format, true, *literal).unwrap();
+                assert_eq!(service.restart_hold(), expected, "{format} {literal:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_restart_hold_off_and_unset_need_no_ready_check() {
+        for format in ["toml", "json"] {
+            for literal in [None, Some(r#""off""#)] {
+                let service = load_hold(format, false, literal).unwrap();
+                assert_eq!(*service.restart_hold(), RestartHold::Off);
+            }
+        }
+    }
+
+    /// Each rejected value must report one error that names the group, the service, and the fix.
+    ///
+    /// The zero and unreadable ones report the same with no `ready_check`, so that a mistyped
+    /// `"off"` is not answered with a request for one.
+    #[test]
+    fn test_restart_hold_rejects_bad_values_and_a_hold_without_a_check() {
+        let without_check = (
+            "ready_tuning_without_check",
+            "group 'api': service 'web' sets restart_hold without a ready_check",
+            "add one or remove the field",
+        );
+        let zero = (
+            "zero_restart_hold",
+            "group 'api': service 'web' has a zero restart_hold",
+            r#"use "off" to restart at once"#,
+        );
+        let invalid = |value: &str| {
+            (
+                "invalid_restart_hold",
+                format!("group 'api': service 'web' has an invalid restart_hold '{value}'"),
+                r#"use "off", "until_ready", or a duration such as "5s""#,
+            )
+        };
+
+        let mut cases = vec![
+            (false, r#""until_ready""#, owned(without_check)),
+            (false, r#""5s""#, owned(without_check)),
+            (false, "5000", owned(without_check)),
+        ];
+        for check in [true, false] {
+            cases.push((check, r#""0s""#, owned(zero)));
+            cases.push((check, "0", owned(zero)));
+            cases.push((check, r#""auto""#, invalid("auto")));
+            cases.push((check, r#""Off""#, invalid("Off")));
+            cases.push((check, "-5", invalid("-5")));
+            cases.push((check, "1.0", invalid("1.0")));
+            cases.push((check, "true", invalid("true")));
+        }
+
+        for format in ["toml", "json"] {
+            for (check, literal, (code, message, hint)) in &cases {
+                let context = format!("{format} {literal} check={check}");
+                let err = load_hold(format, *check, Some(literal)).unwrap_err();
+                let ConfigError::Validation(errors) = err else {
+                    panic!("{context}: {err}");
+                };
+
+                assert_eq!(errors.len(), 1, "{context}: {errors}");
+                let error = errors.iter().next().unwrap();
+                assert_eq!(error.code(), *code, "{context}");
+                assert_eq!(error.kind.to_string(), *message, "{context}");
+                assert!(
+                    error.to_string().contains("hint: ") && error.to_string().contains(hint),
+                    "{context}: {error}"
+                );
+            }
+        }
+    }
+
+    fn owned(
+        (code, message, hint): (&'static str, &str, &'static str),
+    ) -> (&'static str, String, &'static str) {
+        (code, message.to_string(), hint)
+    }
+
+    /// A rebuilt or re-reported config must read back as it was.
+    ///
+    /// That includes the values validation rejects.
+    #[test]
+    fn test_restart_hold_round_trips_through_serialization() {
+        for literal in [
+            r#""off""#,
+            r#""until_ready""#,
+            r#""1m30s""#,
+            r#""0s""#,
+            r#""auto""#,
+        ] {
+            let toml = format!(
+                "[[group]]\nname = \"api\"\n\n[[group.service]]\ncommand = \"./web\"\n\
+                 restart_hold = {literal}\n"
+            );
+            let config = parse_toml(&toml).unwrap();
+
+            let from_toml = parse_toml(&toml::to_string(&config).unwrap()).unwrap();
+            let from_json = parse_json(&serde_json::to_string(&config).unwrap()).unwrap();
+
+            assert_eq!(config, from_toml, "{literal}");
+            assert_eq!(config, from_json, "{literal}");
         }
     }
 }
