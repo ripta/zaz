@@ -363,6 +363,9 @@ pub struct ProcessInfo {
     pub kind: ProcessKind,
     pub duration_ms: Option<u64>,
     pub pid: Option<u32>,
+
+    /// What the restart the process is owed waits for.
+    pub restart_owed: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -400,6 +403,7 @@ impl MultiPaneStyle {
                     kind: ProcessKind::Task,
                     duration_ms: task.duration_ms,
                     pid: None,
+                    restart_owed: task.restart_owed.clone(),
                 });
             }
             for service in &group.services {
@@ -417,6 +421,7 @@ impl MultiPaneStyle {
                     kind: ProcessKind::Daemon,
                     duration_ms: None,
                     pid: service.pid,
+                    restart_owed: service.restart_owed.clone(),
                 });
             }
         }
@@ -724,9 +729,16 @@ impl MultiPaneStyle {
             " (empty)".to_string()
         };
 
+        // Right after the name, since a title is clipped at its end.
+        let owed = process
+            .restart_owed
+            .as_deref()
+            .map(|wait| format!(" restart owed: {wait}"))
+            .unwrap_or_default();
+
         let title = format!(
-            " [{}] {}{} {}{}",
-            status_icon, process.name, focus_indicator, info, line_range
+            " [{}] {}{}{} {}{}",
+            status_icon, process.name, focus_indicator, owed, info, line_range
         )
         .trim_end()
         .to_string()
@@ -937,6 +949,7 @@ fn task_info(status: ProcessStatus, duration_ms: Option<u64>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::testing::{owing, screen};
     use super::*;
 
     #[test]
@@ -946,6 +959,24 @@ mod tests {
         assert_eq!(task_info(ProcessStatus::Pending, Some(1234)), "");
         assert_eq!(task_info(ProcessStatus::Running, Some(1234)), "");
         assert_eq!(task_info(ProcessStatus::Ready, None), "");
+    }
+
+    /// A pane title is clipped at its end, so an owed restart follows the name.
+    #[test]
+    fn a_pane_title_says_an_owed_restart_right_after_the_name() {
+        let mut app = owing("waits for 'a'");
+        app.panes_per_page = 2;
+
+        let drawn = screen(&MultiPaneStyle, &mut app);
+
+        assert!(
+            drawn.contains("seed* restart owed: waits for 'a'  (empty)"),
+            "{drawn}"
+        );
+        assert!(
+            drawn.contains("db restart owed: waits for 'a' (pid 99) (empty)"),
+            "{drawn}"
+        );
     }
 
     #[test]

@@ -226,6 +226,14 @@ pub struct ProcessState {
     /// definition. The marker clears when a run that started after the rebuild finishes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub last_finish_carried: bool,
+
+    /// Set while the process is owed a restart, and says what the restart waits for.
+    ///
+    /// The text is for a reader, so no client branches on it. A service carries it until its
+    /// respawn. In a group without services, each task the restart will run carries it. A state
+    /// from a daemon that predates the field reads as owing no restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_owed: Option<String>,
 }
 
 /// Process status.
@@ -362,6 +370,30 @@ mod tests {
         assert!(!json.contains("last_started_at"), "{json}");
         assert!(!json.contains("last_finished_at"), "{json}");
         assert!(!json.contains("last_finish_carried"), "{json}");
+    }
+
+    #[test]
+    fn an_owed_restart_crosses_the_wire_both_ways_between_versions() {
+        let older =
+            r#"{"name":"web","status":"starting","pid":7,"exit_code":null,"duration_ms":null}"#;
+        let process: ProcessState = serde_json::from_str(older).unwrap();
+        assert_eq!(process.restart_owed, None);
+
+        let json = serde_json::to_string(&ProcessState::default()).unwrap();
+        assert!(!json.contains("restart_owed"), "{json}");
+
+        let owed = ProcessState {
+            restart_owed: Some("waits for 'db'".to_string()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&owed).unwrap();
+        let back: ProcessState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.restart_owed, owed.restart_owed);
+
+        // An older client has to skip a key it does not know, so a process must not deny one.
+        let newer = json.replacen('{', r#"{"a_later_field":true,"#, 1);
+        let read: ProcessState = serde_json::from_str(&newer).unwrap();
+        assert_eq!(read.restart_owed, owed.restart_owed);
     }
 
     #[test]

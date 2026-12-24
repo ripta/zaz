@@ -188,43 +188,13 @@ impl StyleRenderer for FullStyle {
     }
 
     fn get_selected_process(&self, app: &App) -> Option<SelectedProcess> {
-        let mut idx = 0;
-        for group in app.state.groups.values() {
-            // Check if group header is selected
-            if app.selected_item == idx {
-                return Some(SelectedProcess {
-                    group: group.name.clone(),
-                    process: group.name.clone(),
-                    is_group: true,
-                });
-            }
-            idx += 1;
+        let (group, process) = selected_row(app)?;
 
-            // Check tasks
-            for task in &group.tasks {
-                if app.selected_item == idx {
-                    return Some(SelectedProcess {
-                        group: group.name.clone(),
-                        process: task.name.clone(),
-                        is_group: false,
-                    });
-                }
-                idx += 1;
-            }
-
-            // Check services
-            for service in &group.services {
-                if app.selected_item == idx {
-                    return Some(SelectedProcess {
-                        group: group.name.clone(),
-                        process: service.name.clone(),
-                        is_group: false,
-                    });
-                }
-                idx += 1;
-            }
-        }
-        None
+        Some(SelectedProcess {
+            group: group.name.clone(),
+            process: process.map_or(&group.name, |p| &p.name).clone(),
+            is_group: process.is_none(),
+        })
     }
 
     fn on_activate(&self, app: &mut App) {
@@ -248,13 +218,13 @@ impl FullStyle {
 
             // Task/daemon lines: "   ├─ [✓] name (suffix)"
             for task in &group.tasks {
-                let suffix_len = task_suffix(task).chars().count();
+                let suffix_len = task_suffix(task).chars().count() + owed_mark(task).len();
                 let task_width = 10 + task.name.len() + suffix_len;
                 max_width = max_width.max(task_width);
             }
 
             for service in &group.services {
-                let suffix_len = service_suffix(service).chars().count();
+                let suffix_len = service_suffix(service).chars().count() + owed_mark(service).len();
                 let service_width = 10 + service.name.len() + suffix_len;
                 max_width = max_width.max(service_width);
             }
@@ -420,6 +390,7 @@ impl FullStyle {
                     Span::styled(format!("[{}] ", task_icon), Style::default().fg(task_color)),
                     Span::styled(&task.name, name_style),
                     Span::styled(suffix, Style::default().fg(Color::DarkGray)),
+                    Span::styled(owed_mark(task), Style::default().fg(Color::Yellow)),
                 ])));
             }
 
@@ -475,6 +446,7 @@ impl FullStyle {
                     ),
                     Span::styled(&service.name, name_style),
                     Span::styled(suffix, Style::default().fg(Color::DarkGray)),
+                    Span::styled(owed_mark(service), Style::default().fg(Color::Yellow)),
                 ])));
             }
         }
@@ -582,17 +554,27 @@ impl FullStyle {
 
         let focus_indicator = if app.focus == Focus::Logs { "*" } else { "" };
         let loading_indicator = if app.log_loading { " loading" } else { "" };
+        // Ahead of the line range, since a title is clipped at its end.
+        let owed = selected_row(app)
+            .and_then(|(_, process)| process)
+            .and_then(|process| {
+                let wait = process.restart_owed.as_deref()?;
+
+                Some(format!(" {} restart owed: {wait}", process.name))
+            })
+            .unwrap_or_default();
         let title = if total_lines > 0 {
             format!(
-                " Logs{} ({}-{}/{}{}) ",
+                " Logs{}{} ({}-{}/{}{}) ",
                 focus_indicator,
+                owed,
                 scroll_offset + 1,
                 (scroll_offset + items.len()).min(total_lines),
                 total_lines,
                 loading_indicator,
             )
         } else {
-            format!(" Logs{} (empty) ", focus_indicator)
+            format!(" Logs{}{} (empty) ", focus_indicator, owed)
         };
 
         let mut block = Block::default()
@@ -803,8 +785,39 @@ fn service_suffix(service: &zaz_daemon::ProcessState) -> String {
     }
 }
 
+/// The words after a process that is owed a restart. The reason is left to the logs title, so it
+/// cannot widen the sidebar.
+fn owed_mark(process: &zaz_daemon::ProcessState) -> &'static str {
+    if process.restart_owed.is_some() {
+        " restart owed"
+    } else {
+        ""
+    }
+}
+
+/// The sidebar row that is selected: its group, and its process unless the row is the header.
+fn selected_row(app: &App) -> Option<(&zaz_daemon::GroupState, Option<&zaz_daemon::ProcessState>)> {
+    let mut idx = app.selected_item;
+
+    for group in app.state.groups.values() {
+        let Some(child) = idx.checked_sub(1) else {
+            return Some((group, None));
+        };
+
+        let children = group.tasks.len() + group.services.len();
+        if child < children {
+            return Some((group, group.tasks.iter().chain(&group.services).nth(child)));
+        }
+
+        idx = child - children;
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::testing::{owing, screen};
     use super::*;
 
     fn task(
@@ -876,6 +889,34 @@ mod tests {
 
         // A service that missed its readiness window keeps its process and reads `Failed`.
         assert_eq!(measure(Failed), 15);
+    }
+
+    /// The sidebar marks an owed restart in words, on tasks and services, and the logs title says
+    /// what the selected one waits for.
+    #[test]
+    fn an_owed_restart_shows_in_the_sidebar_and_its_reason_for_the_selected_process() {
+        let mut app = owing("waits for 'a'");
+        app.selected_item = 2;
+
+        let drawn = screen(&FullStyle, &mut app);
+
+        assert!(drawn.contains("seed restart owed"), "{drawn}");
+        assert!(drawn.contains("db (pid 99) restart owed"), "{drawn}");
+        assert!(drawn.contains("db restart owed: waits for 'a'"), "{drawn}");
+
+        app.selected_item = 0;
+        let drawn = screen(&FullStyle, &mut app);
+        assert!(!drawn.contains("waits for"), "{drawn}");
+    }
+
+    /// The width holds the fixed words only, so a long reason cannot widen the sidebar for good.
+    #[test]
+    fn the_groups_width_reserves_the_words_of_an_owed_restart_and_not_its_reason() {
+        let short = FullStyle.calculate_groups_width(&owing("waits for 'a'"));
+        let long = FullStyle.calculate_groups_width(&owing(&"waits for 'a' and ".repeat(9)));
+
+        assert_eq!(short, long);
+        assert_eq!(short, 10 + "db (pid 99) restart owed".len() as u16);
     }
 
     #[test]

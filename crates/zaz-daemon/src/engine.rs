@@ -4644,6 +4644,22 @@ impl Engine {
     /// A new run of the group, or parking it, supersedes them. A replay would otherwise signal the
     /// services again, or mark the group `Ready` past its dependency gate.
     pub(super) fn drop_owed_actions(&mut self, group_name: &str) {
+        let unsent: Vec<usize> = self
+            .owed_service_actions
+            .iter()
+            .filter(|owed| owed.group == group_name)
+            .flat_map(|owed| owed.signals.iter().copied())
+            .collect();
+
+        // A signal dropped unsent leaves no restart on its way.
+        if let Some(group) = self.groups.get_mut(group_name) {
+            for idx in unsent {
+                if let Some(hold) = group.holds.get_mut(idx) {
+                    hold.on_its_way = false;
+                }
+            }
+        }
+
         self.owed_service_actions
             .retain(|owed| owed.group != group_name);
     }
@@ -5172,12 +5188,17 @@ impl Engine {
     }
 
     /// Update the internal state from group states, and publish it.
+    ///
+    /// The owed restarts are written into the published copy only, so no group keeps one that has
+    /// gone out.
     fn update_state(&mut self) {
-        self.state.groups = self
+        let mut groups = self
             .groups
             .iter()
             .map(|(k, v)| (k.clone(), v.state.clone()))
             .collect();
+        self.describe_owed_restarts(&mut groups);
+        self.state.groups = groups;
         self.state_tx.send_replace(self.state.clone());
     }
 }

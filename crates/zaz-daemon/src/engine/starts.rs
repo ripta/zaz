@@ -476,6 +476,7 @@ fn spawn_start(
             hold.save = false;
             hold.since = None;
             hold.replaced = false;
+            hold.on_its_way = false;
 
             let process = &mut group.state.services[idx];
             process.last_started_at = Some(cx.clock.now());
@@ -578,6 +579,7 @@ fn fail_start(
 
                     if same_plan {
                         cancel_slot(group, group_name, other, cx.live, fx);
+                        group.holds[other].on_its_way = false;
                     }
                 }
             }
@@ -1067,6 +1069,16 @@ impl Engine {
         planned.plan = self.fresh_start_id();
         let mut installed = false;
 
+        // The tail below settles a dependency's restart before any signal is out, so each service
+        // the plan reaches is marked for status until its spawn.
+        let answers_dependency =
+            self.groups
+                .get(group_name)
+                .is_some_and(|group| match group.restart.owed {
+                    Some(_) => self.dependencies_ready(group_name),
+                    None => for_owed.is_some(),
+                });
+
         for (idx, name) in names.iter().enumerate() {
             let Some(group) = self.groups.get_mut(group_name) else {
                 return planned;
@@ -1075,6 +1087,7 @@ impl Engine {
             if group.services[idx].is_running() {
                 if !should_start && !held[idx] {
                     planned.signals.push(idx);
+                    group.holds[idx].on_its_way |= answers_dependency;
                 }
 
                 continue;
@@ -1084,6 +1097,10 @@ impl Engine {
                 tracing::debug!(service = %name, "planning a start");
             } else {
                 tracing::info!(service = %name, "service not running, starting instead of signaling");
+            }
+
+            if !held[idx] {
+                group.holds[idx].on_its_way |= answers_dependency;
             }
 
             self.install_start(group_name, idx, planned.plan, Some(chain), now);
@@ -1392,6 +1409,7 @@ impl Engine {
             }
 
             cancel_slot(group, group_name, idx, &mut live, &mut fx);
+            group.holds[idx].on_its_way = false;
 
             let process = &mut group.state.services[idx];
             if process.pid.is_none() {

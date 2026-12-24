@@ -148,6 +148,56 @@ pub fn get_renderer(style: crate::app::TuiStyle) -> Box<dyn StyleRenderer> {
     }
 }
 
+/// Fixtures the render tests of the styles share.
+#[cfg(test)]
+mod testing {
+    use super::StyleRenderer;
+    use crate::app::App;
+
+    /// The screen a style draws, one string for each row.
+    pub(super) fn screen(style: &impl StyleRenderer, app: &mut App) -> String {
+        let backend = ratatui::backend::TestBackend::new(150, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| style.draw(frame, app)).unwrap();
+
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// A group whose task and service are both owed a restart.
+    pub(super) fn owing(reason: &str) -> App {
+        let mut app = App::default();
+        let service = zaz_daemon::ProcessState {
+            name: "db".to_string(),
+            status: zaz_daemon::ProcessStatus::Starting,
+            pid: Some(99),
+            restart_owed: Some(reason.to_string()),
+            ..Default::default()
+        };
+        let task = zaz_daemon::ProcessState {
+            name: "seed".to_string(),
+            restart_owed: Some(reason.to_string()),
+            ..Default::default()
+        };
+        let group = zaz_daemon::GroupState {
+            name: "g".to_string(),
+            tasks: vec![task],
+            services: vec![service],
+            ..Default::default()
+        };
+        app.state.groups.insert("g".to_string(), group);
+
+        app
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

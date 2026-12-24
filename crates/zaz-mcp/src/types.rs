@@ -177,6 +177,12 @@ pub struct ProcessReport {
     /// when a run that started after the rebuild finishes.
     #[serde(default)]
     pub last_finish_carried: bool,
+    /// What the restart that the process is owed waits for.
+    ///
+    /// It is present only while a restart is owed. A service carries it until its respawn. In a
+    /// group without services, each task the restart will run carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_owed: Option<String>,
 }
 
 /// Whether a process is a task (run-to-completion) or a service (long-running).
@@ -797,6 +803,7 @@ impl ProcessReport {
             last_finished_at,
             last_finished_age_ms,
             last_finish_carried: state.last_finish_carried,
+            restart_owed: state.restart_owed.clone(),
         }
     }
 }
@@ -1245,6 +1252,7 @@ mod tests {
             assert!(process.get(key).is_some(), "{key} must be serialized");
         }
         assert_eq!(process["last_finish_carried"], false);
+        assert!(process.get("restart_owed").is_none());
         assert_eq!(value["now"], "2023-11-14T22:13:25.000Z");
     }
 
@@ -1307,6 +1315,21 @@ mod tests {
 
         assert_eq!(report.daemon_started_at, None);
         assert_eq!(report.daemon_started_age_ms, None);
+    }
+
+    /// An owed restart is reported in the daemon's words, and the key is left out without one.
+    #[test]
+    fn an_owed_restart_passes_through_and_is_absent_when_none_is_owed() {
+        let mut task = timed_task(Some(1_700_000_001_000), Some(1_700_000_003_500), false);
+        let process = |task: &ProcessState| {
+            let report = StatusReport::from_state(&state_with_task(task.clone()), NOW);
+            serde_json::to_value(report).unwrap()["groups"][0]["processes"][0].clone()
+        };
+
+        assert!(process(&task).get("restart_owed").is_none());
+
+        task.restart_owed = Some("waits for 'db'".to_string());
+        assert_eq!(process(&task)["restart_owed"], "waits for 'db'");
     }
 
     #[test]

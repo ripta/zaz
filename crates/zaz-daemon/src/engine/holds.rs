@@ -7,6 +7,8 @@
 //!
 //! A record lasts past the signal, until a spawn answers it. A release records its work
 //! as an owed service action before anything awaits.
+//!
+//! The same per-service record carries the one mark that no engine decision reads, for status.
 
 use super::*;
 
@@ -29,6 +31,10 @@ pub(super) struct Hold {
     /// A task run that is in progress took the place of a restart this hold withheld. A spawn of
     /// the service ends it.
     pub(super) replaced: bool,
+
+    /// A plan settled a dependency's restart, and this service has yet to spawn for it. Only status
+    /// reads it, since the group owes nothing by then, whether or not the service holds.
+    pub(super) on_its_way: bool,
 }
 
 impl Hold {
@@ -2235,6 +2241,613 @@ mod tests {
         save(&mut engine, "x.a").await;
         assert!(signalled(&engine, "a"));
         assert_eq!(logged(&mut engine, "a", "restarting"), 1);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// What status says the restart of one service of the group waits for.
+    fn owed_at(engine: &mut Engine, group: &str, idx: usize) -> Option<String> {
+        engine.status_snapshot().groups[group].services[idx]
+            .restart_owed
+            .clone()
+    }
+
+    fn owed(engine: &mut Engine, group: &str) -> Option<String> {
+        owed_at(engine, group, 0)
+    }
+
+    fn says(text: &str) -> Option<String> {
+        Some(text.to_string())
+    }
+
+    /// A service command that ignores its stop signal until `release` exists. A process started
+    /// after that sleeps as any other does.
+    fn stubborn(release: &Path) -> String {
+        let dir = release.parent().unwrap_or(release);
+
+        format!(
+            "if [ -f '{release}' ]; then exec sleep 30; fi; trap '' TERM; \
+             while [ -d '{dir}' ] && [ ! -f '{release}' ]; do sleep 0.02; done",
+            release = release.display(),
+            dir = dir.display(),
+        )
+    }
+
+    /// Kill one service and reap it with no exit recorded, so it is down with no start planned.
+    async fn gone(engine: &mut Engine, group: &str, idx: usize) {
+        let group = engine.groups.get_mut(group).unwrap();
+        kill(group.services[idx].pid());
+
+        while group.services[idx].check().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        group.state.services[idx].pid = None;
+    }
+
+    /// Status says that a held restart is owed, and for how long at most, from the save to the
+    /// respawn. Catches a field that is never set, or that stays after the restart.
+    #[tokio::test]
+    async fn status_says_what_a_held_restart_waits_for() {
+        let capped = RestartHold::AtMost(Duration::from_secs(40));
+        for (hold, text) in [
+            (RestartHold::UntilReady, "waits until the service is ready"),
+            (capped, "waits until the service is ready, for at most 40s"),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let gate = dir.path().join("gate");
+            let mut engine = create_test_engine(vec![held_group_with("a", &[], &gate, hold)]);
+            spawned(&mut engine, &["a"]).await;
+            assert_eq!(owed(&mut engine, "a"), None);
+
+            let old = pid(&engine, "a");
+            save(&mut engine, "x.a").await;
+            assert_eq!(owed(&mut engine, "a"), says(text));
+
+            touch(&gate);
+            until_respawned(&mut engine, "a", old).await;
+            assert_eq!(owed(&mut engine, "a"), None, "{text}");
+
+            engine.shutdown().await.unwrap();
+        }
+    }
+
+    /// A service that owes a save's restart and a dependency's names what blocks it now, stage by
+    /// stage. Catches the hold named while the dependency is away, and a failed dependency named as
+    /// the block of a restart that goes out by the hold.
+    #[tokio::test]
+    async fn status_names_what_blocks_a_save_and_a_dependency_restart() {
+        for fails in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let [a_gate, c_gate] = ["a", "c"].map(|n| dir.path().join(n));
+            touch(&a_gate);
+            // The window of `c` outlasts the reading that fails `a`.
+            let mut c = held_group("c", &["a"], &c_gate);
+            c.services =
+                vec![gated_for("c", &c_gate, 300_000).with_restart_hold(RestartHold::UntilReady)];
+            let mut engine = create_test_engine(vec![gated_group("a", &[], &a_gate), c]);
+            spawned(&mut engine, &["a", "c"]).await;
+
+            let old = pid(&engine, "c");
+            save(&mut engine, "x.c").await;
+            assert_eq!(
+                owed(&mut engine, "c"),
+                says("waits until the service is ready")
+            );
+
+            remove(&a_gate);
+            save(&mut engine, "x.a").await;
+            assert_eq!(
+                owed(&mut engine, "c"),
+                says("waits for 'a'"),
+                "fails={fails}"
+            );
+
+            if fails {
+                expire(&mut engine, "a").await;
+                tick(&mut engine, 3).await;
+                assert_eq!(
+                    owed(&mut engine, "c"),
+                    says("waits until the service is ready")
+                );
+
+                touch(&c_gate);
+                until_respawned(&mut engine, "c", old).await;
+                assert_eq!(owed(&mut engine, "c"), says("waits for 'a', which failed"));
+            } else {
+                touch(&a_gate);
+                let held =
+                    pump_until(&mut engine, |e| e.groups["c"].holds[0].dependency.is_some()).await;
+                assert!(held);
+                assert_eq!(
+                    owed(&mut engine, "c"),
+                    says("waits until the service is ready")
+                );
+
+                touch(&c_gate);
+                until_respawned(&mut engine, "c", old).await;
+                assert_eq!(owed(&mut engine, "c"), None);
+            }
+
+            engine.shutdown().await.unwrap();
+        }
+    }
+
+    /// In a group without services, each task the restart will run carries the field, and an
+    /// `on_change_only` task does not. Catches a restart that status cannot show at all.
+    #[tokio::test]
+    async fn status_shows_an_owed_restart_on_the_tasks_of_a_group_without_services() {
+        let dir = TempDir::new().unwrap();
+        let a_gate = dir.path().join("a");
+        touch(&a_gate);
+        let mut c = task_group("c", &["a"], "true");
+        let mut on_change = TaskCommand::new("lint", "true");
+        on_change.on_change_only = true;
+        c.tasks.push(on_change);
+        let mut engine = create_test_engine(vec![gated_group("a", &[], &a_gate), c]);
+        engine.startup().await.unwrap();
+        settle(&mut engine, &["a", "c"]).await;
+
+        let tasks = |engine: &mut Engine| -> Vec<Option<String>> {
+            engine.status_snapshot().groups["c"]
+                .tasks
+                .iter()
+                .map(|task| task.restart_owed.clone())
+                .collect()
+        };
+        assert_eq!(tasks(&mut engine), [None, None]);
+
+        remove(&a_gate);
+        save(&mut engine, "x.a").await;
+        assert_eq!(tasks(&mut engine), [says("waits for 'a'"), None]);
+
+        expire(&mut engine, "a").await;
+        tick(&mut engine, 3).await;
+        assert_eq!(
+            tasks(&mut engine),
+            [says("waits for 'a', which failed"), None]
+        );
+
+        touch(&a_gate);
+        engine.restart_process("a", "a").await.unwrap();
+        settle(&mut engine, &["a", "c"]).await;
+        assert_eq!(tasks(&mut engine), [None, None]);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// The field stays past the signal, while the old process exits, until the respawn. Catches a
+    /// field that ends with the signal.
+    #[tokio::test]
+    async fn status_keeps_a_held_restart_until_the_respawn() {
+        let dir = TempDir::new().unwrap();
+        let [gate, release] = ["gate", "release"].map(|n| dir.path().join(n));
+        let mut group = held_group("a", &[], &gate);
+        group.services[0].command = stubborn(&release);
+        let mut engine = create_test_engine(vec![group]);
+        spawned(&mut engine, &["a"]).await;
+
+        let old = pid(&engine, "a");
+        save(&mut engine, "x.a").await;
+        touch(&gate);
+        let out = pump_until(&mut engine, |e| signalled(e, "a")).await;
+        assert!(out);
+        assert_eq!(
+            owed(&mut engine, "a"),
+            says("waits for the old process to exit")
+        );
+
+        touch(&release);
+        until_respawned(&mut engine, "a", old).await;
+        assert_eq!(owed(&mut engine, "a"), None);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A restart that waited for a dependency stays on each service until its own respawn, with no
+    /// hold. Catches the field lost at the plan that settles the group's debt, and lost for a slow
+    /// service once its sibling has respawned.
+    #[tokio::test]
+    async fn status_keeps_a_dependency_restart_until_each_respawn() {
+        let dir = TempDir::new().unwrap();
+        let [a_gate, release] = ["a", "release"].map(|n| dir.path().join(n));
+        touch(&a_gate);
+        let mut b = service_group("b", &["a"]);
+        b.services[0].command = stubborn(&release);
+        b.services
+            .push(super::super::tests::svc("plain", "sleep 30"));
+        let mut engine = create_test_engine(vec![gated_group("a", &[], &a_gate), b]);
+        engine.startup().await.unwrap();
+        settle(&mut engine, &["a", "b"]).await;
+
+        let old = pid(&engine, "b");
+        let plain = engine.groups["b"].services[1].pid();
+        remove(&a_gate);
+        save(&mut engine, "x.a").await;
+        assert_eq!(owed_at(&mut engine, "b", 0), says("waits for 'a'"));
+        assert_eq!(owed_at(&mut engine, "b", 1), says("waits for 'a'"));
+
+        touch(&a_gate);
+        let back = pump_until(&mut engine, |e| {
+            let pid = e.groups["b"].services[1].pid();
+            pid.is_some() && pid != plain
+        })
+        .await;
+        assert!(back);
+        assert!(engine.groups["b"].restart.owed.is_none());
+        assert_eq!(
+            owed_at(&mut engine, "b", 0),
+            says("waits for the old process to exit")
+        );
+        assert_eq!(owed_at(&mut engine, "b", 1), None);
+
+        touch(&release);
+        until_respawned(&mut engine, "b", old).await;
+        assert_eq!(owed_at(&mut engine, "b", 0), None);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A plan settles the group's debt before it signals, and the tick may be cut there. Catches a
+    /// state published in between that shows no owed restart.
+    #[tokio::test]
+    async fn status_shows_an_owed_restart_between_the_plan_and_the_signal() {
+        let mut engine =
+            create_test_engine(vec![service_group("a", &[]), service_group("b", &["a"])]);
+        engine.startup().await.unwrap();
+        settle(&mut engine, &["a", "b"]).await;
+
+        engine.groups.get_mut("b").unwrap().restart.owed = Some("a".to_string());
+        let planned = engine.plan_service_starts("b", false, false, None, &mut Default::default());
+        assert_eq!(planned.signals, [0]);
+        assert!(engine.groups["b"].restart.owed.is_none());
+        assert_eq!(
+            engine.state().groups["b"].services[0].restart_owed,
+            says("waits for the respawn")
+        );
+
+        // A queued signal that something supersedes is never sent, so nothing is on its way.
+        let generation = engine.groups["b"].generation;
+        let mut action = OwedAction::new("b", generation, false, false);
+        action.planned = true;
+        action.signals = planned.signals;
+        engine.owed_service_actions.push_back(action);
+        engine.drop_owed_actions("b");
+        assert_eq!(owed(&mut engine, "b"), None);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A restart behind the group's own startup task says that it waits for that run. Catches a
+    /// running build that status does not connect with the owed restart.
+    #[tokio::test]
+    async fn status_says_a_dependency_restart_waits_for_the_task_run() {
+        let dir = TempDir::new().unwrap();
+        let [go, fail, trace] = ["go", "fail", "trace"].map(|n| dir.path().join(n));
+        touch(&go);
+        let mut b = service_group("b", &["a"]);
+        b.tasks = vec![TaskCommand::new("build", held_open(&trace, &go, &fail))];
+        let mut engine = create_test_engine(vec![service_group("a", &[]), b]);
+        engine.startup().await.unwrap();
+        settle(&mut engine, &["a", "b"]).await;
+
+        remove(&go);
+        save(&mut engine, "x.a").await;
+        until_running(&mut engine, "b:build").await;
+        assert_eq!(
+            owed(&mut engine, "b"),
+            says("waits for the group's task run")
+        );
+
+        let old = pid(&engine, "b");
+        touch(&go);
+        assert!(engine.wait_for_tasks().await);
+        until_respawned(&mut engine, "b", old).await;
+        assert_eq!(owed(&mut engine, "b"), None);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A restart that a dependency caused reads as owed while a task run that started during its
+    /// hold is in progress, and after that run fails. Catches a field that the run drops.
+    #[tokio::test]
+    async fn status_says_a_dependency_restart_is_owed_through_a_task_run() {
+        for fails in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let [gate, go, fail, trace] =
+                ["gate", "go", "fail", "trace"].map(|n| dir.path().join(n));
+            touch(&go);
+            let mut c = held_group("c", &["a"], &gate);
+            c.tasks = vec![TaskCommand::new("build", held_open(&trace, &go, &fail))];
+            let mut engine = create_test_engine(vec![service_group("a", &[]), c]);
+            spawned(&mut engine, &["a", "c"]).await;
+
+            let old = pid(&engine, "c");
+            save(&mut engine, "x.a").await;
+            let held =
+                pump_until(&mut engine, |e| e.groups["c"].holds[0].dependency.is_some()).await;
+            assert!(held);
+
+            remove(&go);
+            if fails {
+                touch(&fail);
+            }
+            save(&mut engine, "x.c").await;
+            until_running(&mut engine, "c:build").await;
+            assert_eq!(
+                owed(&mut engine, "c"),
+                says("waits for the group's task run"),
+                "fails={fails}"
+            );
+
+            touch(&go);
+            assert_eq!(engine.wait_for_tasks().await, !fails);
+            tick(&mut engine, 3).await;
+            assert_eq!(
+                owed(&mut engine, "c"),
+                says("waits until the service is ready"),
+                "fails={fails}"
+            );
+
+            touch(&gate);
+            until_respawned(&mut engine, "c", old).await;
+            assert_eq!(owed(&mut engine, "c"), None, "fails={fails}");
+
+            engine.shutdown().await.unwrap();
+        }
+    }
+
+    /// Once the signal is out, the spawn waits for the exit alone. A task run that starts then is
+    /// not what blocks it. Catches status naming a build that the respawn does not wait for.
+    #[tokio::test]
+    async fn status_names_the_exit_while_a_newer_run_is_in_progress() {
+        let dir = TempDir::new().unwrap();
+        let [gate, release, go, fail, trace] =
+            ["gate", "release", "go", "fail", "trace"].map(|n| dir.path().join(n));
+        touch(&go);
+        let mut c = held_group("c", &["a"], &gate);
+        c.services[0].command = stubborn(&release);
+        c.tasks = vec![TaskCommand::new("build", held_open(&trace, &go, &fail))];
+        let mut engine = create_test_engine(vec![service_group("a", &[]), c]);
+        spawned(&mut engine, &["a", "c"]).await;
+
+        let old = pid(&engine, "c");
+        save(&mut engine, "x.a").await;
+        let held = pump_until(&mut engine, |e| e.groups["c"].holds[0].dependency.is_some()).await;
+        assert!(held);
+        touch(&gate);
+        let out = pump_until(&mut engine, |e| signalled(e, "c")).await;
+        assert!(out);
+
+        remove(&go);
+        save(&mut engine, "x.c").await;
+        until_running(&mut engine, "c:build").await;
+        assert_eq!(
+            owed(&mut engine, "c"),
+            says("waits for the old process to exit")
+        );
+
+        touch(&release);
+        until_respawned(&mut engine, "c", old).await;
+        assert_eq!(owed(&mut engine, "c"), None);
+
+        touch(&go);
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A crash respawn does not answer a dependency's restart, which still waits after it. Catches
+    /// the pending crash start read as the owed restart.
+    #[tokio::test]
+    async fn status_names_the_dependency_through_a_crash_respawn() {
+        let dir = TempDir::new().unwrap();
+        let a_gate = dir.path().join("a");
+        touch(&a_gate);
+        let a = gated_group("a", &[], &a_gate);
+        let mut engine = create_test_engine(vec![a, service_group("b", &["a"])]);
+        engine.startup().await.unwrap();
+        settle(&mut engine, &["a", "b"]).await;
+
+        remove(&a_gate);
+        save(&mut engine, "x.a").await;
+        assert_eq!(owed(&mut engine, "b"), says("waits for 'a'"));
+
+        kill(pid(&engine, "b"));
+        let pending = pump_until(&mut engine, |e| e.groups["b"].pending_starts[0].is_some()).await;
+        assert!(pending);
+        assert_eq!(owed(&mut engine, "b"), says("waits for 'a'"));
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A direct restart while a dependency is away leaves the dependency's restart owed past its
+    /// respawn. Catches status naming the direct restart's exit as what the owed one waits for.
+    #[tokio::test]
+    async fn status_names_the_dependency_through_a_direct_restart() {
+        let dir = TempDir::new().unwrap();
+        let [a_gate, release] = ["a", "release"].map(|n| dir.path().join(n));
+        touch(&a_gate);
+        let mut b = service_group("b", &["a"]);
+        b.services[0].command = stubborn(&release);
+        let mut engine = create_test_engine(vec![gated_group("a", &[], &a_gate), b]);
+        engine.startup().await.unwrap();
+        settle(&mut engine, &["a", "b"]).await;
+
+        let old = pid(&engine, "b");
+        remove(&a_gate);
+        save(&mut engine, "x.a").await;
+        engine.restart_process("b", "b").await.unwrap();
+        assert!(engine.groups["b"].pending_starts[0].is_some());
+        assert_eq!(owed(&mut engine, "b"), says("waits for 'a'"));
+
+        touch(&release);
+        until_respawned(&mut engine, "b", old).await;
+        assert_eq!(owed(&mut engine, "b"), says("waits for 'a'"));
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A start cancelled because another of its plan could not spawn is no longer on its way.
+    /// Catches a field that outlasts every start and every debt.
+    #[tokio::test]
+    async fn status_drops_the_restart_of_a_start_cancelled_with_its_plan() {
+        let dir = TempDir::new().unwrap();
+        let workdir = dir.path().join("work");
+        std::fs::create_dir(&workdir).unwrap();
+        let mut b = service_group("b", &["a"]);
+        b.services[0].working_dir = Some(workdir.display().to_string());
+        b.services
+            .push(super::super::tests::svc("other", "sleep 30"));
+        let mut engine = create_test_engine(vec![service_group("a", &[]), b]);
+        engine.startup().await.unwrap();
+        settle(&mut engine, &["a", "b"]).await;
+
+        gone(&mut engine, "b", 0).await;
+        gone(&mut engine, "b", 1).await;
+        std::fs::remove_dir(&workdir).unwrap();
+        engine.groups.get_mut("b").unwrap().restart.owed = Some("a".to_string());
+        engine.plan_service_starts("b", false, false, None, &mut Default::default());
+        tick(&mut engine, 3).await;
+
+        // The first service failed to spawn, and its plan's other start went with it.
+        assert_eq!(
+            engine.groups["b"].state.services[0].status,
+            ProcessStatus::Failed
+        );
+        assert!(engine.groups["b"]
+            .pending_starts
+            .iter()
+            .all(Option::is_none));
+        assert!(engine.groups["b"].restart.owed.is_none());
+        assert_eq!(owed_at(&mut engine, "b", 1), None);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A service that is down when its dependency's restart is planned owes a spawn, until
+    /// something cancels that start. Catches a down service with no field, and a field that the
+    /// cancel leaves behind.
+    #[tokio::test]
+    async fn status_follows_the_planned_start_of_a_down_service_to_its_cancel() {
+        let dir = TempDir::new().unwrap();
+        let block = dir.path().join("block");
+        let mut b = service_group("b", &["a"]);
+        b.services[0].cleanup_command = Some(format!(
+            "while [ -f '{}' ]; do sleep 0.02; done",
+            block.display()
+        ));
+        let mut engine = create_test_engine(vec![service_group("a", &[]), b]);
+        engine.startup().await.unwrap();
+        settle(&mut engine, &["a", "b"]).await;
+
+        gone(&mut engine, "b", 0).await;
+        touch(&block);
+        engine.groups.get_mut("b").unwrap().restart.owed = Some("a".to_string());
+        engine.plan_service_starts("b", false, false, None, &mut Default::default());
+        assert_eq!(owed(&mut engine, "b"), says("waits for the respawn"));
+
+        engine.cancel_starts("b", true);
+        assert_eq!(owed(&mut engine, "b"), None);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A save's signal that is queued but not sent has nothing left to wait for, and neither has a
+    /// restart between the end of its wait and the pass that sends it. Catches status that still
+    /// names the hold once the signal is queued.
+    #[tokio::test]
+    async fn status_says_the_respawn_is_next_once_a_wait_is_over() {
+        let dir = TempDir::new().unwrap();
+        let gate = dir.path().join("gate");
+        let mut engine = create_test_engine(vec![held_group("a", &[], &gate)]);
+        spawned(&mut engine, &["a"]).await;
+
+        engine.groups.get_mut("a").unwrap().holds[0].save = true;
+        assert_eq!(
+            owed(&mut engine, "a"),
+            says("waits until the service is ready")
+        );
+
+        let generation = engine.groups["a"].generation;
+        let mut action = OwedAction::new("a", generation, false, false);
+        action.signals = vec![0];
+        engine.owed_service_actions.push_back(action);
+        assert_eq!(owed(&mut engine, "a"), says("waits for the respawn"));
+        engine.drop_owed_actions("a");
+
+        engine.groups.get_mut("a").unwrap().holds[0].save = false;
+        touch(&gate);
+        until_status(&mut engine, "a", ProcessStatus::Running).await;
+        engine.groups.get_mut("a").unwrap().holds[0].save = true;
+        assert_eq!(owed(&mut engine, "a"), says("waits for the respawn"));
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A group without services with no run in progress says that its run has yet to start. With
+    /// a failed dependency and a run in progress, it names that run. Catches a run reported where
+    /// none exists.
+    #[tokio::test]
+    async fn status_names_what_the_restart_of_a_task_group_waits_for() {
+        let dir = TempDir::new().unwrap();
+        let [go, fail, trace] = ["go", "fail", "trace"].map(|n| dir.path().join(n));
+        touch(&go);
+        let c = task_group("c", &["a"], &held_open(&trace, &go, &fail));
+        let mut engine = create_test_engine(vec![service_group("a", &[]), c]);
+        engine.startup().await.unwrap();
+        settle(&mut engine, &["a", "c"]).await;
+        let wait = |engine: &mut Engine| {
+            engine.status_snapshot().groups["c"].tasks[0]
+                .restart_owed
+                .clone()
+        };
+
+        engine.groups.get_mut("c").unwrap().restart.owed = Some("a".to_string());
+        assert_eq!(wait(&mut engine), says("waits for the run to start"));
+
+        engine.groups.get_mut("c").unwrap().restart.owed = None;
+        remove(&go);
+        save(&mut engine, "x.c").await;
+        until_running(&mut engine, "c:c-task").await;
+        engine.mark_blocked("a", GroupStatus::Failed);
+        engine.groups.get_mut("c").unwrap().restart.owed = Some("a".to_string());
+        assert_eq!(wait(&mut engine), says("waits for the group's task run"));
+
+        touch(&go);
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A dependent that never began, and a group that an apply rebuilt, carry no field while their
+    /// dependency restarts. Catches a restart shown for a group with nothing to restart.
+    #[tokio::test]
+    async fn a_group_that_never_began_carries_no_owed_restart() {
+        let dir = TempDir::new().unwrap();
+        let [a_gate, c_gate] = ["a", "c"].map(|n| dir.path().join(n));
+        let a = gated_group("a", &[], &a_gate);
+        let mut c = held_group("c", &["a"], &c_gate);
+        let mut engine = create_test_engine(vec![a.clone(), c.clone()]);
+        engine.startup().await.unwrap();
+
+        save(&mut engine, "x.a").await;
+        save(&mut engine, "x.c").await;
+        assert_eq!(group_status(&engine, "c"), GroupStatus::Waiting);
+        assert_eq!(owed(&mut engine, "c"), None);
+
+        touch(&a_gate);
+        let up = pump_until(&mut engine, |e| pid(e, "c").is_some()).await;
+        assert!(up);
+        remove(&a_gate);
+        save(&mut engine, "x.a").await;
+        assert_eq!(owed(&mut engine, "c"), says("waits for 'a'"));
+
+        c.services[0].command = "sleep 31".to_string();
+        let evaluated = engine.evaluated.clone();
+        engine
+            .apply_prepared(Prepared {
+                config: test_config(vec![a, c]),
+                evaluated,
+            })
+            .await;
+        assert_eq!(owed(&mut engine, "c"), None);
 
         engine.shutdown().await.unwrap();
     }

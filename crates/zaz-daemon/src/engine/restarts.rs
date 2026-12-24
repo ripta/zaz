@@ -85,6 +85,28 @@ impl RestartState {
     }
 }
 
+/// A direct dependency that a restart waits for.
+#[derive(Debug)]
+struct Blocker {
+    name: String,
+    failed: bool,
+}
+
+/// The dependencies as the log and status name them.
+fn named<'a>(blockers: impl IntoIterator<Item = &'a Blocker>) -> String {
+    let names: Vec<String> = blockers
+        .into_iter()
+        .map(|blocker| {
+            let failed = if blocker.failed { ", which failed" } else { "" };
+            format!("'{}'{failed}", blocker.name)
+        })
+        .collect();
+
+    names.join(" and ")
+}
+
+const WAITS_FOR_TASKS: &str = "waits for the group's task run";
+
 /// Whether a group reads `Failed` for a task run, which a restart of its services does not clear.
 pub(super) fn keeps_failed(group: &ManagedGroup) -> bool {
     group.state.status == GroupStatus::Failed && last_run_failed(group)
@@ -849,17 +871,10 @@ impl Engine {
                 continue;
             }
 
-            let mut behind = Vec::new();
-            for dep in self.dependency_resolver.get_dependencies(group_name) {
-                if standing(&dep) == Standing::Blocked {
-                    behind.push(format!("'{dep}', which failed"));
-                } else if restarting.holds(&dep) || standing(&dep) != Standing::Ready {
-                    behind.push(format!("'{dep}'"));
-                }
-            }
+            let behind = self.restart_blockers(group_name, &restarting, &standing);
 
             if !behind.is_empty() {
-                let reason = format!("restart waits for {}", behind.join(" and "));
+                let reason = format!("restart waits for {}", named(&behind));
                 reasons.push((group_name.clone(), reason));
             }
         }
@@ -876,6 +891,156 @@ impl Engine {
             group.restart.told = Some(reason.clone());
             tracing::info!(group = %group_name, "{reason}");
             self.log_for_group(&group_name, &reason);
+        }
+    }
+
+    /// The direct dependencies that a restart of the group waits for.
+    fn restart_blockers(
+        &self,
+        group_name: &str,
+        restarting: &Restarting,
+        standing: &impl Fn(&str) -> Standing,
+    ) -> Vec<Blocker> {
+        self.dependency_resolver
+            .get_dependencies(group_name)
+            .into_iter()
+            .filter_map(|name| {
+                let failed = standing(&name) == Standing::Blocked;
+                let waits = failed || restarting.holds(&name) || standing(&name) != Standing::Ready;
+
+                waits.then_some(Blocker { name, failed })
+            })
+            .collect()
+    }
+
+    /// Write on each process of the published groups what its owed restart waits for.
+    ///
+    /// This only reads. It runs from the publisher, which is called in the middle of other work, so
+    /// it must not reap an exit or settle anything.
+    pub(super) fn describe_owed_restarts(&self, published: &mut IndexMap<String, GroupState>) {
+        let mut views = None;
+
+        for (group_name, group) in &self.groups {
+            let records = group.restart.owed.is_some()
+                || group
+                    .holds
+                    .iter()
+                    .any(|hold| hold.is_owed() || hold.on_its_way);
+
+            if !records || !has_begun(group) {
+                continue;
+            }
+
+            let Some(state) = published.get_mut(group_name) else {
+                continue;
+            };
+
+            let (restarting, standing) =
+                views.get_or_insert_with(|| (self.restarting(), self.standing_view()));
+            let blockers = self.restart_blockers(group_name, restarting, standing);
+
+            for (idx, process) in state.services.iter_mut().enumerate() {
+                process.restart_owed = self.service_restart_wait(group_name, group, idx, &blockers);
+            }
+
+            // A group without services is restarted by its startup tasks.
+            if group.services.is_empty() && group.restart.owed.is_some() {
+                let wait = self.task_restart_wait(group_name, &blockers);
+
+                for (task, process) in group.config.tasks.iter().zip(&mut state.tasks) {
+                    if !task.on_change_only {
+                        process.restart_owed = Some(wait.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    /// What the restart that one service is owed waits for now, or `None` when it is owed none.
+    fn service_restart_wait(
+        &self,
+        group_name: &str,
+        group: &ManagedGroup,
+        idx: usize,
+        blockers: &[Blocker],
+    ) -> Option<String> {
+        let hold = &group.holds[idx];
+        let dependency_owed = group.restart.owed.is_some() || hold.dependency.is_some();
+
+        if !dependency_owed && !hold.save && !hold.on_its_way {
+            return None;
+        }
+
+        let start = group.pending_starts[idx].as_ref();
+        let signal_queued = self
+            .owed_service_actions
+            .iter()
+            .any(|owed| owed.group == group_name && owed.signals.contains(&idx));
+        let spawn_coming = start.is_some() || signal_queued;
+
+        // Once the spawn is on its way, nothing the group or its dependencies do now blocks it.
+        //
+        // A dependency's restart that is still owed behind a blocker is another matter. A crash
+        // respawn or a direct restart does not answer it.
+        let still_blocked = dependency_owed && !blockers.is_empty();
+
+        if (spawn_coming && !still_blocked) || (hold.on_its_way && !dependency_owed) {
+            let exiting = start.is_some_and(|start| start.phase == StartPhase::Exiting);
+            let wait = if exiting {
+                "waits for the old process to exit"
+            } else {
+                "waits for the respawn"
+            };
+
+            return Some(wait.to_string());
+        }
+
+        let (failed, waiting): (Vec<_>, Vec<_>) = blockers.iter().partition(|b| b.failed);
+
+        if !waiting.is_empty() {
+            return Some(format!("waits for {}", named(waiting)));
+        }
+
+        if dependency_owed && self.has_unfinished_tasks(group_name) {
+            return Some(WAITS_FOR_TASKS.to_string());
+        }
+
+        // A save's restart goes out whatever a failed dependency does, and a dependency's does not.
+        if hold.save || failed.is_empty() {
+            let booting = group.state.services[idx].status == ProcessStatus::Starting
+                && group.services[idx].awaiting_readiness();
+
+            if hold.is_owed() && booting {
+                return Some(match group.services[idx].restart_hold() {
+                    RestartHold::AtMost(limit) => format!(
+                        "waits until the service is ready, for at most {}s",
+                        limit.as_secs_f64()
+                    ),
+                    _ => "waits until the service is ready".to_string(),
+                });
+            }
+        }
+
+        if !failed.is_empty() {
+            return Some(format!("waits for {}", named(failed)));
+        }
+
+        // What it waited for is over, and the next pass sends it.
+        Some("waits for the respawn".to_string())
+    }
+
+    /// What the restart of a group without services waits for now.
+    fn task_restart_wait(&self, group_name: &str, blockers: &[Blocker]) -> String {
+        let (failed, waiting): (Vec<_>, Vec<_>) = blockers.iter().partition(|b| b.failed);
+
+        if !waiting.is_empty() {
+            format!("waits for {}", named(waiting))
+        } else if self.has_unfinished_tasks(group_name) {
+            WAITS_FOR_TASKS.to_string()
+        } else if !failed.is_empty() {
+            format!("waits for {}", named(failed))
+        } else {
+            "waits for the run to start".to_string()
         }
     }
 }

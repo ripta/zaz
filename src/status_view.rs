@@ -171,7 +171,7 @@ impl<Tz: TimeZone> View<'_, Tz> {
         }
     }
 
-    /// One process, as `name - Status (details), clause`.
+    /// One process, as `name - Status (details), clause, restart owed: reason`.
     ///
     /// A duration belongs to a finished run, so it shows only for a task that succeeded or
     /// failed. The clause is the age that fits the status: since start while it runs, since
@@ -208,6 +208,10 @@ impl<Tz: TimeZone> View<'_, Tz> {
 
         if let Some(clause) = self.clause(process) {
             let _ = write!(line, ", {clause}");
+        }
+
+        if let Some(wait) = &process.restart_owed {
+            let _ = write!(line, ", restart owed: {wait}");
         }
 
         line
@@ -489,6 +493,38 @@ mod tests {
         assert_eq!(line, "    [service] db - Starting (pid 99), spawned 5s ago");
         assert!(!line.contains("Running"));
         assert!(!line.contains("started"));
+    }
+
+    /// The words for an owed restart come ahead of its reason, after everything else.
+    #[test]
+    fn an_owed_restart_shows_in_words_ahead_of_its_reason() {
+        let now = at(2026, 12, 12, 18, 0, 0);
+        let service = ProcessState {
+            pid: Some(99),
+            last_started_at: Some(ago(now, 5_000)),
+            restart_owed: Some("waits until the service is ready".to_string()),
+            ..proc("db", ProcessStatus::Starting)
+        };
+        let task = ProcessState {
+            restart_owed: Some("waits for 'db'".to_string()),
+            ..proc("build", ProcessStatus::Pending)
+        };
+        let state = state_with(vec![
+            group("app", GroupStatus::Running, vec![], vec![service]),
+            group("web", GroupStatus::Ready, vec![task], vec![]),
+        ]);
+
+        let out = render_plain(&state, now);
+
+        assert_eq!(
+            line_with(&out, "[service] db"),
+            "    [service] db - Starting (pid 99), spawned 5s ago, \
+             restart owed: waits until the service is ready"
+        );
+        assert_eq!(
+            line_with(&out, "[task] build"),
+            "    [task] build - Pending, restart owed: waits for 'db'"
+        );
     }
 
     #[test]
@@ -782,6 +818,8 @@ mod tests {
         "pre_epoch_clock_timestamps",
         "older_daemon",
         "load_error",
+        "restart_owed",
+        "restart_owed_timestamps",
     ];
 
     fn golden_dir() -> PathBuf {
@@ -970,6 +1008,48 @@ mod tests {
         serde_json::from_str(json).unwrap()
     }
 
+    /// A held service, one whose signal is out, and the tasks of a group without services.
+    fn owed_state(now: EpochMillis) -> DaemonState {
+        let owed = |wait: &str, process: ProcessState| ProcessState {
+            restart_owed: Some(wait.to_string()),
+            ..process
+        };
+        let services = vec![
+            owed(
+                "waits until the service is ready, for at most 5s",
+                ProcessState {
+                    pid: Some(99),
+                    last_started_at: Some(ago(now, 2_000)),
+                    ..proc("db", ProcessStatus::Starting)
+                },
+            ),
+            owed(
+                "waits for the old process to exit",
+                ProcessState {
+                    pid: Some(4242),
+                    last_started_at: Some(ago(now, 60_000)),
+                    ..proc("server", ProcessStatus::Running)
+                },
+            ),
+        ];
+        let tasks = vec![
+            owed(
+                "waits for 'app' and 'web', which failed",
+                ProcessState {
+                    duration_ms: Some(300),
+                    last_finished_at: Some(ago(now, 90_000)),
+                    ..proc("seed", ProcessStatus::Success)
+                },
+            ),
+            proc("lint", ProcessStatus::Pending),
+        ];
+
+        state_with(vec![
+            group("app", GroupStatus::Running, vec![], services),
+            group("jobs", GroupStatus::Ready, tasks, vec![]),
+        ])
+    }
+
     fn load_error_state(now: EpochMillis) -> DaemonState {
         let mut state = DaemonState {
             status: zaz_daemon::DaemonStatus::Starting,
@@ -1031,6 +1111,13 @@ mod tests {
         );
         assert_golden("older_daemon", &render_status(&older, now, &zone, false));
         assert_golden("load_error", &render_status(&load_error, now, &zone, false));
+
+        let owed = owed_state(now);
+        assert_golden("restart_owed", &render_status(&owed, now, &zone, false));
+        assert_golden(
+            "restart_owed_timestamps",
+            &render_status(&owed, now, &zone, true),
+        );
     }
 
     #[test]
