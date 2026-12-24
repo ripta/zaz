@@ -38,6 +38,19 @@ pub(super) enum StartPhase {
     Cleaning,
 }
 
+/// What planning a group's services left for the caller to do.
+#[derive(Debug, Default)]
+pub(super) struct PlannedStarts {
+    /// The id the planned starts share.
+    pub(super) plan: u64,
+
+    /// The running services to signal for a restart.
+    pub(super) signals: Vec<usize>,
+
+    /// A hold kept back every restart, so the group restarts nothing yet.
+    pub(super) all_held: bool,
+}
+
 /// A service start that is planned and has not spawned yet.
 #[derive(Debug, Clone)]
 pub(super) struct PendingStart {
@@ -189,11 +202,23 @@ pub(super) fn record_exit(
 
     group.failed_boot[idx] = false;
 
+    // A service that exits while a save's restart is held is respawned on the new code, so the
+    // respawn is that restart. One owed only for a dependency keeps its backoff.
+    let mut held_restart = false;
+
     let (id, plan, cause) = match group.pending_starts[idx].take() {
         Some(old) => (old.id, old.plan, old.cause),
         None => {
+            held_restart = group.holds[idx].save;
+
+            let cause = if held_restart {
+                StartCause::Planned
+            } else {
+                StartCause::Crash
+            };
+
             *next_id += 1;
-            (*next_id, *next_id, StartCause::Crash)
+            (*next_id, *next_id, cause)
         }
     };
 
@@ -224,11 +249,17 @@ pub(super) fn record_exit(
         .map(|c| c.to_string())
         .unwrap_or_else(|| "?".to_string());
 
-    format!(
+    let mut message = format!(
         "exited after {:.2}s (exit code: {})",
         exit.duration.as_secs_f64(),
         exit_code
-    )
+    );
+
+    if held_restart {
+        message.push_str("; the respawn is the held restart");
+    }
+
+    message
 }
 
 /// Drop a service's pending start, and kill its cleanup hook if one is running.
@@ -439,6 +470,13 @@ fn spawn_start(
                 cx.live.remove(&start.id);
             }
 
+            // The new process runs the code on disk. A dependency's restart is settled apart,
+            // once every dependency is ready.
+            let hold = &mut group.holds[idx];
+            hold.save = false;
+            hold.since = None;
+            hold.replaced = false;
+
             let process = &mut group.state.services[idx];
             process.last_started_at = Some(cx.clock.now());
             process.pid = pid;
@@ -526,6 +564,8 @@ fn fail_start(
             fx.logs
                 .push(LogLine::daemon(&name, message).with_group(group_name.to_string()));
 
+            group.holds[idx] = Hold::default();
+
             let process = &mut group.state.services[idx];
             process.status = ProcessStatus::Failed;
             process.pid = None;
@@ -591,7 +631,7 @@ impl Engine {
     }
 
     /// A start id no other start has had.
-    fn fresh_start_id(&mut self) -> u64 {
+    pub(super) fn fresh_start_id(&mut self) -> u64 {
         self.next_start_id += 1;
 
         self.next_start_id
@@ -669,9 +709,44 @@ impl Engine {
         let spawned: Vec<String> = fx.outputs.iter().map(|out| out.process.clone()).collect();
 
         self.apply_start_effects(fx);
+        self.settle_holds_on_spawn(group_name, &spawned);
         self.settle_owed_restart_on_spawn(group_name, &spawned);
 
         moved
+    }
+
+    /// Settle what the holds of the spawned services still record.
+    ///
+    /// The spawn is the restart that a record was for, so the groups behind it restart too. A
+    /// dependency's restart stays recorded when the dependency is not ready.
+    fn settle_holds_on_spawn(&mut self, group_name: &str, spawned: &[String]) {
+        if spawned.is_empty() {
+            return;
+        }
+
+        let dependencies_ready = self.dependencies_ready(group_name);
+        let Some(group) = self.groups.get_mut(group_name) else {
+            return;
+        };
+
+        let mut cascade = false;
+
+        for (service, hold) in group.services.iter().zip(&mut group.holds) {
+            if !spawned.iter().any(|name| name == service.name()) {
+                continue;
+            }
+
+            if dependencies_ready {
+                hold.dependency = None;
+            }
+
+            cascade |= hold.cascade;
+            hold.cascade &= hold.is_owed();
+        }
+
+        if cascade {
+            self.mark_dependents_owed(group_name, Stopping::NONE);
+        }
     }
 
     /// Spawn every start that has fallen due, and move on the ones queued behind it.
@@ -870,44 +945,70 @@ impl Engine {
         self.apply_start_effects(fx);
     }
 
-    /// Plan the start or restart of a group's services.
-    ///
-    /// A service that is not running gets a pending start, chained behind the ones before it. A
-    /// running service is signalled when this is a restart and left alone when it is a start. The
-    /// group then spawns what is due, which is every start with no delay, no hook, and nothing
-    /// ahead of it.
+    /// [`Engine::restart_services`] without the cascade.
+    #[cfg(test)]
     pub(super) async fn plan_service_action(
         &mut self,
         group_name: &str,
         should_start: bool,
         chain: &mut StartChain,
     ) {
+        self.restart_services(group_name, should_start, false, chain)
+            .await;
+    }
+
+    /// Plan the start or restart of a group's services.
+    ///
+    /// A service that is not running gets a pending start, chained behind the ones before it. A
+    /// running service is signalled when this is a restart and left alone when it is a start. The
+    /// group then spawns what is due, which is every start with no delay, no hook, and nothing
+    /// ahead of it.
+    ///
+    /// The groups behind this one restart too when `cascade` is set and the restart is not held.
+    pub(super) async fn restart_services(
+        &mut self,
+        group_name: &str,
+        should_start: bool,
+        cascade: bool,
+        chain: &mut StartChain,
+    ) {
         self.drop_owed_actions(group_name);
 
-        let (plan, to_signal) = self.plan_service_starts(group_name, should_start, chain);
+        let planned = self.plan_service_starts(group_name, should_start, cascade, None, chain);
 
-        for idx in to_signal {
-            self.signal_if_unsignalled(group_name, idx, plan).await;
+        if cascade && !planned.all_held {
+            self.mark_dependents_owed(group_name, Stopping::NONE);
+        }
+
+        for idx in planned.signals {
+            self.signal_if_unsignalled(group_name, idx, planned.plan)
+                .await;
         }
 
         self.update_state();
     }
 
-    /// Plan the starts of a group's services, without awaiting, and return the plan's id with the
-    /// running services a restart still has to signal.
+    /// Plan the starts of a group's services, without awaiting, and say which running services a
+    /// restart still has to signal.
     ///
     /// Splitting the signals off lets a caller that can be cut short record the plan as done
     /// before the first await.
+    ///
+    /// A service that holds is left out of the signals, and its restart is recorded as owed.
+    /// `for_owed` names the dependency whose restart alone asked for this.
     pub(super) fn plan_service_starts(
         &mut self,
         group_name: &str,
         should_start: bool,
+        cascade: bool,
+        for_owed: Option<&str>,
         chain: &mut StartChain,
-    ) -> (u64, Vec<usize>) {
+    ) -> PlannedStarts {
         let now = Instant::now();
+        let mut planned = PlannedStarts::default();
 
         let Some(group) = self.groups.get(group_name) else {
-            return (0, Vec::new());
+            return planned;
         };
         let names: Vec<String> = group
             .services
@@ -919,7 +1020,37 @@ impl Engine {
             tracing::warn!(error = %e, "failed to drain logs ahead of a start");
         }
 
-        for name in &names {
+        for idx in 0..names.len() {
+            self.observe_exit(group_name, idx, now);
+        }
+
+        let held = if should_start {
+            vec![false; names.len()]
+        } else {
+            self.withhold_signals(group_name, cascade, for_owed, now)
+        };
+
+        // A change that waited was taken without a line, since a hold may have kept its restart.
+        let change_goes_out = self
+            .groups
+            .get_mut(group_name)
+            .is_some_and(|group| std::mem::take(&mut group.restart.change_going_out));
+
+        if change_goes_out {
+            if held.contains(&false) {
+                self.say_restart_goes_out(group_name);
+            } else if let Some(group) = self.groups.get_mut(group_name) {
+                if group.restart.owed.is_none() {
+                    group.restart.told = None;
+                }
+            }
+        }
+
+        for (idx, name) in names.iter().enumerate() {
+            if held[idx] {
+                continue;
+            }
+
             let what = if should_start {
                 "starting"
             } else {
@@ -933,19 +1064,17 @@ impl Engine {
             }
         }
 
-        let plan = self.fresh_start_id();
-        let mut to_signal = Vec::new();
+        planned.plan = self.fresh_start_id();
+        let mut installed = false;
 
         for (idx, name) in names.iter().enumerate() {
-            self.observe_exit(group_name, idx, now);
-
             let Some(group) = self.groups.get_mut(group_name) else {
-                return (plan, to_signal);
+                return planned;
             };
 
             if group.services[idx].is_running() {
-                if !should_start {
-                    to_signal.push(idx);
+                if !should_start && !held[idx] {
+                    planned.signals.push(idx);
                 }
 
                 continue;
@@ -957,26 +1086,141 @@ impl Engine {
                 tracing::info!(service = %name, "service not running, starting instead of signaling");
             }
 
-            self.install_start(group_name, idx, plan, Some(chain), now);
+            self.install_start(group_name, idx, planned.plan, Some(chain), now);
+            installed = true;
         }
+
+        planned.all_held = held.contains(&true) && planned.signals.is_empty() && !installed;
 
         if let Some(group) = self.groups.get_mut(group_name) {
             group.services_started = true;
             group.queued_start = None;
             group.waiting_trigger = None;
             group.left_to_batch = false;
+            group.restart.skips_hold = false;
         }
 
-        // Every service of the group is now signalled or has a start planned.
+        // Every service of the group is now signalled, has a start planned, or is held. A held one
+        // leaves a record in its hold, in the group's owed restart, or in a task run in progress.
         if self.dependencies_ready(group_name) {
-            self.settle_owed_restart(group_name);
+            if planned.all_held {
+                if let Some(group) = self.groups.get_mut(group_name) {
+                    group.restart.owed = None;
+                    group.restart.told = None;
+                }
+            } else {
+                self.settle_owed_restart(group_name);
+                self.say_restart_goes_out(group_name);
+            }
         }
 
         self.advance_group(group_name, now);
         self.report_waits();
         self.update_state();
 
-        (plan, to_signal)
+        planned
+    }
+
+    /// Record the restart of each service that holds its signal as of `now`, and say which did.
+    ///
+    /// A change of the group's own owes a restart unless a task run is in progress, which takes
+    /// its place. A dependency's restart is owed once the dependencies are ready. Until then the
+    /// group itself still owes it.
+    ///
+    /// A spawn may settle the group's owed restart while the run for it is still in progress. The
+    /// plan of that run then names the dependency in `for_owed`, so the signal it withholds is
+    /// recorded.
+    fn withhold_signals(
+        &mut self,
+        group_name: &str,
+        cascade: bool,
+        for_owed: Option<&str>,
+        now: Instant,
+    ) -> Vec<bool> {
+        let dependencies_ready = self.dependencies_ready(group_name);
+        let unfinished = self.has_unfinished_tasks(group_name);
+        let mut lines = Vec::new();
+
+        let Some(group) = self.groups.get_mut(group_name) else {
+            return Vec::new();
+        };
+
+        let skips = group.restart.skips_hold;
+        let dependency = match &group.restart.owed {
+            Some(owed) => dependencies_ready.then(|| owed.clone()),
+            None => for_owed.map(str::to_string),
+        };
+        let mut held = vec![false; group.services.len()];
+
+        for (idx, withheld) in held.iter_mut().enumerate() {
+            // A plan for a dependency alone leaves a task run in the place it took.
+            if for_owed.is_none() {
+                group.holds[idx].replaced = false;
+            }
+
+            if skips || !holds::holds_restart(group, idx, now) {
+                // One signalled already has nothing left to send.
+                let unsent = group.pending_starts[idx].is_none();
+
+                if group.holds[idx].is_owed() && unsent && group.services[idx].is_running() {
+                    let why = if skips {
+                        "the restart you asked for replaces it".to_string()
+                    } else {
+                        holds::why_hold_ended(group, idx)
+                    };
+                    lines.push((idx, format!("sending the held restart: {why}")));
+                }
+
+                continue;
+            }
+
+            *withheld = true;
+
+            let line = holds::held_line(group.services[idx].restart_hold());
+            let hold = &mut group.holds[idx];
+            let was_owed = hold.is_owed();
+
+            hold.since.get_or_insert(now);
+            hold.cascade |= cascade;
+
+            if dependency.is_some() {
+                hold.dependency.clone_from(&dependency);
+            }
+
+            if for_owed.is_none() {
+                hold.save = !unfinished;
+                hold.replaced = unfinished;
+            }
+
+            if !was_owed && hold.is_owed() {
+                lines.push((idx, line));
+            }
+        }
+
+        for (idx, line) in lines {
+            self.log_for_service(group_name, idx, line);
+        }
+
+        held
+    }
+
+    /// Record a restart of one service that its hold keeps back.
+    fn hold_service_restart(&mut self, group_name: &str, idx: usize, cascade: bool, now: Instant) {
+        let Some(group) = self.groups.get_mut(group_name) else {
+            return;
+        };
+
+        let line = holds::held_line(group.services[idx].restart_hold());
+        let hold = &mut group.holds[idx];
+        let was_owed = hold.is_owed();
+
+        hold.since.get_or_insert(now);
+        hold.cascade |= cascade;
+        hold.save = true;
+
+        if !was_owed {
+            self.log_for_service(group_name, idx, line);
+        }
     }
 
     /// Signal a running service to restart, unless it was signalled already.
@@ -1060,7 +1304,13 @@ impl Engine {
     /// service that failed to start, and frees the starts chained behind one stuck on a hung
     /// cleanup hook. A group that has not started its services yet is left alone, so a group
     /// still waiting on its dependencies keeps its gate.
-    pub(super) async fn restart_service(&mut self, group_name: &str, idx: usize, cascade: bool) {
+    pub(super) async fn restart_service(
+        &mut self,
+        group_name: &str,
+        idx: usize,
+        cascade: bool,
+        skips_hold: bool,
+    ) {
         let now = Instant::now();
 
         self.observe_exit(group_name, idx, now);
@@ -1075,7 +1325,25 @@ impl Engine {
                 .is_some_and(|start| start.phase == StartPhase::Exiting);
 
             if !signalled {
+                let group = self.groups.get_mut(group_name);
+                let held =
+                    group.is_some_and(|group| !skips_hold && holds::holds_restart(group, idx, now));
+
+                if held {
+                    self.hold_service_restart(group_name, idx, cascade, now);
+                    return;
+                }
+
                 let plan = self.fresh_start_id();
+
+                if self.groups[group_name].holds[idx].is_owed() {
+                    self.log_for_service(
+                        group_name,
+                        idx,
+                        "sending the held restart: the restart you asked for replaces it"
+                            .to_string(),
+                    );
+                }
 
                 // Recorded ahead of the signal, so a call cut short loses neither.
                 self.follow_direct_restart(group_name, cascade);
@@ -1129,6 +1397,11 @@ impl Engine {
             if process.pid.is_none() {
                 process.status = ProcessStatus::Pending;
             }
+        }
+
+        // A teardown leaves nothing to restart.
+        if !planned_only {
+            group.holds.fill(Hold::default());
         }
 
         self.apply_start_effects(fx);

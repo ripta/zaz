@@ -42,17 +42,35 @@ pub(super) struct RestartState {
     pub(super) at_once: bool,
 
     /// Set while the group's own tasks run for the restart it owes.
-    pub(super) running_owed: bool,
+    pub(super) running_owed: Option<String>,
+
+    /// Set when a queued rerun begins, since a change asked for it whatever the run before it was
+    /// for.
+    pub(super) change_joined: bool,
+
+    /// A change that waited was handed to an owed service action without a line. The plan of that
+    /// action says whether the restart goes out.
+    pub(super) change_going_out: bool,
+
+    /// The user asked for a restart of the group by name. It stays set until that restart has gone
+    /// out or failed, across whatever runs come first.
+    pub(super) skips_hold: bool,
 
     /// What the log last said the group waits for, so it repeats nothing.
-    told: Option<String>,
+    pub(super) told: Option<String>,
 }
 
 impl RestartState {
     /// Record how the run that begins now is carried out, in place of what an earlier run left.
     pub(super) fn begin_run(&mut self, trigger_ctx: &TriggerContext) {
         self.at_once = trigger_ctx.acts_at_once;
-        self.running_owed = trigger_ctx.runs_owed_restart;
+        self.running_owed = match &trigger_ctx.source {
+            TriggerSource::ServiceRestart { group } if trigger_ctx.runs_owed_restart => {
+                Some(group.clone())
+            }
+            _ => None,
+        };
+        self.change_joined = false;
     }
 
     /// Take over the change that waited with the build this one replaces. The owed restart is not
@@ -72,7 +90,7 @@ pub(super) fn keeps_failed(group: &ManagedGroup) -> bool {
     group.state.status == GroupStatus::Failed && last_run_failed(group)
 }
 
-fn last_run_failed(group: &ManagedGroup) -> bool {
+pub(super) fn last_run_failed(group: &ManagedGroup) -> bool {
     group
         .state
         .tasks
@@ -139,7 +157,8 @@ impl Engine {
             || self.has_owed_action(group_name)
             || group.queued_start.is_some()
             || planned
-            || window_open;
+            || window_open
+            || holds::owes_save(group);
 
         // A planned start replaces the failure. A task or a queued action has not yet.
         let failed_boot = !planned && group.failed_boot.contains(&true);
@@ -156,7 +175,7 @@ impl Engine {
         Activity {
             running,
             cascades,
-            owed: group.restart.owed.is_some(),
+            owed: group.restart.owed.is_some() || holds::owes_dependency(group),
             failed_boot,
         }
     }
@@ -175,7 +194,7 @@ impl Engine {
             || self.pending_tasks.keys().any(|id| id.starts_with(&prefix))
     }
 
-    fn has_owed_action(&self, group_name: &str) -> bool {
+    pub(super) fn has_owed_action(&self, group_name: &str) -> bool {
         self.owed_service_actions
             .iter()
             .any(|owed| owed.group == group_name)
@@ -185,7 +204,7 @@ impl Engine {
     ///
     /// A dependency that is restarting reads as neither `Ready` nor failed, whether or not its run
     /// cascades. So does one that waits for its own dependencies.
-    fn waits_for_dependency(&self, group_name: &str) -> bool {
+    pub(super) fn waits_for_dependency(&self, group_name: &str) -> bool {
         let restarting = self.restarting();
 
         self.dependency_resolver
@@ -235,7 +254,7 @@ impl Engine {
         let owed = self
             .groups
             .get(group_name)
-            .is_some_and(|group| group.restart.owed.is_some());
+            .is_some_and(|group| group.restart.owed.is_some() || holds::owes_dependency(group));
 
         if !owed {
             return false;
@@ -249,10 +268,18 @@ impl Engine {
     /// A restart a dependency caused and a queued service action of the group's own hold a pass
     /// and a failure alike, since either one replaces the boot. A task of the group's own holds
     /// only a pass. It has no result yet, and a failed boot is a failure already.
+    ///
+    /// A held restart holds both too. So does the run that took its place, since the boot it was
+    /// to replace is still about to be replaced.
     pub(super) fn settling_must_wait(&self, group_name: &str, failed: bool) -> bool {
+        let group = self.groups.get(group_name);
+        let owes_save = group.is_some_and(holds::owes_save);
+        let replaced = group.is_some_and(holds::took_held_place);
+
         self.restart_on_its_way(group_name)
             || self.has_owed_action(group_name)
-            || !failed && self.has_unfinished_tasks(group_name)
+            || owes_save
+            || (!failed || replaced) && self.has_unfinished_tasks(group_name)
     }
 
     /// Whether a failure of the group is its own result, so the groups behind it are skipped now.
@@ -271,7 +298,13 @@ impl Engine {
 
         let rerun = failure == Failure::TaskRun && self.has_unfinished_tasks(group_name);
 
-        !starting && !rerun && !self.restart_on_its_way(group_name)
+        let held = failure == Failure::Boot
+            && self.groups.get(group_name).is_some_and(|group| {
+                holds::owes_save(group)
+                    || holds::took_held_place(group) && self.has_unfinished_tasks(group_name)
+            });
+
+        !starting && !rerun && !held && !self.restart_on_its_way(group_name)
     }
 
     /// Whether the group has a readiness result still unsettled as a delayed restart of its own
@@ -280,10 +313,12 @@ impl Engine {
     ///
     /// That result stands, so it settles before the restart goes out and replaces it.
     pub(super) fn held_result_stands(&self, group_name: &str) -> bool {
-        let answered = self
-            .groups
-            .get(group_name)
-            .is_some_and(|group| group.pending_ready.is_some() && !group_holds(group));
+        // A service that sets a hold and failed its boot is about to be replaced by the restart.
+        let answered = self.groups.get(group_name).is_some_and(|group| {
+            group.pending_ready.is_some()
+                && !group_holds(group)
+                && !holds::holding_service_failed(group)
+        });
 
         answered && !self.has_unfinished_tasks(group_name) && self.has_failed_dependency(group_name)
     }
@@ -366,7 +401,9 @@ impl Engine {
     /// since failed. They are left out, and the restart stays owed until it is `Ready`.
     pub(super) fn restart_lost_its_dependency(&self, group_name: &str) -> bool {
         self.groups.get(group_name).is_some_and(|group| {
-            group.restart.running_owed && group.restart.owed.is_some() && group.services_started
+            group.restart.running_owed.is_some()
+                && group.restart.owed.is_some()
+                && group.services_started
         }) && !self.dependencies_ready(group_name)
     }
 
@@ -374,6 +411,13 @@ impl Engine {
     /// while a dependency restarts is restarted again afterwards.
     pub(super) fn follow_manual_restart(&mut self, group_name: &str) {
         self.owe_if_dependency_restarting(group_name);
+    }
+
+    /// Note that the user asked for a restart of the group by name.
+    pub(super) fn skip_hold(&mut self, group_name: &str) {
+        if let Some(group) = self.groups.get_mut(group_name) {
+            group.restart.skips_hold = true;
+        }
     }
 
     /// Note a restart of one service that the user asked for, ahead of its signal or start.
@@ -655,6 +699,24 @@ impl Engine {
 
     /// Run the change that waited, which also restarts the group.
     fn run_waiting_change(&mut self, group_name: &str, stopping: Stopping<'_>) {
+        // A group with no tasks only signals, and a hold may keep that back. The planning says
+        // whether the restart goes out, so the change is taken here without saying it.
+        let only_services = self
+            .groups
+            .get(group_name)
+            .is_some_and(|group| group.config.tasks.is_empty() && !group.services.is_empty());
+
+        if only_services {
+            if let Some(group) = self.groups.get_mut(group_name) {
+                group.restart.waiting_change = None;
+                group.restart.change_going_out = true;
+            }
+
+            self.drop_owed_actions(group_name);
+            self.queue_owed_action(group_name, None);
+            return;
+        }
+
         let Some(trigger_ctx) = self.waiting_change_context(group_name) else {
             return;
         };
@@ -664,7 +726,7 @@ impl Engine {
         if self.group_has_runnable_tasks(group_name, &trigger_ctx) {
             self.spawn_group_tasks(group_name, &trigger_ctx);
         } else if self.group_has_services(group_name) {
-            self.queue_owed_action(group_name);
+            self.queue_owed_action(group_name, None);
         } else {
             self.pass_restart_on(group_name, stopping);
         }
@@ -702,19 +764,23 @@ impl Engine {
             let trigger_ctx = self.service_restart_context(&source);
             self.spawn_group_tasks(group_name, &trigger_ctx);
         } else if restarts_services || starts_services {
-            self.queue_owed_action(group_name);
+            self.queue_owed_action(group_name, Some(source));
         } else {
             self.pass_restart_on(group_name, stopping);
         }
     }
 
     /// Queue the start or restart of a group's services, for the next run of owed actions.
-    fn queue_owed_action(&mut self, group_name: &str) {
+    ///
+    /// `for_owed` names the dependency whose restart asked for it, when no change of the group's own
+    /// did.
+    fn queue_owed_action(&mut self, group_name: &str, for_owed: Option<String>) {
         let Some(group) = self.groups.get(group_name) else {
             return;
         };
 
-        let owed = OwedAction::new(group_name, group.generation, !group.services_started, true);
+        let mut owed = OwedAction::new(group_name, group.generation, !group.services_started, true);
+        owed.for_owed = for_owed;
         self.owed_service_actions.push_back(owed);
     }
 
@@ -757,7 +823,7 @@ impl Engine {
     }
 
     /// Say that the restart a group was told to wait for is going out.
-    fn say_restart_goes_out(&mut self, group_name: &str) {
+    pub(super) fn say_restart_goes_out(&mut self, group_name: &str) {
         let told = self
             .groups
             .get_mut(group_name)
@@ -775,7 +841,9 @@ impl Engine {
         let mut reasons = Vec::new();
 
         for (group_name, group) in &self.groups {
-            let waits = group.restart.owed.is_some() || group.restart.waiting_change.is_some();
+            let waits = group.restart.owed.is_some()
+                || group.restart.waiting_change.is_some()
+                || holds::owes_dependency(group);
 
             if !waits {
                 continue;
@@ -813,7 +881,7 @@ impl Engine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::tests::{
         create_test_engine, group_of, group_status, pump_until, read_trace, svc, test_config,
     };
@@ -823,7 +891,7 @@ mod tests {
     use zaz_config::{Group, ServiceCommand, TaskCommand};
     use zaz_watch::{FileEvent, FileEventKind};
 
-    fn saved(path: &str) -> Vec<FileEvent> {
+    pub(in crate::engine) fn saved(path: &str) -> Vec<FileEvent> {
         vec![FileEvent {
             path: PathBuf::from(path),
             kind: FileEventKind::Modified,
@@ -831,18 +899,18 @@ mod tests {
         }]
     }
 
-    async fn save(engine: &mut Engine, path: &str) {
+    pub(in crate::engine) async fn save(engine: &mut Engine, path: &str) {
         engine.route_changes(saved(path)).await.unwrap();
     }
 
     /// One service group that watches `*.<name>`.
-    fn service_group(name: &str, deps: &[&str]) -> Group {
+    pub(in crate::engine) fn service_group(name: &str, deps: &[&str]) -> Group {
         let mut group = group_of(name, deps, vec![svc(name, "sleep 30")]);
         group.patterns = vec![format!("*.{name}")];
         group
     }
 
-    fn task_group(name: &str, deps: &[&str], command: &str) -> Group {
+    pub(in crate::engine) fn task_group(name: &str, deps: &[&str], command: &str) -> Group {
         let mut group = group_of(name, deps, vec![]);
         group.patterns = vec![format!("*.{name}")];
         group.tasks = vec![TaskCommand::new(format!("{name}-task"), command)];
@@ -850,18 +918,18 @@ mod tests {
     }
 
     /// A service that reads ready only while `gate` exists, so a test says when a boot ends.
-    fn gated(name: &str, gate: &Path) -> ServiceCommand {
+    pub(in crate::engine) fn gated(name: &str, gate: &Path) -> ServiceCommand {
         let mut service = svc(name, "sleep 30");
         service.ready_check = Some(format!("test -f '{}'", gate.display()));
         service.ready_poll_interval = Some(zaz_config::HumanDuration::from_millis(10));
         service
     }
 
-    fn pid(engine: &Engine, group: &str) -> Option<u32> {
+    pub(in crate::engine) fn pid(engine: &Engine, group: &str) -> Option<u32> {
         engine.groups[group].services[0].pid()
     }
 
-    fn all_ready(engine: &mut Engine, groups: &[&str]) -> bool {
+    pub(in crate::engine) fn all_ready(engine: &mut Engine, groups: &[&str]) -> bool {
         engine.running_tasks.is_empty()
             && groups.iter().all(|name| {
                 let group = &engine.groups[*name];
@@ -871,13 +939,13 @@ mod tests {
             })
     }
 
-    async fn settle(engine: &mut Engine, groups: &[&str]) {
+    pub(in crate::engine) async fn settle(engine: &mut Engine, groups: &[&str]) {
         let done = pump_until(engine, |e| all_ready(e, groups)).await;
         assert!(done, "never settled: {:?}", engine.state().groups);
     }
 
     /// Run a fixed number of ticks, for an assertion that something did not happen.
-    async fn tick(engine: &mut Engine, times: usize) {
+    pub(in crate::engine) async fn tick(engine: &mut Engine, times: usize) {
         for _ in 0..times {
             engine.check_services().await.unwrap();
             engine.process_task_completions().await;
@@ -885,7 +953,7 @@ mod tests {
         }
     }
 
-    fn logged(engine: &mut Engine, process: &str, prefix: &str) -> usize {
+    pub(in crate::engine) fn logged(engine: &mut Engine, process: &str, prefix: &str) -> usize {
         engine.process_incoming_logs().unwrap();
         engine
             .get_logs(process, None)
@@ -1209,7 +1277,7 @@ mod tests {
         engine.shutdown().await.unwrap();
     }
 
-    fn has_nothing_waiting(engine: &mut Engine, groups: &[&str]) -> bool {
+    pub(in crate::engine) fn has_nothing_waiting(engine: &mut Engine, groups: &[&str]) -> bool {
         all_ready(engine, groups)
             && engine.owed_service_actions.is_empty()
             && groups.iter().all(|name| {
@@ -1219,7 +1287,7 @@ mod tests {
     }
 
     /// Pump until `done`, and count the new processes the group's first service had on the way.
-    async fn count_respawns(
+    pub(in crate::engine) async fn count_respawns(
         engine: &mut Engine,
         group: &str,
         before: Option<u32>,
@@ -1241,7 +1309,7 @@ mod tests {
     }
 
     /// Read the clock far enough ahead that the group's readiness window is over.
-    async fn expire(engine: &mut Engine, group: &str) {
+    pub(in crate::engine) async fn expire(engine: &mut Engine, group: &str) {
         for _ in 0..200 {
             engine
                 .check_services_at(Instant::now() + Duration::from_secs(120))
@@ -1259,31 +1327,31 @@ mod tests {
     }
 
     /// A gated service whose window outlasts every forced clock reading but the ones meant for it.
-    fn gated_for(name: &str, gate: &Path, timeout_ms: u64) -> ServiceCommand {
+    pub(in crate::engine) fn gated_for(name: &str, gate: &Path, timeout_ms: u64) -> ServiceCommand {
         let mut service = gated(name, gate);
         service.ready_timeout = Some(zaz_config::HumanDuration::from_millis(timeout_ms));
         service
     }
 
     /// A service group whose boot waits for the gate file.
-    fn gated_group(name: &str, deps: &[&str], gate: &Path) -> Group {
+    pub(in crate::engine) fn gated_group(name: &str, deps: &[&str], gate: &Path) -> Group {
         let mut group = service_group(name, deps);
         group.services = vec![gated_for(name, gate, 60_000)];
         group
     }
 
-    fn touch(path: &Path) {
+    pub(in crate::engine) fn touch(path: &Path) {
         std::fs::write(path, "").unwrap();
     }
 
-    fn remove(path: &Path) {
+    pub(in crate::engine) fn remove(path: &Path) {
         std::fs::remove_file(path).unwrap();
     }
 
     /// A task that records its run, waits for `go`, and fails while `fail` exists.
     ///
     /// The wait also ends with the test's directory, so a failed test leaves no loop behind.
-    fn held_open(trace: &Path, go: &Path, fail: &Path) -> String {
+    pub(in crate::engine) fn held_open(trace: &Path, go: &Path, fail: &Path) -> String {
         let dir = go.parent().unwrap_or(go);
 
         format!(
@@ -1297,7 +1365,7 @@ mod tests {
     }
 
     /// An `on_change_only` task that records the files it was given.
-    fn recorder(trace: &Path) -> TaskCommand {
+    pub(in crate::engine) fn recorder(trace: &Path) -> TaskCommand {
         let mut task = TaskCommand::new(
             "record",
             format!("echo ${{zaz:files}} >> '{}'", trace.display()),
@@ -1306,7 +1374,7 @@ mod tests {
         task
     }
 
-    fn kill(pid: Option<u32>) {
+    pub(in crate::engine) fn kill(pid: Option<u32>) {
         let status = std::process::Command::new("kill")
             .args(["-9", &pid.expect("a running service").to_string()])
             .status()
@@ -2085,7 +2153,7 @@ mod tests {
     }
 
     /// Kill the group's first service, and tick until the exit has been recorded.
-    async fn crash_and_see_it(engine: &mut Engine, group: &str) {
+    pub(in crate::engine) async fn crash_and_see_it(engine: &mut Engine, group: &str) {
         let killed = pid(engine, group);
         kill(killed);
 
@@ -2411,7 +2479,7 @@ mod tests {
         }
     }
 
-    async fn until_running(engine: &mut Engine, task: &str) {
+    pub(in crate::engine) async fn until_running(engine: &mut Engine, task: &str) {
         let running = pump_until(engine, |e| e.running_tasks.contains(task)).await;
         assert!(running, "{task} never ran: {:?}", engine.state().groups);
     }
@@ -2928,7 +2996,7 @@ mod tests {
     }
 
     /// Read the clock two minutes ahead until the boot of the group's service has timed out.
-    async fn expire_service(engine: &mut Engine, group: &str) {
+    pub(in crate::engine) async fn expire_service(engine: &mut Engine, group: &str) {
         for _ in 0..200 {
             if engine.groups[group].state.services[0].status == ProcessStatus::Failed {
                 return;
