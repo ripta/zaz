@@ -601,3 +601,177 @@ fn process_filter_against_persisted_logs() {
 
     drop(guard);
 }
+
+const NO_LOG_STATE_DIR: &str = "no state directory for the sqlite log backend";
+const NO_RUN_STATE_DIR: &str = "no state directory for the run record";
+
+/// A foreground daemon with `backend = "sqlite"`, run until it serves and then stopped.
+struct StateRun {
+    temp: TempDir,
+    log: String,
+}
+
+impl StateRun {
+    /// Run the daemon with only `envs` to find a state directory with. `{home}` in a value stands
+    /// for an absolute directory outside the project. The daemon's working directory is the
+    /// project, which is where a relative state path would land.
+    fn new(envs: &[(&str, &str)]) -> Self {
+        let temp = TempDir::new().expect("tempdir");
+        let xdg = xdg_dirs(&temp);
+        write_user_config(&xdg);
+
+        let project = temp.path().join("project");
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&project).expect("create project dir");
+        std::fs::create_dir_all(&home).expect("create home dir");
+
+        let config = project.join("zaz.toml");
+        let socket = project.join("z.sock");
+        let log_path = temp.path().join("daemon.log");
+        write_config(
+            &config,
+            "[[group]]\nname = \"g\"\npatterns = []\ntasks = [{ name = \"noop\", command = \"true\" }]\n",
+        );
+
+        let log_file = std::fs::File::create(&log_path).expect("create daemon log");
+        let mut command = Command::new(zaz_bin());
+        command
+            .arg("--config")
+            .arg(&config)
+            .arg("--socket")
+            .arg(&socket)
+            .args(["daemon", "--quiet"])
+            .current_dir(&project)
+            .env_remove("HOME")
+            .env_remove("XDG_STATE_HOME")
+            .env("XDG_CONFIG_HOME", &xdg.config)
+            .stdin(Stdio::null())
+            .stdout(log_file.try_clone().expect("clone daemon log"))
+            .stderr(log_file);
+        for (key, value) in envs {
+            command.env(key, value.replace("{home}", &home.display().to_string()));
+        }
+        let mut daemon = command.spawn().expect("spawn zaz daemon");
+
+        let client = |subcommand: &str| {
+            support::run_zaz(
+                &project,
+                &[
+                    "--socket",
+                    socket.to_str().expect("utf-8 socket"),
+                    subcommand,
+                ],
+            )
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !String::from_utf8_lossy(&client("status").stdout).contains("Daemon Status: Running")
+        {
+            if Instant::now() >= deadline {
+                daemon.kill().ok();
+                let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+                panic!("the daemon never served:\n{log}");
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        client("stop");
+        await_child_exit(&mut daemon, "zaz daemon");
+
+        let log = std::fs::read_to_string(&log_path).expect("read daemon log");
+        Self { temp, log }
+    }
+
+    /// Every SQLite database and run record directory the daemon left, relative to the temp root
+    /// and sorted. A clean shutdown removes the run record itself, so its directory is what shows
+    /// that one was written.
+    fn state_paths(&self) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut pending = vec![self.temp.path().to_path_buf()];
+
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read dir") {
+                let path = entry.expect("dir entry").path();
+                let relative = || path.strip_prefix(self.temp.path()).unwrap().to_path_buf();
+
+                if path.is_dir() {
+                    if path.file_name() == Some(OsStr::new("runs")) {
+                        found.push(relative());
+                    }
+                    pending.push(path);
+                } else if path.extension() == Some(OsStr::new("sqlite3")) {
+                    found.push(relative());
+                }
+            }
+        }
+
+        found.sort();
+        found
+    }
+
+    fn warnings(&self, needle: &str) -> usize {
+        self.log
+            .lines()
+            .filter(|line| line.contains(needle))
+            .count()
+    }
+}
+
+/// With no absolute state directory to be had, the daemon still serves, keeps its logs in memory,
+/// and writes no database and no run record. A relative path would resolve against the working
+/// directory, which can sit inside a watched tree. Each case is one way to have no state
+/// directory. The scan covers only the test's own directories, so the backend line in the log is
+/// what shows that no database was opened anywhere else. This cannot show that the hot buffer
+/// still serves reads; the memory backend's own tests do.
+#[test]
+fn no_state_directory_keeps_state_files_out_of_the_working_directory() {
+    let cases: [&[(&str, &str)]; 5] = [
+        &[],
+        &[("XDG_STATE_HOME", "relstate")],
+        &[("XDG_STATE_HOME", "")],
+        &[("HOME", "relhome")],
+        &[("HOME", "")],
+    ];
+
+    for envs in cases {
+        let run = StateRun::new(envs);
+
+        assert_eq!(
+            run.state_paths(),
+            Vec::<PathBuf>::new(),
+            "{envs:?} left state files:\n{}",
+            run.log
+        );
+        assert_eq!(run.warnings(NO_LOG_STATE_DIR), 1, "{envs:?}:\n{}", run.log);
+        assert_eq!(run.warnings(NO_RUN_STATE_DIR), 1, "{envs:?}:\n{}", run.log);
+        assert_eq!(
+            run.warnings("backend=\"memory\""),
+            1,
+            "{envs:?}:\n{}",
+            run.log
+        );
+        assert_eq!(
+            run.warnings("backend=\"sqlite\""),
+            0,
+            "{envs:?}:\n{}",
+            run.log
+        );
+    }
+}
+
+/// A relative `XDG_STATE_HOME` is not a state directory, so the daemon passes over it for `HOME`.
+/// The database and the run record land under `$HOME/.local/state`, and nothing lands under the
+/// relative path.
+#[test]
+fn a_relative_xdg_state_home_is_passed_over_for_home() {
+    let run = StateRun::new(&[("XDG_STATE_HOME", "relstate"), ("HOME", "{home}")]);
+
+    let paths = run.state_paths();
+    assert_eq!(paths.len(), 2, "{paths:?}\n{}", run.log);
+    assert!(
+        paths[0].starts_with("home/.local/state/zaz/logs"),
+        "{paths:?}"
+    );
+    assert_eq!(paths[1], Path::new("home/.local/state/zaz/runs"));
+    assert_eq!(run.warnings(NO_LOG_STATE_DIR), 0, "{}", run.log);
+    assert_eq!(run.warnings(NO_RUN_STATE_DIR), 0, "{}", run.log);
+}

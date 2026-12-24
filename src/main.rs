@@ -220,21 +220,9 @@ const DEBUG_LOG_ROTATE_BYTES: u64 = 10 * 1024 * 1024;
 const DEBUG_LOG_ROTATE_KEEP: usize = 5;
 const DEBUG_LOG_DIR_BUDGET_BYTES: u64 = 200 * 1024 * 1024;
 
-fn user_state_dir() -> PathBuf {
-    if let Ok(xdg_state_home) = std::env::var("XDG_STATE_HOME") {
-        return PathBuf::from(xdg_state_home).join("zaz");
-    }
-
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".local/state/zaz");
-    }
-
-    let user = std::env::var("USER").unwrap_or_else(|_| "unknown".to_string());
-    PathBuf::from(format!("/tmp/zaz-{}", user))
-}
-
 fn ensure_log_parent_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
+        zaz_daemon::secure_fallback(parent, true)?;
         std::fs::create_dir_all(parent)?;
     }
 
@@ -242,7 +230,7 @@ fn ensure_log_parent_dir(path: &Path) -> Result<()> {
 }
 
 fn default_debug_log_path(kind: DebugLogKind) -> Result<PathBuf> {
-    let path = user_state_dir().join(kind.filename());
+    let path = zaz_daemon::log_dir().join(kind.filename());
     ensure_log_parent_dir(&path)?;
     Ok(path)
 }
@@ -1182,11 +1170,18 @@ async fn run_daemon(
 
     // The socket is this daemon's from here, so the record kept for it belongs to a run that is
     // over. A record is only ever left by a run that did not end cleanly.
-    let run_record = RunRecord::path_for_socket(socket_path);
-    if let Some(previous) = RunRecord::take(&run_record) {
-        previous.report();
+    match RunRecord::path_for_socket(socket_path) {
+        Some(run_record) => {
+            if let Some(previous) = RunRecord::take(&run_record) {
+                previous.report();
+            }
+            host.record_run_at(run_record);
+        }
+        None => tracing::warn!(
+            "no state directory for the run record: set XDG_STATE_HOME or HOME to an absolute \
+             path. This run is not recorded"
+        ),
     }
-    host.record_run_at(run_record);
 
     host.begin_first_load();
 

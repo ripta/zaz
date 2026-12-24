@@ -30,6 +30,7 @@ use crate::log_storage::{
     page_anchors_at_before, LogQuery, LogQueryResult, LogStorage, LogStorageStats, NumberedPage,
     NumberedRead,
 };
+use crate::state_dir::state_dir_base;
 
 /// Latest schema version this build understands.
 ///
@@ -790,11 +791,16 @@ fn select_numbered(
 /// socket does, so SQLite WAL / SHM siblings cannot leak into project
 /// trees or network mounts.
 ///
+/// `None` when the user has no state directory. There is then nowhere outside the project to
+/// keep the database, and the caller keeps its logs in memory.
+///
 /// Identity is keyed by the canonicalized config path so unrelated
 /// projects do not share log history. The directory tree is created
 /// with `0o700` permissions on first use.
-pub fn db_path_for_config(config_path: &Path) -> PathBuf {
-    db_path_in_base(&state_dir_base(), config_path)
+pub fn db_path_for_config(config_path: &Path) -> Option<PathBuf> {
+    let base = state_dir_base()?;
+
+    Some(db_path_in_base(&base, config_path))
 }
 
 #[cfg(test)]
@@ -804,18 +810,6 @@ impl SqliteLogStorage {
     pub(crate) fn conn_for_test(&self) -> &Connection {
         &self.conn
     }
-}
-
-pub(crate) fn state_dir_base() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg);
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".local/state");
-    }
-    PathBuf::from(".")
 }
 
 fn db_path_in_base(base: &Path, config_path: &Path) -> PathBuf {

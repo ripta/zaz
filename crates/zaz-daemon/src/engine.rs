@@ -1910,12 +1910,26 @@ impl Engine {
                 });
             }
 
-            match user_config.log_storage.backend {
-                LogStorageBackend::Memory => {
-                    tracing::info!(backend = "memory", "log storage backend selected");
-                }
+            let db_path = match user_config.log_storage.backend {
+                LogStorageBackend::Memory => None,
                 LogStorageBackend::Sqlite => {
                     let db_path = crate::log_storage_sqlite::db_path_for_config(&config_path);
+                    if db_path.is_none() {
+                        tracing::warn!(
+                            "no state directory for the sqlite log backend: set XDG_STATE_HOME \
+                             or HOME to an absolute path. Logs stay in memory for this run"
+                        );
+                    }
+
+                    db_path
+                }
+            };
+
+            match db_path {
+                None => {
+                    tracing::info!(backend = "memory", "log storage backend selected");
+                }
+                Some(db_path) => {
                     let policy = crate::log_storage_sqlite::RetentionPolicy {
                         max_size_bytes: user_config.log_storage.sqlite.max_size_bytes(),
                         max_lines_per_process: user_config.log_storage.sqlite.max_lines_per_process,
