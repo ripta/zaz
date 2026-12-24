@@ -19,7 +19,7 @@ reference it without hand-syncing.
 zaz check
 zaz                           # default TUI mode
 zaz daemon                    # foreground daemon
-zaz restart web vite          # restart just the vite service
+zaz restart web               # rerun the typecheck, then restart vite
 ```
 
 ## See also
