@@ -691,6 +691,11 @@ group when no name is given. The daemon executes the same startup hook
 chain it ran at boot, so `restart` is the supported way to
 re-run prep tasks without bouncing the daemon itself.
 
+Restarting one group also restarts the groups behind it through `depends_on`.
+Each restarts once, after every dependency of its own that is restarting is
+`Ready` again. See
+[Dependency order](configuration.md#dependency-order).
+
 Exits `1` when no daemon is running on the resolved socket, when the named
 group does not exist, or when the daemon API returns an error.
 
