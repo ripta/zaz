@@ -443,6 +443,14 @@ modd defaults to `SIGHUP` when no signal flag is given; zaz defaults to
 no `signal` field will receive `SIGTERM` on restart instead of `SIGHUP`.
 Set `signal = "SIGHUP"` explicitly to preserve the modd behavior.
 
+### Task time limit
+
+zaz puts a time limit on every task run. When neither the task nor
+`[settings]` sets a `run_timeout`, zaz stops a run at 4 hours and marks it
+failed. A `prep` command that needs longer takes a `run_timeout` longer than
+any run on its task, such as `"100y"`. Services have no time limit. See
+[Time limits](../configuration.md#time-limits).
+
 ### PTY allocation
 
 zaz allocates a PTY for services by default; modd does not. A service
@@ -607,7 +615,7 @@ working_dir = "./ui"
    another, or must not run after another fails.
 4. After conversion, re-read [Behavioral differences](#behavioral-differences)
    with the converted config in hand. The defaults that change silently
-   (`signal`, PTY, ignore list) are easy to miss.
+   (`signal`, task time limit, PTY, ignore list) are easy to miss.
 
 ## See also
 

@@ -32,9 +32,10 @@ subcommand agrees on both the config and the daemon it addresses. See
 
 Project config rejects unknown keys at every level, in TOML and JSON. Each
 unknown key is a validation error with the code `unknown_key` and a
-did-you-mean hint. TOML errors carry a line and column. Every unknown key in
-the file is reported in one pass. There is no `version` field; schema
-evolution is backwards-compatible by policy. See the schema-evolution
+did-you-mean hint. A `run_timeout` on a group or a service gets a hint that
+says where the key applies instead. TOML errors carry a line and column. Every
+unknown key in the file is reported in one pass. There is no `version` field;
+schema evolution is backwards-compatible by policy. See the schema-evolution
 rationale in `docs/architecture.md`.
 
 Older zaz versions dropped an unknown top-level or group-level TOML key
@@ -48,6 +49,12 @@ release is the minimum version. v2026.7.1 rejects these keys in
 `[settings]`, on a task, or on a service. It drops them from a group in a TOML
 config without an error, and starts that group's processes with no loaded
 environment. Check the version before you share a config that uses them.
+
+A config that sets `run_timeout`, on a task or in `[settings]`, needs a zaz
+release after v2026.7.1. The first such release is the minimum version.
+v2026.7.1 rejects the key in both places. That first release is also the first
+to stop a task with no `run_timeout` at 4 hours. See
+[Time limits](#time-limits).
 
 This is a deliberate contrast with [user config](user-configuration.md),
 which is permissive and falls back to defaults on parse failure. Project
@@ -79,6 +86,7 @@ Global settings that apply to the whole config.
 | `env_watch` | array of string | empty | Files whose changes re-run `env_command`. Requires `env_command`. |
 | `env_passthrough` | array of string | empty | Extra inherited variable names or `PREFIX_*` patterns that the base environment keeps. |
 | `env_command_timeout` | duration | `120s` | Deadline for each `env_command`. Requires an `env_command` somewhere in the config. |
+| `run_timeout` | string or duration | `"auto"` | Time limit of a task run whose task sets none. Takes `"auto"` or a duration. See [Time limits](#time-limits). |
 
 `debounce` and `env_command_timeout` accept the forms described in
 [Duration parsing](#duration-parsing). The `env_*` fields have their own
@@ -277,7 +285,8 @@ dependency takes to be `Ready`. A long or hung task in a dependency holds the
 groups behind it, and saves to them. So does a service with a `ready_check`
 that keeps crashing before its restart has passed the check. A
 [`restart_hold`](#holding-a-restart-during-a-boot) in a dependency adds to that
-wait.
+wait. A hung task is stopped at its [`run_timeout`](#time-limits). The stop
+fails its group, and the rules above for a failed dependency then apply.
 
 ## Tasks (`[[group.task]]`)
 
@@ -288,6 +297,7 @@ Tasks run to completion. Each task lives inside a group.
 | `name` | string | derived | Display name. Derived from `command` when unset; see below. Unique among the group's tasks and services. |
 | `command` | string | required | Shell command to run; non-empty. |
 | `on_change_only` | bool | `false` | When `true`, the task does not run on initial startup, only on file changes. |
+| `run_timeout` | string or duration | inherits | Time limit of a run. Takes `"auto"` or a duration. Unset takes the `[settings]` value. See [Time limits](#time-limits). |
 | `silence` | enum | `none` | Which output streams to hide from displays. Hidden lines stay in the log store, and the API returns them. `zaz task` prints them if the task fails. See [`Silence`](#silence). |
 | `working_dir` | string | inherits | Overrides the group's `working_dir` for this task. A relative path resolves against the config directory. |
 | `env` | table | empty | Per-task variables; merged on top of the group's `env`. |
@@ -301,6 +311,116 @@ words up to the first character in `-`, `$`, `|`, `>`, or `<`. So
 and `cargo -V` both derive to `cargo` and would collide. The
 duplicate-task-name validator detects this and points at the
 `name` field as a fix.
+
+### Time limits
+
+Every task run has a time limit. A task's own `run_timeout` sets it. A task
+that sets none takes the `[settings]` `run_timeout`. With neither, the limit is
+`"auto"`. A group has no `run_timeout`, and neither does a service. No value
+turns the limit off.
+
+The key takes `"auto"` or a duration, in the forms under
+[Duration parsing](#duration-parsing). Zero is rejected.
+
+```toml
+[settings]
+run_timeout = "1h"
+
+[[group]]
+name = "backend"
+patterns = ["**/*.rs"]
+
+[[group.task]]
+name = "test"
+command = "cargo test"
+run_timeout = "15m"
+
+[[group.task]]
+name = "soak"
+command = "./scripts/soak.sh"
+run_timeout = "100y"
+```
+
+To let a task run longer than the default, give it a `run_timeout` longer than
+any run, such as `"100y"`.
+
+A bare integer is milliseconds, as for every duration key. `run_timeout = 900`
+stops each run after 900 milliseconds. The log line for the stop then reads
+`900ms`.
+
+#### `"auto"`
+
+`"auto"` is an automatic behavior built into zaz. It does not name a value.
+Today the behavior is a fixed limit of 4 hours. A later zaz may change it, and
+a config on `"auto"` follows with no edit. A config that wants a fixed limit
+sets a duration. A task can write `"auto"` to get this behavior even when
+`[settings]` holds a duration.
+
+A run on `"auto"` that passes 30 minutes gets one warning in the task's log:
+
+```text
+warning: running for 30m, and will be stopped in 3h 30m at its limit of 4h (process group 4242). Run time counts only while the machine is awake. To change the limit for this run, set run_timeout to a duration and run `zaz reload`.
+```
+
+With notifications on, the warning also sends a
+[desktop notification](user-configuration.md#notifications). A duration in force
+for the task silences the warning. A healthy task on `"auto"` that runs past 30
+minutes warns on every run until a duration is in force for it.
+
+#### When a run passes its limit
+
+zaz sends SIGTERM to the task's process group. It sends SIGKILL two seconds
+later to whatever remains. Once the task's shell has exited and its output is
+closed, zaz kills what is left at once.
+
+The run is `Failed`, even if the command then exits `0`. The group fails as it
+does for any failed task. A rerun queued behind the run then starts. The task's
+log names the limit, in place of the line that says how the process ended:
+
+```text
+failed: stopped after passing its run_timeout of 15m
+```
+
+A limit that came from `"auto"` reads
+`failed: stopped after passing its run_timeout of 4h ("auto")`.
+
+A file change never cuts a run short. It queues one rerun, which starts when
+the run ends or is stopped at its limit. Run time counts only while the machine
+is awake.
+
+[`zaz task`](cli.md#zaz-task) applies the same limits.
+
+#### Changing the limit of a run in flight
+
+Nothing watches the config file, so saving it changes nothing.
+[`zaz reload`](cli.md#zaz-reload) applies the new limit to a run in flight,
+measured from that run's start. A run already past the limit is stopped as soon
+as the reload applies the config. Removing a task's `run_timeout` puts its run
+under the `[settings]` value. A run that a reload moves onto `"auto"` after 30
+minutes is warned at once. No run is warned twice.
+
+The reload does more than change the limit. A change to a task's `run_timeout`
+rebuilds its group, so the group's services restart and its startup tasks
+rerun. A change to the `[settings]` `run_timeout`, like any `[settings]`
+change, rebuilds every group, with the same restarts and reruns.
+
+Tightening a limit can stop a healthy run in flight. The run fails, and sends a
+failure notification when those are on. A reload does not rerun an
+`on_change_only` task, so such a run is stopped with no rerun. There are two
+exceptions. A rerun that a save had already queued still starts. A group
+rebuilt while [a file change to it was waiting](#lifecycle-hooks) runs that
+change, `on_change_only` tasks included.
+
+A run whose task the reload removes or renames keeps the limit it started with.
+
+#### Use `run_timeout`, not a `timeout` wrapper
+
+Bound a task with `run_timeout`, not with GNU `timeout` in its command. A
+`timeout` that the shell does not exec moves into a process group of its own.
+That happens to one in a pipe. Under some shells, such as macOS `/bin/sh`, it
+also happens to one after `&&` or `;`. zaz's stop then misses the command, at a
+limit and at shutdown. The run is recorded as ended while the command keeps
+going, and a rerun can start beside it.
 
 ## Services (`[[group.service]]`)
 
@@ -1148,7 +1268,8 @@ Duration-typed fields (`debounce`, `delay`, `stop_timeout`, `kill_timeout`,
   compatibility; new configs should prefer the human-readable form.
 
 `restart_hold` accepts the first two forms, beside `"off"` and `"until_ready"`.
-It has no `*_ms` alias.
+It has no `*_ms` alias. `run_timeout` accepts the first two forms, beside
+`"auto"`. It has no `*_ms` alias either.
 
 ```toml
 [settings]
@@ -1209,6 +1330,10 @@ rejected rather than accepted and ignored.
 explicit `restart_hold = "off"` is allowed alone. A zero `ready_poll_interval`
 is rejected separately, because it would run the check back to back with no
 pause. A zero `ready_timeout` is allowed: it means one check, then give up.
+
+A zero `run_timeout` is rejected, because it would stop every run at once. An
+invalid one is anything but `"auto"` or a duration. In both errors, `{owner}`
+is `settings` or `group '{g}': task '{n}'`, and a hint says what to write.
 
 Unknown-dependency errors include a "did you mean '{x}'?" hint when a
 group name within Levenshtein distance 2 exists, otherwise an
