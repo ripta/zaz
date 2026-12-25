@@ -1592,7 +1592,7 @@ struct ManagedGroup {
     /// Only the cascade of a failed boot sets it. A new start of the service clears its entry, and
     /// a new run of the group, a `Ready`, a skip, or a wait clears them all. A run of a single task
     /// replaces no boot, so it leaves them. A service that reads `Failed` alone says nothing, since
-    /// a respawn can time out under a group that stays `Ready`.
+    /// it still does after a new run of the group has replaced its failed boot.
     failed_boot: Vec<bool>,
 
     /// Which build of the group this is. A run records the generation it spawned under, and a
@@ -1606,6 +1606,9 @@ struct ManagedGroup {
     /// Only the group's first `Ready` is gated. A group that already reached it stays there
     /// while a crashed service respawns and checks again, the same way it stays `Ready` while
     /// a crashed service sits in backoff.
+    ///
+    /// A respawn that then fails its check settles the group as failed. The debt is recorded at
+    /// that failure.
     pending_ready: Option<PendingReady>,
 
     /// Whether this instance of the group reached `Ready` and has not failed since.
@@ -3755,6 +3758,19 @@ impl Engine {
                             tick_readiness(service, group_name, now, &expander, &log_tx).await
                         {
                             group.state.services[idx].status = status;
+
+                            // Nothing else settles a crash respawn of a `Ready` group. The debt is
+                            // recorded only now, since an open window would count the group as
+                            // restarting and hold the groups behind it.
+                            //
+                            // A waiting group keeps waiting, since its own start is still to come.
+                            if status == ProcessStatus::Failed
+                                && group.standing() != Standing::Waiting
+                            {
+                                group
+                                    .pending_ready
+                                    .get_or_insert(PendingReady { cascade: false });
+                            }
                         }
                     }
                 }
@@ -3798,7 +3814,8 @@ impl Engine {
     ///
     /// A service that crashes before its group's first `Ready` has a pending restart, which holds
     /// the group short of `Ready` until the respawn passes its checks. A group that already
-    /// reached `Ready` keeps it while a crashed service waits.
+    /// reached `Ready` keeps it while a crashed service waits and checks again, until a respawn
+    /// fails its check.
     async fn settle_group_readiness(
         &mut self,
         group_name: &str,

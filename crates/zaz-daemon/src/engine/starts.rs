@@ -465,6 +465,9 @@ fn spawn_start(
 
             let awaiting = service.awaiting_readiness();
             let pid = service.pid();
+            let crashed = group.pending_starts[idx]
+                .as_ref()
+                .is_some_and(|start| start.cause == StartCause::Crash);
 
             if let Some(start) = group.pending_starts[idx].take() {
                 cx.live.remove(&start.id);
@@ -492,8 +495,20 @@ fn spawn_start(
 
             // A group whose services are still proving themselves has not finished starting. One
             // that already reached `Ready` keeps it, as it does through a backoff.
-            if awaiting && !group.reached_ready && !restarts::keeps_failed(group) {
+            //
+            // A crash leaves a waiting group waiting, since its own start is still to come.
+            let waits = crashed && group.standing() == Standing::Waiting;
+
+            if awaiting && !group.reached_ready && !waits && !restarts::keeps_failed(group) {
                 group.state.status = GroupStatus::Running;
+
+                // A group that failed or was skipped owes no `Ready` any more, so the respawn of
+                // a crashed service has to owe one again for its check to settle the group.
+                if crashed {
+                    group
+                        .pending_ready
+                        .get_or_insert(PendingReady { cascade: false });
+                }
             }
         }
         Ok(false) => {

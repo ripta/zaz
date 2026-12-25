@@ -706,8 +706,8 @@ it in `depends_on` wait on that, which is the point of the feature: a
 dependent starts, or restarts, once the thing it depends on can actually take
 work. A check that runs out its window makes its group `Failed` and every group
 waiting behind it `Skipped`, unless an owed restart holds that result back, as
-described below. A crash respawn after the group reached `Ready` is
-different, and is covered below. A running group that waits to restart behind a
+described below. A crash respawn after the group reached `Ready` is covered
+below. A running group that waits to restart behind a
 failed group is not skipped, except under `zaz restart` with no group. That
 command marks it `Skipped` while its old services keep running, and its restart
 stays waiting.
@@ -766,10 +766,13 @@ without a check.
 
 A group that has reached `Ready` keeps it while a crashed service respawns and
 checks again, the same way it stays `Ready` through a restart backoff. A timeout
-on that respawn marks the service `Failed`. The group stays `Ready`, and nothing
-is skipped. A crash while a restart of the group is still in progress is
-different, and a timeout there fails the group. A group that fails or is skipped
-loses that, so its next run is gated again.
+on that respawn fails the group, and the groups waiting behind it are skipped.
+Groups that already run keep running. Their restarts then wait for the failed
+group, as [Dependency order](#dependency-order) describes.
+
+A group that fails or is skipped is gated again on its next run. A service with
+a `ready_check` that crashes in such a group can end the failure too. The group
+is `Ready` once the respawn passes its check, unless its last task run failed.
 
 The service's own log names the check once per window, then carries either
 the pass or the give-up. The give-up line quotes the last failing probe's

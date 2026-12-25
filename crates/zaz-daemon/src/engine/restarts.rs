@@ -3308,10 +3308,11 @@ pub(super) mod tests {
         QueuedRerun,
     }
 
-    /// A crash respawn of a `Ready` `c` times out, which fails the service and not the group. A
-    /// task run of `c` then fails, and `c` reads `Failed` while another run of the task is in
-    /// progress. `d` waits for that run, and starts once it passes. Catches a task failure that
-    /// reads as a failed boot because a service of the group reads `Failed`.
+    /// A crash respawn of a `Ready` `c` times out, which fails the group. A save then runs the
+    /// task of `c`, which replaces that failure. The run fails too, and `c` reads `Failed` while
+    /// another run of the task is in progress. `d` waits for that run, and starts once it passes.
+    /// Catches a task failure that reads as a failed boot because a service of the group still
+    /// reads `Failed`.
     #[tokio::test]
     async fn a_failed_task_run_beside_a_timed_out_respawn_is_not_a_failed_boot() {
         for case in [LaterRun::TaskRestart, LaterRun::QueuedRerun] {
@@ -3343,7 +3344,7 @@ pub(super) mod tests {
             assert!(back, "{case:?}");
             expire_service(&mut engine, "c").await;
             tick(&mut engine, 5).await;
-            assert_eq!(group_status(&engine, "c"), GroupStatus::Ready, "{case:?}");
+            assert_eq!(group_status(&engine, "c"), GroupStatus::Failed, "{case:?}");
 
             touch(&fail);
             save(&mut engine, "x.c").await;
@@ -3423,6 +3424,166 @@ pub(super) mod tests {
         })
         .await;
         assert!(skipped, "{:?}", engine.state().groups);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// `c` was `Ready` when its service crashed, and the respawn never passes its check. The
+    /// timeout fails `c` as a first boot's does. `d` already runs and is left alone. Catches a
+    /// group that reads `Ready` while its service has failed.
+    #[tokio::test]
+    async fn a_timeout_on_a_crash_respawn_fails_a_ready_group() {
+        let dir = TempDir::new().unwrap();
+        let gate = dir.path().join("gate");
+        touch(&gate);
+        let mut engine = create_test_engine(vec![
+            gated_group("c", &[], &gate),
+            service_group("d", &["c"]),
+        ]);
+        engine.startup().await.unwrap();
+        settle(&mut engine, &["c", "d"]).await;
+        let old_d = pid(&engine, "d");
+
+        remove(&gate);
+        crash_and_see_it(&mut engine, "c").await;
+        let respawned = pump_until(&mut engine, |e| pid(e, "c").is_some()).await;
+        assert!(respawned);
+        assert_eq!(group_status(&engine, "c"), GroupStatus::Ready);
+        expire_service(&mut engine, "c").await;
+        tick(&mut engine, 5).await;
+
+        assert_eq!(group_status(&engine, "c"), GroupStatus::Failed);
+        assert_eq!(engine.standing_of("c"), Standing::Blocked);
+        assert_eq!(group_status(&engine, "d"), GroupStatus::Ready);
+        assert_eq!(pid(&engine, "d"), old_d);
+
+        // A later respawn that passes brings the group back.
+        touch(&gate);
+        crash_and_see_it(&mut engine, "c").await;
+        settle(&mut engine, &["c", "d"]).await;
+        assert_eq!(pid(&engine, "d"), old_d);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// `c` failed its boot, and its process then crashes. The respawn passes its check, so `c` is
+    /// `Ready` and releases `d`, which still waits for the slow `x`. Catches a respawn that leaves
+    /// a failed group `Running` with nothing to settle it.
+    #[tokio::test]
+    async fn a_crash_respawn_that_passes_recovers_a_failed_group() {
+        let dir = TempDir::new().unwrap();
+        let [gate, go, fail, trace] = ["gate", "go", "fail", "trace"].map(|n| dir.path().join(n));
+        let mut engine = create_test_engine(vec![
+            gated_group("c", &[], &gate),
+            task_group("x", &[], &held_open(&trace, &go, &fail)),
+            service_group("d", &["c", "x"]),
+        ]);
+        engine.startup().await.unwrap();
+        let booting = pump_until(&mut engine, |e| pid(e, "c").is_some()).await;
+        assert!(booting);
+        expire_service(&mut engine, "c").await;
+        tick(&mut engine, 5).await;
+        assert_eq!(group_status(&engine, "c"), GroupStatus::Failed);
+        assert_eq!(group_status(&engine, "d"), GroupStatus::Waiting);
+
+        touch(&gate);
+        crash_and_see_it(&mut engine, "c").await;
+        let respawned = pump_until(&mut engine, |e| {
+            pid(e, "c").is_some()
+                && e.groups["c"].state.services[0].status == ProcessStatus::Running
+        })
+        .await;
+        assert!(respawned);
+        tick(&mut engine, 5).await;
+        assert_eq!(group_status(&engine, "c"), GroupStatus::Ready);
+
+        touch(&go);
+        settle(&mut engine, &["c", "x", "d"]).await;
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A `zaz restart` leaves `b` behind `a`, with its old service still running. That service
+    /// crashes, and `b` still waits for `a`, whether the respawn passes its check or times out. It
+    /// restarts once `a` is `Ready`. Catches a crash that takes a group out of its wait.
+    #[tokio::test]
+    async fn a_crash_respawn_leaves_a_waiting_group_waiting() {
+        let dir = TempDir::new().unwrap();
+        let [a_gate, b_gate] = ["a", "b"].map(|n| dir.path().join(n));
+        touch(&a_gate);
+        touch(&b_gate);
+        let mut b = gated_group("b", &["a"], &b_gate);
+        b.services = vec![gated_for("b", &b_gate, 300)];
+        let mut engine = create_test_engine(vec![gated_group("a", &[], &a_gate), b]);
+        engine.startup().await.unwrap();
+        settle(&mut engine, &["a", "b"]).await;
+
+        remove(&a_gate);
+        engine.restart_all().await.unwrap();
+        assert_eq!(group_status(&engine, "b"), GroupStatus::Waiting);
+
+        crash_and_see_it(&mut engine, "b").await;
+        let respawned = pump_until(&mut engine, |e| {
+            pid(e, "b").is_some()
+                && e.groups["b"].state.services[0].status == ProcessStatus::Running
+        })
+        .await;
+        assert!(respawned);
+        tick(&mut engine, 5).await;
+        assert_eq!(group_status(&engine, "b"), GroupStatus::Waiting);
+
+        // The next respawn never passes. Its window is short, so `a` is still booting.
+        remove(&b_gate);
+        crash_and_see_it(&mut engine, "b").await;
+        let gave_up = pump_until(&mut engine, |e| {
+            e.groups["b"].state.services[0].status == ProcessStatus::Failed
+        })
+        .await;
+        assert!(gave_up);
+        tick(&mut engine, 5).await;
+        assert_eq!(group_status(&engine, "b"), GroupStatus::Waiting);
+
+        touch(&b_gate);
+        let crashed = pid(&engine, "b");
+        touch(&a_gate);
+        let restarted = pump_until(&mut engine, |e| {
+            has_nothing_waiting(e, &["a", "b"]) && pid(e, "b").is_some() && pid(e, "b") != crashed
+        })
+        .await;
+        assert!(restarted, "{:?}", engine.state().groups);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// `b` was skipped behind `a`, and its old service crashes. The respawn passes its check, so
+    /// `b` settles. It still owes the restart that waits for `a`. Catches a skipped group that a
+    /// crash leaves `Running` for good, or that forgets its restart.
+    #[tokio::test]
+    async fn a_crash_respawn_settles_a_skipped_group_and_keeps_its_restart() {
+        let dir = TempDir::new().unwrap();
+        let [a_gate, b_gate] = ["a", "b"].map(|n| dir.path().join(n));
+        touch(&a_gate);
+        touch(&b_gate);
+        let mut engine = create_test_engine(vec![
+            gated_group("a", &[], &a_gate),
+            gated_group("b", &["a"], &b_gate),
+        ]);
+        engine.startup().await.unwrap();
+        settle(&mut engine, &["a", "b"]).await;
+
+        remove(&a_gate);
+        engine.restart_all().await.unwrap();
+        expire(&mut engine, "a").await;
+        tick(&mut engine, 5).await;
+        assert_eq!(group_status(&engine, "b"), GroupStatus::Skipped);
+
+        crash_and_see_it(&mut engine, "b").await;
+        let ready = pump_until(&mut engine, |e| {
+            group_status(e, "b") == GroupStatus::Ready && pid(e, "b").is_some()
+        })
+        .await;
+        assert!(ready, "{:?}", engine.state().groups);
+        assert!(engine.groups["b"].restart.owed.is_some());
 
         engine.shutdown().await.unwrap();
     }
