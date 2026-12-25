@@ -7,6 +7,7 @@ description = "Background daemon and API server for zaz"
 
 [dependencies]
 getrandom.workspace = true
+humantime.workspace = true
 indexmap.workspace = true
 nix.workspace = true
 notify-rust.workspace = true

@@ -3,6 +3,7 @@
 //! Sends desktop notifications for task completion events using the system's
 //! native notification mechanism (D-Bus on Linux, Notification Center on macOS).
 
+use std::time::Duration;
 use zaz_config::NotificationConfig;
 
 /// Notification event types.
@@ -19,6 +20,15 @@ pub enum NotifyEvent {
         task: String,
         group: String,
         exit_code: Option<i32>,
+        /// The limit the run passed, when zaz stopped it for one.
+        run_timeout: Option<Duration>,
+    },
+    /// A task is still running long enough to be warned about.
+    TaskOverdue {
+        task: String,
+        group: String,
+        elapsed: Duration,
+        limit: Duration,
     },
     /// All tasks in a group completed successfully.
     GroupComplete { group: String },
@@ -50,6 +60,31 @@ impl NotifyEvent {
             task: task.into(),
             group: group.into(),
             exit_code,
+            run_timeout: None,
+        }
+    }
+
+    /// Name the limit a failed task passed. Other events are returned as they are.
+    pub fn with_run_timeout(mut self, limit: Duration) -> Self {
+        if let Self::TaskFailed { run_timeout, .. } = &mut self {
+            *run_timeout = Some(limit);
+        }
+
+        self
+    }
+
+    /// Create a warning event for a task that is still running.
+    pub fn task_overdue(
+        task: impl Into<String>,
+        group: impl Into<String>,
+        elapsed: Duration,
+        limit: Duration,
+    ) -> Self {
+        Self::TaskOverdue {
+            task: task.into(),
+            group: group.into(),
+            elapsed,
+            limit,
         }
     }
 
@@ -68,32 +103,57 @@ impl NotifyEvent {
     }
 }
 
-/// Send a desktop notification based on configuration and event.
-///
-/// This function checks the notification configuration to determine if the
-/// notification should be shown, then sends it via the system's native
-/// notification mechanism.
-///
-/// Returns silently if notifications are disabled or if sending fails.
-pub fn send_notification(config: &NotificationConfig, event: NotifyEvent) {
+/// The title and body to show for `event`, or None when the configuration asks for no
+/// notification of it.
+fn render(config: &NotificationConfig, event: NotifyEvent) -> Option<(String, String)> {
     if !config.enabled {
-        return;
+        return None;
     }
 
-    let (should_notify, title, body) = match event {
+    match event {
         NotifyEvent::TaskFailed {
             task,
             group,
             exit_code,
+            run_timeout,
         } => {
             if !config.on_failure {
-                return;
+                return None;
             }
-            let body = match exit_code {
-                Some(code) => format!("Task {} in {} failed with exit code {}", task, group, code),
-                None => format!("Task {} in {} failed", task, group),
+            let body = match (run_timeout, exit_code) {
+                (Some(limit), _) => format!(
+                    "Task {} in {} was stopped after passing its run_timeout of {}",
+                    task,
+                    group,
+                    humantime::format_duration(limit)
+                ),
+                (None, Some(code)) => {
+                    format!("Task {} in {} failed with exit code {}", task, group, code)
+                }
+                (None, None) => format!("Task {} in {} failed", task, group),
             };
-            (true, format!("zaz: {} failed", task), body)
+            Some((format!("zaz: {} failed", task), body))
+        }
+
+        NotifyEvent::TaskOverdue {
+            task,
+            group,
+            elapsed,
+            limit,
+        } => {
+            if !config.on_failure {
+                return None;
+            }
+            Some((
+                format!("zaz: {} still running", task),
+                format!(
+                    "Task {} in {} has run for {}, and will be stopped at {}",
+                    task,
+                    group,
+                    humantime::format_duration(elapsed),
+                    humantime::format_duration(limit)
+                ),
+            ))
         }
 
         NotifyEvent::TaskSuccess {
@@ -102,45 +162,51 @@ pub fn send_notification(config: &NotificationConfig, event: NotifyEvent) {
             duration_ms,
         } => {
             if !config.on_success {
-                return;
+                return None;
             }
             let duration_secs = duration_ms as f64 / 1000.0;
-            (
-                true,
+            Some((
                 format!("zaz: {} complete", task),
                 format!(
                     "Task {} in {} completed in {:.1}s",
                     task, group, duration_secs
                 ),
-            )
+            ))
         }
 
         NotifyEvent::GroupComplete { group } => {
             if !config.on_group_complete {
-                return;
+                return None;
             }
-            (
-                true,
+            Some((
                 "zaz: Ready".to_string(),
                 format!("Group {} is ready", group),
-            )
+            ))
         }
 
         NotifyEvent::GroupFailed { group } => {
             if !config.on_failure {
-                return;
+                return None;
             }
-            (
-                true,
+            Some((
                 "zaz: Group Failed".to_string(),
                 format!("Group {} has failed tasks", group),
-            )
+            ))
         }
-    };
-
-    if !should_notify {
-        return;
     }
+}
+
+/// Send a desktop notification based on configuration and event.
+///
+/// This function checks the notification configuration to determine if the
+/// notification should be shown, then sends it via the system's native
+/// notification mechanism.
+///
+/// Returns silently if notifications are disabled or if sending fails.
+pub fn send_notification(config: &NotificationConfig, event: NotifyEvent) {
+    let Some((title, body)) = render(config, event) else {
+        return;
+    };
 
     // Send the notification
     let result = notify_rust::Notification::new()
@@ -180,7 +246,9 @@ mod tests {
                 task,
                 group,
                 exit_code,
+                run_timeout,
             } => {
+                assert_eq!(run_timeout, None);
                 assert_eq!(task, "test");
                 assert_eq!(group, "backend");
                 assert_eq!(exit_code, Some(1));
@@ -218,5 +286,52 @@ mod tests {
         };
         // This should not send (on_success is false)
         send_notification(&config, NotifyEvent::task_success("test", "group", 100));
+    }
+
+    fn on_failure(enabled: bool, on_failure: bool) -> NotificationConfig {
+        NotificationConfig {
+            enabled,
+            on_failure,
+            on_success: false,
+            on_group_complete: false,
+        }
+    }
+
+    /// The warning and a limit stop's failure both ride on `on_failure`, and the failure names
+    /// the limit instead of an exit code.
+    #[test]
+    fn a_long_run_and_a_limit_stop_notify_under_on_failure() {
+        let overdue = || {
+            NotifyEvent::task_overdue(
+                "test",
+                "api",
+                Duration::from_secs(30 * 60),
+                Duration::from_secs(4 * 60 * 60),
+            )
+        };
+        let stopped = || {
+            NotifyEvent::task_failed("test", "api", Some(0))
+                .with_run_timeout(Duration::from_millis(600))
+        };
+
+        assert_eq!(
+            render(&on_failure(true, true), overdue()),
+            Some((
+                "zaz: test still running".to_string(),
+                "Task test in api has run for 30m, and will be stopped at 4h".to_string()
+            ))
+        );
+        assert_eq!(
+            render(&on_failure(true, true), stopped()),
+            Some((
+                "zaz: test failed".to_string(),
+                "Task test in api was stopped after passing its run_timeout of 600ms".to_string()
+            ))
+        );
+
+        for config in [on_failure(false, true), on_failure(true, false)] {
+            assert_eq!(render(&config, overdue()), None, "{config:?}");
+            assert_eq!(render(&config, stopped()), None, "{config:?}");
+        }
     }
 }

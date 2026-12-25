@@ -79,7 +79,9 @@ pub(crate) fn unknown_key_errors(
         if let Some(range) = doc.and_then(|doc| key_span(doc, path)) {
             error = error.with_span(Span::from_byte_offset(source, range.start));
         }
-        if let Some(similar) = suggest_similar(key, &candidates) {
+        if key == "run_timeout" {
+            error = error.with_hint("run_timeout applies to tasks and [settings] only");
+        } else if let Some(similar) = suggest_similar(key, &candidates) {
             error = error.with_hint(format!("did you mean '{}'?", similar));
         }
 

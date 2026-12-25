@@ -27,24 +27,23 @@ use zaz_config::{Config, Group, LogStorageBackend, RestartHold};
 use zaz_process::{
     describe_signal, CancelHandle, CommandOutput, Executor, ExpiredDeadline, GroupRegistry,
     HookOutputGuard, HookRun, KillAction, LiveSilence, OutputLine, OutputPipes, ProcessError,
-    ReadyPoll, Reservation, Service, StopEscalation, TaskRunner, TERMINATE_GRACE,
+    ReadyPoll, Reservation, Service, StopEscalation, TaskRunner, KILL_GRACE, TERMINATE_GRACE,
 };
 use zaz_vars::Context;
 use zaz_watch::{FileEvent, PatternSet, Watcher, WatcherConfig};
 
 mod holds;
+mod limits;
 mod restarts;
 mod starts;
 
 use holds::Hold;
+use limits::{RunRecord, RunWatch, StopReason, WARN_AFTER};
 use restarts::{Failure, RestartState};
 use starts::{group_holds, PendingStart, StartChain, StartPhase};
 
 const SERVICE_START_TASK_ID: &str = "__service_start__";
 const SERVICE_RESTART_TASK_ID: &str = "__service_restart__";
-
-/// How long a process group gets to exit after SIGKILL before a shutdown stops waiting on it.
-const KILL_GRACE: Duration = Duration::from_secs(1);
 
 /// The longest a shutdown waits for hook drivers to finish forwarding what their hooks printed.
 /// It stops sooner when no line has been forwarded for [`KILL_GRACE`].
@@ -111,6 +110,12 @@ struct TaskExecutionContext {
     _reservation: Reservation,
     /// The clock the finish is read from.
     clock: SharedClock,
+    /// Times the run against its limit and its warning.
+    watch: RunWatch,
+    /// Set for a `zaz task` run, which prints its warning and words it differently.
+    console: Option<Console>,
+    /// Where the warning of a long run may also be shown.
+    notification_config: zaz_config::NotificationConfig,
 }
 
 /// Where a running service's output comes from.
@@ -215,6 +220,32 @@ fn is_silenced(silence: zaz_config::Silence, kind: OutputKind) -> bool {
     }
 }
 
+/// The notification for a finished run.
+fn completion_event(
+    completion: &TaskCompletion,
+    stopped: Option<StopReason>,
+) -> crate::notify::NotifyEvent {
+    use crate::notify::NotifyEvent;
+
+    if completion.success {
+        return NotifyEvent::task_success(
+            &completion.task_name,
+            &completion.group_name,
+            completion.duration_ms.unwrap_or(0),
+        );
+    }
+
+    let failed = NotifyEvent::task_failed(
+        &completion.task_name,
+        &completion.group_name,
+        completion.exit_code,
+    );
+    match stopped {
+        Some(StopReason::Limit(limit)) => failed.with_run_timeout(limit.duration()),
+        None => failed,
+    }
+}
+
 /// The footer for a task that did not exit 0. A process killed by a signal has no exit code, so
 /// the signal is named instead of printing a made-up status.
 fn describe_task_failure(output: &CommandOutput) -> String {
@@ -241,6 +272,18 @@ struct TaskLogSender {
     /// Where this run's silenced lines are also held, when `zaz task` prints them on failure.
     /// A sender exists per run, so no other process can add lines to it.
     held: Option<SharedSilencedRuns>,
+}
+
+/// Where `zaz task` prints the lines of its own that its user has to see. Process output reaches
+/// the console through the log store, which prints no line the daemon writes.
+type Console = Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>>;
+
+fn print_to(console: &Console, line: &LogLine) {
+    let mut out = console
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    echo_line(&mut *out, line);
 }
 
 type SharedSilencedRuns = Arc<std::sync::Mutex<crate::silenced_runs::SilencedRuns>>;
@@ -285,7 +328,7 @@ fn task_output_line(
 
 /// Execute a single task in a spawned task.
 /// Sends logs via log_tx and returns completion result.
-async fn execute_task(ctx: TaskExecutionContext, log_tx: TaskLogSender) -> TaskCompletion {
+async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> TaskCompletion {
     let task_runner = TaskRunner::new(ctx.executor);
 
     tracing::info!(task = %ctx.task_name, "running task");
@@ -299,6 +342,7 @@ async fn execute_task(ctx: TaskExecutionContext, log_tx: TaskLogSender) -> TaskC
         .await;
 
     let start = std::time::Instant::now();
+    let _ = ctx.watch.marks.started.set(tokio::time::Instant::now());
 
     // Create channel for streaming output
     let (output_tx, mut output_rx) = mpsc::unbounded_channel::<OutputLine>();
@@ -309,25 +353,70 @@ async fn execute_task(ctx: TaskExecutionContext, log_tx: TaskLogSender) -> TaskC
     //
     // The run holds the record itself. A stop then keeps the group recorded past its leader's
     // exit, until nothing in the group can have outlived the stop's signals.
+    let spawned = if ctx.groups.is_stopping() {
+        Ok(None)
+    } else {
+        task_runner
+            .spawn_streaming(&ctx.command)
+            .map(|run| Some(run.tracked_in(&ctx.groups)))
+    };
+    let stopper = match &spawned {
+        Ok(Some(run)) => run.stopper(),
+        _ => None,
+    };
+
     let command_future = async {
-        if ctx.groups.is_stopping() {
-            return Ok(None);
+        match spawned? {
+            Some(run) => run.stream(output_tx).await.map(Some),
+            None => Ok(None),
         }
-
-        let run = task_runner
-            .spawn_streaming(&ctx.command)?
-            .tracked_in(&ctx.groups);
-
-        run.stream(output_tx).await.map(Some)
     };
     tokio::pin!(command_future);
 
+    let sleep = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(sleep);
+
     let result = loop {
+        // Acted on before the wait, so a command that never stops printing cannot put it off.
+        let mut wake = None;
+        if let Some(run) = &stopper {
+            let step = ctx.watch.step(run);
+            wake = step.wake;
+
+            if let Some(warning) = step.warning {
+                let line = warning.line(run.pgid(), ctx.console.is_some());
+                let line = LogLine::daemon(&ctx.task_name, line).with_group(ctx.group_name.clone());
+                if let Some(console) = &ctx.console {
+                    print_to(console, &line);
+                }
+                let _ = log_tx.send(line).await;
+
+                crate::notify::send_notification(
+                    &ctx.notification_config,
+                    crate::notify::NotifyEvent::task_overdue(
+                        &ctx.task_name,
+                        &ctx.group_name,
+                        warning.elapsed,
+                        warning.limit,
+                    ),
+                );
+            }
+        }
+
+        // The timer is moved only when the deadline does, not for each line of output.
+        if let Some(at) = wake.filter(|at| *at != sleep.deadline()) {
+            sleep.as_mut().reset(at);
+        }
+
+        // A command that prints without pause uses up the task's poll budget on every poll, so
+        // whatever is polled after it never gets a turn. The command comes last for that reason.
         tokio::select! {
             biased;
 
-            // A command that prints without pause uses up the task's poll budget on every poll,
-            // so whatever is polled after it never gets a turn.
+            Ok(()) = ctx.watch.bound.changed() => {}
+
+            _ = &mut sleep, if wake.is_some() => {}
+
             Some(line) = output_rx.recv() => {
                 let line = task_output_line(&ctx.task_name, &ctx.group_name, ctx.silence, line);
                 let _ = log_tx.send(line).await;
@@ -370,8 +459,10 @@ async fn execute_task(ctx: TaskExecutionContext, log_tx: TaskLogSender) -> TaskC
             }
         }
         Ok(Some(output)) => {
-            // A process killed by a signal has no exit code, and that is a failure.
-            let is_success = output.exit_code == Some(0);
+            // A process killed by a signal has no exit code, and that is a failure. So is a run
+            // zaz stopped, even one that then exits 0.
+            let stopped = ctx.watch.marks.stop_reason.get().copied();
+            let is_success = stopped.is_none() && output.exit_code == Some(0);
             let status = if is_success {
                 ProcessStatus::Success
             } else {
@@ -379,10 +470,12 @@ async fn execute_task(ctx: TaskExecutionContext, log_tx: TaskLogSender) -> TaskC
             };
 
             // Send completion log
-            let log_msg = if is_success {
-                format!("completed in {:.2}s (exit code: 0)", duration.as_secs_f64())
-            } else {
-                describe_task_failure(&output)
+            let log_msg = match stopped {
+                Some(reason) => reason.failure_line(),
+                None if is_success => {
+                    format!("completed in {:.2}s (exit code: 0)", duration.as_secs_f64())
+                }
+                None => describe_task_failure(&output),
             };
             let _ = log_tx
                 .send(LogLine::daemon(&ctx.task_name, log_msg).with_group(ctx.group_name.clone()))
@@ -1257,6 +1350,15 @@ pub struct Engine {
     running_tasks: std::collections::HashSet<String>,
     task_groups: GroupRegistry,
 
+    /// The record of each run in flight that has a command, by "group:task" id.
+    runs: HashMap<String, RunRecord>,
+
+    /// How long a run on `"auto"` goes before its warning. Tests shorten it.
+    warn_after: Duration,
+
+    /// Set when this engine runs tasks only, for `zaz task`.
+    console: Option<Console>,
+
     /// Every process group this run spawned and has not yet seen gone.
     ledger: SpawnLedger,
 
@@ -1989,6 +2091,13 @@ impl Engine {
             log_store,
             running_tasks: std::collections::HashSet::new(),
             task_groups: GroupRegistry::new(),
+            runs: HashMap::new(),
+            warn_after: WARN_AFTER,
+            console: task_only.then(|| {
+                let out: Box<dyn std::io::Write + Send> = Box::new(std::io::stdout());
+
+                Arc::new(std::sync::Mutex::new(out))
+            }),
             ledger,
             ledger_pruned_at: Instant::now(),
             pending_tasks: HashMap::new(),
@@ -2066,6 +2175,12 @@ impl Engine {
     /// Read every wall-clock stamp from `clock` from here on.
     pub(crate) fn set_clock(&mut self, clock: SharedClock) {
         self.clock = clock;
+    }
+
+    /// Warn a run on `"auto"` after `warn_after` from here on.
+    #[cfg(test)]
+    pub(crate) fn set_warn_after(&mut self, warn_after: Duration) {
+        self.warn_after = warn_after;
     }
 
     /// Mirror the record of this run's process groups to `path`, for a later daemon to read if
@@ -2869,6 +2984,11 @@ impl Engine {
         let executor =
             executor.with_spawn_hook(self.ledger.hook(format!("{group_name}/{task_name}")));
 
+        let (run, limit) =
+            RunRecord::new(group_name, task_name, self.run_limit(group_name, task_name));
+        let watch = RunWatch::new(limit, run.marks.clone(), self.warn_after);
+        self.runs.insert(task_id.clone(), run);
+
         let ctx = TaskExecutionContext {
             task_id,
             group_name: group_name.to_string(),
@@ -2880,6 +3000,9 @@ impl Engine {
             groups: self.task_groups.clone(),
             _reservation: self.task_groups.reserve(),
             clock: self.clock.clone(),
+            watch,
+            console: self.console.clone(),
+            notification_config: self.notification_config.clone(),
         };
 
         if let Some(held) = &self.silenced_runs {
@@ -3071,8 +3194,21 @@ impl Engine {
 
             // Remove from running set first (needed for group status check)
             self.running_tasks.remove(&completion.task_id);
+            let stopped = self
+                .runs
+                .remove(&completion.task_id)
+                .and_then(|run| run.marks.stop_reason.get().copied());
 
             self.settle_silenced_run(&completion);
+
+            if let (Some(console), Some(reason)) = (self.console.clone(), stopped) {
+                // The run's last lines may still be on their way, and they print first.
+                self.drain_task_logs();
+                print_to(
+                    &console,
+                    &LogLine::daemon(&completion.task_name, reason.failure_line()),
+                );
+            }
 
             // A reload may have removed the task, renamed it, or replaced it with a service of
             // the same name. The run's result describes nothing that exists now, so it writes
@@ -3089,23 +3225,10 @@ impl Engine {
                     task_id = %completion.task_id,
                     "dropping a completion for a task the rebuilt group no longer has"
                 );
-            } else if completion.success {
-                crate::notify::send_notification(
-                    &self.notification_config,
-                    crate::notify::NotifyEvent::task_success(
-                        &task_name,
-                        &completion.group_name,
-                        completion.duration_ms.unwrap_or(0),
-                    ),
-                );
             } else {
                 crate::notify::send_notification(
                     &self.notification_config,
-                    crate::notify::NotifyEvent::task_failed(
-                        &task_name,
-                        &completion.group_name,
-                        completion.exit_code,
-                    ),
+                    completion_event(&completion, stopped),
                 );
             }
 
@@ -4426,6 +4549,7 @@ impl Engine {
         self.group_patterns = patterns;
         self.groups = new_groups;
 
+        self.push_run_limits();
         self.update_state();
     }
 
@@ -8610,7 +8734,7 @@ stop_timeout = "{timeout}"
     /// A test that fails before its `shutdown` drops the engine with its services still
     /// running. One that ignores SIGTERM would then loop on after the test run is over.
     /// After a clean shutdown nothing is left to kill, and the drop does nothing.
-    struct KillOnDrop(Engine);
+    pub(super) struct KillOnDrop(Engine);
 
     impl std::ops::Deref for KillOnDrop {
         type Target = Engine;
@@ -8642,7 +8766,7 @@ stop_timeout = "{timeout}"
     }
 
     /// Build an engine for a test whose processes ignore SIGTERM.
-    fn stubborn_engine(config_path: &Path) -> KillOnDrop {
+    pub(super) fn stubborn_engine(config_path: &Path) -> KillOnDrop {
         KillOnDrop(Engine::new(config_path).unwrap())
     }
 
@@ -11553,6 +11677,48 @@ command = "true"
         assert_eq!(second.last_finished_at, at(4_000));
     }
 
+    /// Catches a limit stop reported by its exit code alone, which reads as the command's own
+    /// failure.
+    #[test]
+    fn a_limit_stop_chooses_a_failure_notification_that_names_the_limit() {
+        use crate::notify::NotifyEvent;
+
+        let completion = |success| TaskCompletion {
+            task_id: "g:t".to_string(),
+            group_name: "g".to_string(),
+            task_name: "t".to_string(),
+            success,
+            status: ProcessStatus::Failed,
+            duration_ms: Some(1),
+            exit_code: Some(0),
+            finished_at: EpochMillis::from_millis(0),
+            generation: 0,
+        };
+        let limit = StopReason::Limit(limits::RunLimit::Set(Duration::from_millis(600)));
+
+        let event = completion_event(&completion(false), Some(limit));
+        assert!(
+            matches!(
+                event,
+                NotifyEvent::TaskFailed { run_timeout: Some(named), .. }
+                    if named == Duration::from_millis(600)
+            ),
+            "{event:?}"
+        );
+
+        let event = completion_event(&completion(false), None);
+        assert!(
+            matches!(
+                event,
+                NotifyEvent::TaskFailed {
+                    run_timeout: None,
+                    ..
+                }
+            ),
+            "{event:?}"
+        );
+    }
+
     /// The clock reads 5000 when the process exits and 9000 when the completion is drained, as
     /// after an apply that held the engine. The finish must be the exit time.
     #[tokio::test]
@@ -11572,6 +11738,13 @@ command = "true"
             _reservation: registry.reserve(),
             groups: registry,
             clock: clock.clone(),
+            watch: RunWatch::new(
+                RunRecord::new("g", "t", limits::RunLimit::Auto).1,
+                Arc::default(),
+                WARN_AFTER,
+            ),
+            console: None,
+            notification_config: engine.notification_config.clone(),
         };
         let log_tx = TaskLogSender {
             tx: engine.log_sender(),
@@ -12335,7 +12508,7 @@ command = "{other_command}"
         std::fs::write(path, config).unwrap();
     }
 
-    async fn reload_from_disk(engine: &mut Engine) {
+    pub(super) async fn reload_from_disk(engine: &mut Engine) {
         match engine.reload_config().await {
             ReloadResult::Success { .. } => {}
             other => panic!("expected the reload to succeed, got {other:?}"),

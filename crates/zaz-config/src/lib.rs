@@ -19,8 +19,8 @@ pub use env_file::{
 };
 pub use error::{ConfigError, Span, ValidationError, ValidationErrorKind, ValidationErrors};
 pub use schema::{
-    Config, Group, HumanDuration, LogFormat, RestartHold, ServiceCommand, Settings, Signal,
-    Silence, TaskCommand,
+    Config, Group, HumanDuration, LogFormat, RestartHold, RunTimeout, ServiceCommand, Settings,
+    Signal, Silence, TaskCommand,
 };
 pub use toml_spanned::SpanInfo;
 pub use user::{
@@ -1296,6 +1296,155 @@ env_file = "service.env"
 
             assert_eq!(config, from_toml, "{literal}");
             assert_eq!(config, from_json, "{literal}");
+        }
+    }
+
+    /// Load one task and one `[settings]` table through the file entry point, which validates.
+    /// `task` and `settings` are raw `run_timeout` literals that TOML and JSON spell the same way.
+    fn load_run_timeout(
+        format: &str,
+        settings: Option<&str>,
+        task: Option<&str>,
+    ) -> Result<Config, ConfigError> {
+        let contents = if format == "toml" {
+            let settings = settings
+                .map(|value| format!("[settings]\nrun_timeout = {value}\n"))
+                .unwrap_or_default();
+            let task = task
+                .map(|value| format!("run_timeout = {value}\n"))
+                .unwrap_or_default();
+            format!(
+                "{settings}[[group]]\nname = \"api\"\npatterns = [\"*.rs\"]\n\n[[group.task]]\n\
+                 name = \"build\"\ncommand = \"make\"\n{task}"
+            )
+        } else {
+            let settings = settings
+                .map(|value| format!(r#""settings": {{"run_timeout": {value}}},"#))
+                .unwrap_or_default();
+            let task = task
+                .map(|value| format!(r#", "run_timeout": {value}"#))
+                .unwrap_or_default();
+            format!(
+                r#"{{{settings}"groups": [{{"name": "api", "patterns": ["*.rs"], "tasks": [{{"name": "build", "command": "make"{task}}}]}}]}}"#
+            )
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(format!("zaz.{format}"));
+        std::fs::write(&path, contents).unwrap();
+
+        load(&path)
+    }
+
+    /// Catches a form that loads as another value, at either level or in either format.
+    #[test]
+    fn test_run_timeout_loads_in_each_form_on_a_task_and_in_settings() {
+        let after = |ms| RunTimeout::After(std::time::Duration::from_millis(ms));
+        let cases = [
+            (None, None),
+            (Some(r#""auto""#), Some(RunTimeout::Auto)),
+            (Some(r#""1m30s""#), Some(after(90_000))),
+            (Some("900"), Some(after(900))),
+            (
+                Some(r#""100y""#),
+                Some(RunTimeout::After(std::time::Duration::from_secs(
+                    100 * 31_557_600,
+                ))),
+            ),
+        ];
+
+        for format in ["toml", "json"] {
+            for (literal, expected) in &cases {
+                let config = load_run_timeout(format, *literal, *literal).unwrap();
+
+                assert_eq!(
+                    &config.settings.run_timeout, expected,
+                    "{format} {literal:?}"
+                );
+                assert_eq!(
+                    &config.groups[0].tasks[0].run_timeout, expected,
+                    "{format} {literal:?}"
+                );
+
+                let again = parse_toml(&toml::to_string(&config).unwrap()).unwrap();
+                assert_eq!(again, config, "{format} {literal:?}");
+            }
+        }
+    }
+
+    /// Each rejected value reports one error that names what holds it and the fix.
+    #[test]
+    fn test_run_timeout_rejects_zero_and_unreadable_values() {
+        let zero = (
+            "zero_run_timeout",
+            "has a zero run_timeout",
+            r#"set a value longer than any run, such as "100y", to let a task run past"#,
+        );
+        let invalid = (
+            "invalid_run_timeout",
+            "has an invalid run_timeout",
+            r#"use "auto" or a duration such as "15m""#,
+        );
+        let cases = [
+            (r#""0s""#, zero),
+            ("0", zero),
+            (r#""off""#, invalid),
+            (r#""Auto""#, invalid),
+            ("-5", invalid),
+            ("1.5", invalid),
+            ("true", invalid),
+            (r#""18446744073709551615s 1000ms""#, invalid),
+            (r#""99999999999999999999s""#, invalid),
+        ];
+
+        for format in ["toml", "json"] {
+            for (literal, (code, message, hint)) in &cases {
+                for (settings, task, owner) in [
+                    (Some(*literal), None, "settings"),
+                    (None, Some(*literal), "group 'api': task 'build'"),
+                ] {
+                    let context = format!("{format} {literal} {owner}");
+                    let err = load_run_timeout(format, settings, task).unwrap_err();
+                    let ConfigError::Validation(errors) = err else {
+                        panic!("{context}: {err}");
+                    };
+
+                    assert_eq!(errors.len(), 1, "{context}: {errors}");
+                    let error = errors.iter().next().unwrap();
+                    assert_eq!(error.code(), *code, "{context}");
+                    assert!(
+                        error
+                            .kind
+                            .to_string()
+                            .starts_with(&format!("{owner} {message}")),
+                        "{context}: {error}"
+                    );
+                    assert!(error.to_string().contains(hint), "{context}: {error}");
+                }
+            }
+        }
+    }
+
+    /// A group or a service takes no limit, and the error says where one goes. Catches a key that
+    /// is dropped, which would leave the run bounded by something other than what the user wrote.
+    #[test]
+    fn test_run_timeout_on_a_group_or_a_service_says_where_it_applies() {
+        for toml in [
+            "[[group]]\nname = \"a\"\npatterns = [\"*\"]\nrun_timeout = \"1m\"\n",
+            "[[group]]\nname = \"a\"\npatterns = [\"*\"]\n[[group.service]]\ncommand = \"x\"\nrun_timeout = \"1m\"\n",
+        ] {
+            let Err(ConfigError::Validation(errors)) = parse_toml(toml) else {
+                panic!("expected a validation error for {toml}");
+            };
+
+            assert_eq!(errors.len(), 1, "{toml}: {errors}");
+            let error = errors.iter().next().unwrap();
+            assert_eq!(error.code(), "unknown_key");
+            assert_eq!(
+                error.hint.as_deref(),
+                Some("run_timeout applies to tasks and [settings] only"),
+                "{toml}"
+            );
         }
     }
 }

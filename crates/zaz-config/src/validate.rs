@@ -3,7 +3,7 @@
 use crate::env_command::declared_env_commands;
 use crate::error::{ValidationError, ValidationErrorKind, ValidationErrors};
 use crate::toml_spanned::SpanInfo;
-use crate::{Config, RestartHold, ServiceCommand};
+use crate::{Config, RestartHold, RunTimeout, ServiceCommand};
 use std::collections::{HashMap, HashSet};
 use strsim::levenshtein;
 
@@ -72,6 +72,7 @@ pub(crate) fn collect_errors(
     validate_patterns(config, errors);
     validate_commands(config, errors);
     validate_env_commands(config, errors);
+    validate_run_timeouts(config, errors);
 }
 
 /// Validate group definitions.
@@ -406,6 +407,38 @@ fn validate_commands(config: &Config, errors: &mut ValidationErrors) {
                 errors.push(error);
             }
             service_names.insert(name);
+        }
+    }
+}
+
+/// Reject a `run_timeout` that is zero or unreadable, in `[settings]` or on a task.
+fn validate_run_timeouts(config: &Config, errors: &mut ValidationErrors) {
+    let settings = std::iter::once(("settings".to_string(), config.settings.run_timeout.as_ref()));
+    let tasks = config.groups.iter().flat_map(|group| {
+        group.tasks.iter().map(|task| {
+            (
+                format!("group '{}': task '{}'", group.name, task.name()),
+                task.run_timeout.as_ref(),
+            )
+        })
+    });
+
+    for (owner, timeout) in settings.chain(tasks) {
+        match timeout {
+            Some(RunTimeout::After(duration)) if duration.is_zero() => errors.push(
+                ValidationError::new(ValidationErrorKind::ZeroRunTimeout { owner }).with_hint(
+                    "set a value longer than any run, such as \"100y\", to let a task run past \
+                     the default",
+                ),
+            ),
+            Some(RunTimeout::Invalid(value)) => errors.push(
+                ValidationError::new(ValidationErrorKind::InvalidRunTimeout {
+                    owner,
+                    value: value.clone(),
+                })
+                .with_hint("use \"auto\" or a duration such as \"15m\""),
+            ),
+            _ => {}
         }
     }
 }

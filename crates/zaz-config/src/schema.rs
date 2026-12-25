@@ -276,6 +276,115 @@ impl<'de> Deserialize<'de> for RestartHold {
     }
 }
 
+/// How long a task run may take before it is stopped.
+///
+/// Written as `"auto"`, or a duration in either form [`HumanDuration`] takes.
+///
+/// Anything else is kept as [`Invalid`](Self::Invalid) rather than failing the parse, and so is a
+/// zero duration as [`After`](Self::After). Validation rejects both, where it can name what holds
+/// them. A config that was only parsed can still hold either one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RunTimeout {
+    /// The limit zaz chooses. A later zaz may choose it differently.
+    #[default]
+    Auto,
+    /// Stop a run that has taken this long.
+    After(Duration),
+    /// A value that is neither form, as written.
+    Invalid(String),
+}
+
+impl RunTimeout {
+    /// Read a value that is not the keyword, by the rules every duration field follows.
+    fn from_duration<'de, T>(value: T) -> Self
+    where
+        T: IntoDeserializer<'de, serde::de::value::Error> + fmt::Display + Copy,
+    {
+        HumanDuration::deserialize(value.into_deserializer()).map_or_else(
+            |_| Self::Invalid(value.to_string()),
+            |duration| Self::After(duration.as_duration()),
+        )
+    }
+}
+
+impl fmt::Display for RunTimeout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::After(duration) => humantime::format_duration(*duration).fmt(f),
+            Self::Invalid(value) => f.write_str(value),
+        }
+    }
+}
+
+impl Serialize for RunTimeout {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for RunTimeout {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        use serde::de::{self, Visitor};
+
+        struct RunTimeoutVisitor;
+
+        impl<'de> Visitor<'de> for RunTimeoutVisitor {
+            type Value = RunTimeout;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("\"auto\" or a duration")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<RunTimeout, E>
+            where
+                E: de::Error,
+            {
+                Ok(match value {
+                    "auto" => RunTimeout::Auto,
+                    _ => RunTimeout::from_duration(value),
+                })
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<RunTimeout, E>
+            where
+                E: de::Error,
+            {
+                Ok(RunTimeout::from_duration(value))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<RunTimeout, E>
+            where
+                E: de::Error,
+            {
+                Ok(RunTimeout::from_duration(value))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<RunTimeout, E>
+            where
+                E: de::Error,
+            {
+                Ok(RunTimeout::Invalid(format!("{value:?}")))
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<RunTimeout, E>
+            where
+                E: de::Error,
+            {
+                Ok(RunTimeout::Invalid(value.to_string()))
+            }
+        }
+
+        deserializer.deserialize_any(RunTimeoutVisitor)
+    }
+}
+
 /// Root configuration structure.
 ///
 /// The derived `Deserialize` impls accept unknown keys. Only the crate's entry points, which are
@@ -347,6 +456,10 @@ pub struct Settings {
     /// 120 seconds. Setting this without an `env_command` anywhere is a validation error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_command_timeout: Option<HumanDuration>,
+
+    /// The time limit of a task run whose task sets none. Unset reads as `"auto"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_timeout: Option<RunTimeout>,
 }
 
 impl Default for Settings {
@@ -361,6 +474,7 @@ impl Default for Settings {
             env_watch: Vec::new(),
             env_passthrough: Vec::new(),
             env_command_timeout: None,
+            run_timeout: None,
         }
     }
 }
@@ -471,6 +585,11 @@ pub struct TaskCommand {
     #[serde(default)]
     pub on_change_only: bool,
 
+    /// How long a run of this task may take before it is stopped. Unset falls back to the
+    /// `[settings]` value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_timeout: Option<RunTimeout>,
+
     /// Which output streams to hide from displays.
     #[serde(default)]
     pub silence: Silence,
@@ -510,6 +629,7 @@ impl TaskCommand {
             name: Some(name.into()),
             command: command.into(),
             on_change_only: false,
+            run_timeout: None,
             silence: Silence::None,
             working_dir: None,
             env_file: None,
@@ -525,6 +645,7 @@ impl TaskCommand {
             name: None,
             command: command.into(),
             on_change_only: false,
+            run_timeout: None,
             silence: Silence::None,
             working_dir: None,
             env_file: None,

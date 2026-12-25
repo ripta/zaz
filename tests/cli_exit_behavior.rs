@@ -1235,6 +1235,29 @@ fn task_output_reaches_the_console_before_the_task_exits() {
     );
 }
 
+/// A run past its limit fails `zaz task`, and the console says why after the task's own output.
+/// Catches a limit line that reaches only the stored log, which `zaz task` discards on exit.
+#[test]
+fn task_stopped_at_its_limit_exits_one_and_the_console_names_the_limit() {
+    let temp = TempDir::new().unwrap();
+    let config_path = write_task_config(&temp, "echo early-$((1+1)); exec sleep 60");
+    let config = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(&config_path, config + "run_timeout = \"600ms\"\n").unwrap();
+
+    let output = run_zaz(
+        temp.path(),
+        &["--config", config_path.to_str().unwrap(), "task"],
+    );
+    let stdout = stdout_string(&output);
+
+    assert_eq!(output.status.code(), Some(1));
+    let printed = stdout.find("early-2").expect("the task's output");
+    let stopped = stdout
+        .find("[run] failed: stopped after passing its run_timeout of 600ms")
+        .unwrap_or_else(|| panic!("no limit line: {stdout}"));
+    assert!(printed < stopped, "{stdout}");
+}
+
 /// Write a config of one group per `(group, task, command)`, each task silenced entirely.
 fn write_silenced_config(temp: &TempDir, tasks: &[(&str, &str, &str)]) -> std::path::PathBuf {
     let mut config = String::from("[settings]\nshell = \"/bin/sh\"\n");

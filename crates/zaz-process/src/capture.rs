@@ -25,6 +25,9 @@ use crate::SignalHandler;
 /// How long a group has to exit after SIGTERM before it is sent SIGKILL.
 pub const TERMINATE_GRACE: Duration = Duration::from_secs(2);
 
+/// How long a process group gets to exit after SIGKILL before a stop gives up on it.
+pub const KILL_GRACE: Duration = Duration::from_secs(1);
+
 /// How often the exit of the leader is checked while the pipes are quiet.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 

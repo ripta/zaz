@@ -1185,6 +1185,8 @@ human message.
 | Zero readiness poll interval | `group '{g}': service '{n}' has a zero ready_poll_interval` |
 | Zero restart hold | `group '{g}': service '{n}' has a zero restart_hold` |
 | Invalid restart hold | `group '{g}': service '{n}' has an invalid restart_hold '{value}'` |
+| Zero run timeout | `{owner} has a zero run_timeout` |
+| Invalid run timeout | `{owner} has an invalid run_timeout '{value}'` |
 | `env_command_timeout` with no `env_command` | `settings: env_command_timeout is set but no env_command exists to time` |
 | `env_watch` with no `env_command` at the same level | `{level}: env_watch is set but the same level has no env_command to re-run` |
 | File-context built-in in an `env_command` | `{field} references ${b}, which is only populated for file-change triggers ...` |

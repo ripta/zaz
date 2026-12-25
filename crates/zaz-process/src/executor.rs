@@ -1,7 +1,7 @@
 //! Command execution.
 
 use crate::capture::leader_has_exited;
-use crate::groups::{GroupGuard, GroupRegistry};
+use crate::groups::{GroupGuard, GroupRegistry, RunStop};
 use crate::pty::ManagedChild;
 use crate::{ProcessError, SignalHandler};
 use nix::sys::signal::Signal;
@@ -266,6 +266,11 @@ impl StreamingRun {
     /// Process group of the spawned command, absent once it has been reaped.
     pub fn pgid(&self) -> Option<u32> {
         self.pgid
+    }
+
+    /// A handle that stops this run alone, for a run tracked in a registry.
+    pub fn stopper(&self) -> Option<RunStop> {
+        self.tracked.as_ref().and_then(GroupGuard::stopper)
     }
 
     /// Record the run's group in `registry` until the run is over, so a stop of the registry

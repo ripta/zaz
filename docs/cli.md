@@ -832,6 +832,8 @@ Validation error codes (from `crates/zaz-config/src/error.rs`):
 | `zero_restart_hold` | Service sets a `restart_hold` of zero. |
 | `invalid_restart_hold` | Service sets a `restart_hold` that is not `"off"`, `"until_ready"`, or a duration. |
 | `zero_ready_poll_interval` | Service sets a `ready_poll_interval` of zero. |
+| `zero_run_timeout` | A task or `[settings]` sets a `run_timeout` of zero. |
+| `invalid_run_timeout` | A task or `[settings]` sets a `run_timeout` that is not `"auto"` or a duration. |
 | `env_command_timeout_without_command` | `env_command_timeout` is set and no `env_command` exists. |
 | `env_watch_without_command` | `env_watch` at a level with no `env_command`. |
 | `env_command_file_builtin` | An `env_command` references a file-context built-in. |

@@ -473,6 +473,8 @@ pub struct ConfigSettings {
     pub env_passthrough: Vec<String>,
     /// The `env_command_timeout` in milliseconds, when set.
     pub env_command_timeout_ms: Option<u64>,
+    /// The limit of a task that sets none: `auto`, or a duration such as `15m`.
+    pub run_timeout: String,
 }
 
 /// Log output format.
@@ -508,6 +510,8 @@ pub struct ConfigTask {
     pub name: String,
     pub command: String,
     pub on_change_only: bool,
+    /// `auto`, or a duration such as `15m`. Unset takes the `[settings]` value.
+    pub run_timeout: Option<String>,
     pub silence: SilenceReport,
     pub working_dir: Option<String>,
     pub env_file: Option<String>,
@@ -913,6 +917,7 @@ impl From<&Settings> for ConfigSettings {
             env_watch: s.env_watch.clone(),
             env_passthrough: s.env_passthrough.clone(),
             env_command_timeout_ms: s.env_command_timeout.map(|t| t.as_millis()),
+            run_timeout: s.run_timeout.clone().unwrap_or_default().to_string(),
         }
     }
 }
@@ -951,6 +956,7 @@ impl From<&TaskCommand> for ConfigTask {
             name: t.name().to_string(),
             command: t.command.clone(),
             on_change_only: t.on_change_only,
+            run_timeout: t.run_timeout.as_ref().map(ToString::to_string),
             silence: t.silence.into(),
             working_dir: t.working_dir.clone(),
             env_file: t.env_file.clone(),
@@ -1041,6 +1047,30 @@ mod tests {
 
         for (service, expected) in cases {
             assert_eq!(ConfigService::from(&service).restart_hold, expected);
+        }
+    }
+
+    #[test]
+    fn config_report_tells_auto_from_a_duration_for_run_timeout() {
+        use zaz_config::{RunTimeout, Settings};
+
+        let after = RunTimeout::After(std::time::Duration::from_secs(90));
+        let cases = [
+            (None, "auto", None),
+            (Some(RunTimeout::Auto), "auto", Some("auto")),
+            (Some(after), "1m 30s", Some("1m 30s")),
+        ];
+
+        for (timeout, settings_report, task_report) in cases {
+            let settings = Settings {
+                run_timeout: timeout.clone(),
+                ..Default::default()
+            };
+            let mut task = TaskCommand::new("build", "make");
+            task.run_timeout = timeout;
+
+            assert_eq!(ConfigSettings::from(&settings).run_timeout, settings_report);
+            assert_eq!(ConfigTask::from(&task).run_timeout.as_deref(), task_report);
         }
     }
 
