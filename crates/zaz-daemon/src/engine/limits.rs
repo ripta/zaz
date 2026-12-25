@@ -353,7 +353,7 @@ mod tests {
     use tempfile::TempDir;
     use zaz_process::{CancelHandle, SignalHandler};
 
-    use crate::engine::tests::{reload_from_disk, stubborn_engine, KillOnDrop};
+    use crate::engine::tests::{pump_until, reload_from_disk, stubborn_engine, KillOnDrop};
     use crate::state::{ProcessState, ProcessStatus};
 
     /// A config of one group, rewritten for each reload, in a directory its tasks write to.
@@ -540,9 +540,10 @@ mod tests {
 
         poll_until("the limit stop", || !SignalHandler::group_is_alive(first)).await;
         std::fs::remove_file(project.file("pid")).unwrap();
-        engine.process_task_completions().await;
 
-        assert!(engine.running_tasks.contains("g:t"), "no rerun started");
+        // The process is gone before its completion is sent, so one look can come too early.
+        let rerun = pump_until(&mut engine, |_| project.file("pid").exists()).await;
+        assert!(rerun, "no rerun started");
         assert_ne!(group_of(&project.file("pid")).await, first);
 
         let lines = logs(&mut engine, "t");
