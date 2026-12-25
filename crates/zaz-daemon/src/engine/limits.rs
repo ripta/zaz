@@ -1,10 +1,14 @@
-//! The time limit of a task run.
+//! The time limit of a task run, and the stop of one run.
 //!
 //! The engine keeps a [`RunRecord`] for each run in flight, and the run's worker keeps a
 //! [`RunWatch`]. The limit and the warning are timed in the worker, so they fire whether or not
-//! the engine is being driven. The engine only tells a worker when a reload changes the limit, and
-//! reads afterwards why the run was stopped.
+//! the engine is being driven. The engine only tells a worker when a reload changes the limit or a
+//! restart wants the run stopped, and reads afterwards why the run was stopped.
+//!
+//! Every stop of one run goes through its worker, which sends both signals. A restart never signals
+//! a run itself, since the worker alone arms the SIGKILL.
 
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -57,11 +61,14 @@ impl RunLimit {
 pub(crate) enum StopReason {
     /// The run passed this limit.
     Limit(RunLimit),
+
+    /// A manual restart reached the run.
+    Restart,
 }
 
 impl StopReason {
-    /// The line that reports the run's failure, in place of the one naming how it ended.
-    pub(super) fn failure_line(self) -> String {
+    /// The line that reports the stop, in place of the one naming how the run ended.
+    pub(super) fn end_line(self) -> String {
         match self {
             Self::Limit(limit) => {
                 let auto = match limit {
@@ -74,6 +81,7 @@ impl StopReason {
                     humantime::format_duration(limit.duration())
                 )
             }
+            Self::Restart => "stopped for a restart".to_string(),
         }
     }
 }
@@ -105,25 +113,63 @@ pub(super) struct RunRecord {
     task: String,
     start_limit: RunLimit,
     bound: watch::Sender<Bound>,
+
+    /// Set once a restart wants the run stopped. It is apart from `bound`, which a reload builds
+    /// anew.
+    restart: watch::Sender<bool>,
+
+    /// The changed files the run was started with. A restart's rerun expands with them again.
+    pub(super) files: Vec<PathBuf>,
+
     pub(super) marks: Arc<RunMarks>,
 }
 
 impl RunRecord {
-    /// The record of a run about to start under `limit`, and the end its worker listens on.
-    pub(super) fn new(group: &str, task: &str, limit: RunLimit) -> (Self, watch::Receiver<Bound>) {
-        let (bound, listener) = watch::channel(Bound {
+    /// The record of a run about to start under `limit`, and the watch its worker keeps.
+    pub(super) fn new(
+        group: &str,
+        task: &str,
+        limit: RunLimit,
+        files: &[PathBuf],
+        warn_after: Duration,
+    ) -> (Self, RunWatch) {
+        let (bound, bound_listener) = watch::channel(Bound {
             limit,
             task_removed: false,
         });
+        let (restart, restart_listener) = watch::channel(false);
         let record = Self {
             group: group.to_string(),
             task: task.to_string(),
             start_limit: limit,
             bound,
+            restart,
+            files: files.to_vec(),
             marks: Arc::default(),
         };
+        let watch = RunWatch {
+            bound: bound_listener,
+            restart: restart_listener,
+            marks: record.marks.clone(),
+            warn_after,
+            warned: false,
+            kill_at: None,
+        };
 
-        (record, listener)
+        (record, watch)
+    }
+
+    /// Ask the run's worker to stop it for a restart.
+    ///
+    /// The worker decides, at the signal, whether the run is still there to stop. A run that already
+    /// ended, or that another stop has claimed, keeps its own outcome.
+    pub(super) fn request_restart(&self) {
+        self.restart.send_if_modified(|requested| {
+            let changed = !*requested;
+            *requested = true;
+
+            changed
+        });
     }
 
     /// Put the limit `config` gives this run's task in force.
@@ -244,6 +290,7 @@ pub(super) struct Step {
 #[derive(Debug)]
 pub(super) struct RunWatch {
     pub(super) bound: watch::Receiver<Bound>,
+    pub(super) restart: watch::Receiver<bool>,
     pub(super) marks: Arc<RunMarks>,
     warn_after: Duration,
     warned: bool,
@@ -253,17 +300,25 @@ pub(super) struct RunWatch {
 }
 
 impl RunWatch {
-    pub(super) fn new(
-        bound: watch::Receiver<Bound>,
-        marks: Arc<RunMarks>,
-        warn_after: Duration,
-    ) -> Self {
-        Self {
-            bound,
-            marks,
-            warn_after,
-            warned: false,
-            kill_at: None,
+    /// Claim a restart that arrived before the run's command spawned, so it never does.
+    pub(super) fn claim_unspawned_restart(&mut self) -> bool {
+        *self.restart.borrow_and_update() && self.marks.stop_reason.set(StopReason::Restart).is_ok()
+    }
+
+    /// Send SIGTERM for `reason`, unless the run is over or another stop claimed it, and arm the
+    /// SIGKILL.
+    fn stop(&mut self, run: &RunStop, reason: StopReason, now: Instant) -> Step {
+        let marks = &self.marks;
+        if !run.terminate(|| marks.stop_reason.set(reason).is_ok()) {
+            return Step::default();
+        }
+
+        let kill_at = now + TERMINATE_GRACE;
+        self.kill_at = Some(kill_at);
+
+        Step {
+            warning: None,
+            wake: Some(kill_at),
         }
     }
 
@@ -287,6 +342,11 @@ impl RunWatch {
             return Step::default();
         }
 
+        // Looked at before the limit, so a run due for both is the restart's.
+        if *self.restart.borrow_and_update() {
+            return self.stop(run, StopReason::Restart, now);
+        }
+
         let bound = *self.bound.borrow_and_update();
         let limit = bound.limit.duration();
         let started = *self.marks.started.get_or_init(|| now);
@@ -294,25 +354,7 @@ impl RunWatch {
 
         // The limit is looked at first, so a run due for both is stopped and not warned.
         if elapsed >= limit {
-            let marks = &self.marks;
-            let stopping = run.terminate(|| {
-                marks
-                    .stop_reason
-                    .set(StopReason::Limit(bound.limit))
-                    .is_ok()
-            });
-
-            if !stopping {
-                return Step::default();
-            }
-
-            let kill_at = now + TERMINATE_GRACE;
-            self.kill_at = Some(kill_at);
-
-            return Step {
-                warning: None,
-                wake: Some(kill_at),
-            };
+            return self.stop(run, StopReason::Limit(bound.limit), now);
         }
 
         // How far into the run the next thing comes due.
@@ -353,6 +395,7 @@ mod tests {
     use tempfile::TempDir;
     use zaz_process::{CancelHandle, SignalHandler};
 
+    use crate::engine::restarts::tests::save;
     use crate::engine::tests::{pump_until, reload_from_disk, stubborn_engine, KillOnDrop};
     use crate::state::{ProcessState, ProcessStatus};
 
@@ -536,7 +579,7 @@ mod tests {
         let project = Project::new(None, &[("t", Some("300ms"), SLEEP)]);
         let mut engine = project.start(NEVER_WARN).await;
         let first = group_of(&project.file("pid")).await;
-        engine.restart_process("g", "t").await.unwrap();
+        save(&mut engine, "x.never-matches").await;
 
         poll_until("the limit stop", || !SignalHandler::group_is_alive(first)).await;
         std::fs::remove_file(project.file("pid")).unwrap();

@@ -3,7 +3,8 @@
 //! A group restarts once, after every dependency that is restarting is ready again. Which groups
 //! count as restarting is worked out from group state and the `depends_on` graph each time it is
 //! asked. A group records the restart it owes and the file change that waits with it, in
-//! [`RestartState`]. The other fields there only say how those two are carried out and reported.
+//! [`RestartState`]. It records there too the task reruns that a manual restart owes it. The other
+//! fields only say how those are carried out and reported.
 //!
 //! Three questions are asked of the walk, and they are not the same one. A change waits while a
 //! direct dependency is restarting, or waits for its own. A group is owed a restart for what it
@@ -12,6 +13,8 @@
 //!
 //! [`Engine::release_restarts`] does not await. It spawns tasks or queues a service action, so a
 //! tick cut short by a request loses nothing.
+
+use zaz_config::TaskCommand;
 
 use super::starts::{checked_crash_pending, StartCause};
 use super::*;
@@ -58,6 +61,22 @@ pub(super) struct RestartState {
 
     /// What the log last said the group waits for, so it repeats nothing.
     pub(super) told: Option<String>,
+
+    /// The reruns that a manual restart owes the group's tasks, by task name. An entry lasts until
+    /// its rerun starts.
+    pub(super) reruns: IndexMap<String, OwedRerun>,
+}
+
+/// The rerun a restart owes one task.
+#[derive(Debug, Clone, Default)]
+pub(super) struct OwedRerun {
+    /// The changed files the rerun expands with: those of the run it stopped, then those queued
+    /// behind that run.
+    pub(super) files: IndexSet<PathBuf>,
+
+    /// A run of the group asked for the rerun while the old run was still in flight, so it starts
+    /// when that run ends. Without it, the rerun waits for the next run of the group.
+    pub(super) due: bool,
 }
 
 impl RestartState {
@@ -76,12 +95,27 @@ impl RestartState {
     /// Take over the change that waited with the build this one replaces. The owed restart is not
     /// taken over, since the old services were torn down. What was last said goes with the change
     /// only, so a new build that only owed a restart logs its own next wait.
-    pub(super) fn carry_change(&mut self, replaced: &RestartState) {
+    ///
+    /// An owed rerun goes with its task, when the new build still has it.
+    pub(super) fn carry_change(&mut self, replaced: &RestartState, tasks: &[TaskCommand]) {
+        self.reruns = replaced.reruns.clone();
+        self.reruns
+            .retain(|name, _| tasks.iter().any(|task| task.name() == name));
+        self.park_reruns();
+
         self.waiting_change = replaced.waiting_change.clone();
         self.told = replaced
             .waiting_change
             .as_ref()
             .and_then(|_| replaced.told.clone());
+    }
+
+    /// Hold every owed rerun until the next run of the group, since the run that asked for it is
+    /// off.
+    pub(super) fn park_reruns(&mut self) {
+        for rerun in self.reruns.values_mut() {
+            rerun.due = false;
+        }
     }
 }
 
@@ -759,6 +793,9 @@ impl Engine {
     /// Services that have run are restarted after the startup tasks, or on what is on disk when
     /// the last task run failed. A group with no such services runs its startup tasks, and that
     /// run settles the restart whether it passes or fails.
+    ///
+    /// A rerun that a manual restart owes makes the tasks run even after a failed run. All startup
+    /// tasks run beside it, and the services restart only if they pass.
     fn send_owed_restart(&mut self, group_name: &str, stopping: Stopping<'_>) {
         let Some(group) = self.groups.get(group_name) else {
             return;
@@ -770,7 +807,8 @@ impl Engine {
 
         let restarts_services = group.services_started && !group.services.is_empty();
         let failed = last_run_failed(group);
-        let runs_tasks = has_startup_tasks(group) && !(restarts_services && failed);
+        let runs_tasks = !group.restart.reruns.is_empty()
+            || has_startup_tasks(group) && !(restarts_services && failed);
         let starts_services = !group.services.is_empty() && !failed;
 
         tracing::info!(
@@ -948,7 +986,9 @@ impl Engine {
                 let wait = self.task_restart_wait(group_name, &blockers);
 
                 for (task, process) in group.config.tasks.iter().zip(&mut state.tasks) {
-                    if !task.on_change_only {
+                    let runs =
+                        !task.on_change_only || group.restart.reruns.contains_key(task.name());
+                    if runs {
                         process.restart_owed = Some(wait.clone());
                     }
                 }
@@ -1391,7 +1431,7 @@ pub(super) mod tests {
         engine.shutdown().await.unwrap();
     }
 
-    /// A rerun queued behind a task does not start once its group has gone back to waiting. The
+    /// A rerun queued behind a run that a restart stops does not start while the group waits. The
     /// release runs it. Catches a rerun that starts past the gate and then runs again.
     #[tokio::test]
     async fn a_queued_rerun_does_not_start_while_its_group_waits() {
@@ -1427,17 +1467,52 @@ pub(super) mod tests {
         engine.restart_all().await.unwrap();
         std::fs::write(&release, "").unwrap();
 
-        let finished = pump_until(&mut engine, |e| {
-            e.groups["b"].state.tasks[0].status == ProcessStatus::Success
-        })
-        .await;
-        assert!(finished);
+        let stopped = pump_until(&mut engine, |e| e.running_tasks.is_empty()).await;
+        assert!(stopped);
+        tick(&mut engine, 5).await;
         assert!(engine.running_tasks.is_empty(), "the rerun started");
         assert_eq!(group_status(&engine, "b"), GroupStatus::Waiting);
 
         std::fs::write(&gate, "").unwrap();
         settle(&mut engine, &["a", "b"]).await;
-        assert_eq!(read_trace(&trace), ["ran", "ran", "ran"]);
+        assert_eq!(read_trace(&trace), ["ran", "ran"]);
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A rerun that a change queued, and that no restart stops, waits for a restarting
+    /// dependency. Catches a rerun that starts past the gate.
+    #[tokio::test]
+    async fn a_change_s_queued_rerun_waits_for_a_restarting_dependency() {
+        let dir = TempDir::new().unwrap();
+        let [gate, go, fail, trace] = ["gate", "go", "fail", "trace"].map(|n| dir.path().join(n));
+        touch(&gate);
+        touch(&go);
+
+        let b = task_group("b", &["a"], &held_open(&trace, &go, &fail));
+        let mut engine = create_test_engine(vec![gated_group("a", &[], &gate), b]);
+        engine.startup().await.unwrap();
+        settle(&mut engine, &["a", "b"]).await;
+
+        remove(&go);
+        save(&mut engine, "one.b").await;
+        let held = pump_until(&mut engine, |_| read_trace(&trace).len() == 2).await;
+        assert!(held);
+        save(&mut engine, "two.b").await;
+
+        remove(&gate);
+        save(&mut engine, "x.a").await;
+        tick(&mut engine, 5).await;
+        touch(&go);
+        let ended = pump_until(&mut engine, |e| !e.running_tasks.contains("b:b-task")).await;
+        assert!(ended);
+        tick(&mut engine, 5).await;
+        assert_eq!(read_trace(&trace).len(), 2, "the rerun started early");
+
+        touch(&gate);
+        settle(&mut engine, &["a", "b"]).await;
+        tick(&mut engine, 5).await;
+        assert_eq!(read_trace(&trace).len(), 3);
 
         engine.shutdown().await.unwrap();
     }

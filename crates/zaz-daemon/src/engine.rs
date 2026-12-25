@@ -34,6 +34,7 @@ use zaz_watch::{FileEvent, PatternSet, Watcher, WatcherConfig};
 
 mod holds;
 mod limits;
+mod reruns;
 mod restarts;
 mod starts;
 
@@ -220,19 +221,24 @@ fn is_silenced(silence: zaz_config::Silence, kind: OutputKind) -> bool {
     }
 }
 
-/// The notification for a finished run.
+/// The notification for a finished run. A run stopped for a restart has none, since it left no
+/// outcome.
 fn completion_event(
     completion: &TaskCompletion,
     stopped: Option<StopReason>,
-) -> crate::notify::NotifyEvent {
+) -> Option<crate::notify::NotifyEvent> {
     use crate::notify::NotifyEvent;
 
+    if stopped == Some(StopReason::Restart) {
+        return None;
+    }
+
     if completion.success {
-        return NotifyEvent::task_success(
+        return Some(NotifyEvent::task_success(
             &completion.task_name,
             &completion.group_name,
             completion.duration_ms.unwrap_or(0),
-        );
+        ));
     }
 
     let failed = NotifyEvent::task_failed(
@@ -240,10 +246,10 @@ fn completion_event(
         &completion.group_name,
         completion.exit_code,
     );
-    match stopped {
+    Some(match stopped {
         Some(StopReason::Limit(limit)) => failed.with_run_timeout(limit.duration()),
-        None => failed,
-    }
+        Some(StopReason::Restart) | None => failed,
+    })
 }
 
 /// The footer for a task that did not exit 0. A process killed by a signal has no exit code, so
@@ -353,7 +359,7 @@ async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> T
     //
     // The run holds the record itself. A stop then keeps the group recorded past its leader's
     // exit, until nothing in the group can have outlived the stop's signals.
-    let spawned = if ctx.groups.is_stopping() {
+    let spawned = if ctx.groups.is_stopping() || ctx.watch.claim_unspawned_restart() {
         Ok(None)
     } else {
         task_runner
@@ -415,6 +421,8 @@ async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> T
 
             Ok(()) = ctx.watch.bound.changed() => {}
 
+            Ok(()) = ctx.watch.restart.changed() => {}
+
             _ = &mut sleep, if wake.is_some() => {}
 
             Some(line) = output_rx.recv() => {
@@ -438,12 +446,13 @@ async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> T
 
     match result {
         Ok(None) => {
-            tracing::info!(task = %ctx.task_name, "task not started: stopping");
+            let line = match ctx.watch.marks.stop_reason.get() {
+                Some(reason) => reason.end_line(),
+                None => "not started: stopping".to_string(),
+            };
+            tracing::info!(task = %ctx.task_name, "task not started: {line}");
             let _ = log_tx
-                .send(
-                    LogLine::daemon(&ctx.task_name, "not started: stopping")
-                        .with_group(ctx.group_name.clone()),
-                )
+                .send(LogLine::daemon(&ctx.task_name, line).with_group(ctx.group_name.clone()))
                 .await;
 
             TaskCompletion {
@@ -471,7 +480,7 @@ async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> T
 
             // Send completion log
             let log_msg = match stopped {
-                Some(reason) => reason.failure_line(),
+                Some(reason) => reason.end_line(),
                 None if is_success => {
                     format!("completed in {:.2}s (exit code: 0)", duration.as_secs_f64())
                 }
@@ -2210,10 +2219,11 @@ impl Engine {
         self.groups
             .get(group_name)
             .map(|g| {
-                g.config
-                    .tasks
-                    .iter()
-                    .any(|t| !t.on_change_only || trigger_ctx.run_on_change_tasks)
+                g.config.tasks.iter().any(|t| {
+                    !t.on_change_only
+                        || trigger_ctx.run_on_change_tasks
+                        || g.restart.reruns.contains_key(t.name())
+                })
             })
             .unwrap_or(false)
     }
@@ -2836,15 +2846,19 @@ impl Engine {
 
         // Spawn each task independently (parallel execution)
         for (idx, task) in tasks.iter().enumerate() {
-            // Skip on_change_only tasks unless this is a change-triggered run
-            if task.on_change_only && !trigger_ctx.run_on_change_tasks {
+            // An on_change_only task runs for a change, or for the rerun a restart owes it.
+            if task.on_change_only
+                && !trigger_ctx.run_on_change_tasks
+                && !self.owes_rerun(group_name, task.name())
+            {
                 tracing::debug!(task = %task.name(), "skipping on_change_only task");
                 continue;
             }
 
             // Expand variables in command
-            let expander = zaz_vars::Expander::new(&trigger_ctx.vars);
-            let files = trigger_ctx.changed_files();
+            let (vars, files) = self.start_inputs(group_name, task.name(), trigger_ctx);
+            let expander = zaz_vars::Expander::new(&vars);
+            let files = files.as_slice();
             let command = match expander.expand(&task.command) {
                 Ok(cmd) => cmd,
                 Err(e) => {
@@ -2898,7 +2912,7 @@ impl Engine {
         let task_id = format!("{}:{}", group_name, task_name);
 
         if self.running_tasks.contains(&task_id) {
-            self.queue_rerun(task_id, files);
+            self.queue_rerun(group_name, task_name, files);
             return;
         }
 
@@ -2906,6 +2920,12 @@ impl Engine {
 
         self.running_tasks.insert(task_id.clone());
         let generation = self.mark_task_started(group_name, task_name);
+
+        // No worker listens, so a restart finds this run's completion on its way. The record keeps
+        // the files for the rerun.
+        let limit = self.run_limit(group_name, task_name);
+        let (run, _) = RunRecord::new(group_name, task_name, limit, files, self.warn_after);
+        self.runs.insert(task_id.clone(), run);
 
         if let Some(held) = &self.silenced_runs {
             held.lock()
@@ -2946,8 +2966,18 @@ impl Engine {
 
     /// Queue one rerun of a running task, and add `files` to the changed files it will expand
     /// with.
-    fn queue_rerun(&mut self, task_id: String, files: &[PathBuf]) {
+    ///
+    /// A rerun that a restart already owes the task is that one rerun, and is due now.
+    fn queue_rerun(&mut self, group_name: &str, task_name: &str, files: &[PathBuf]) {
+        let task_id = format!("{}:{}", group_name, task_name);
+
         tracing::debug!(task_id = %task_id, "task already running, queuing for later");
+
+        if let Some(rerun) = self.owed_rerun_mut(group_name, task_name) {
+            rerun.files.extend(files.iter().cloned());
+            rerun.due = true;
+            return;
+        }
 
         self.pending_tasks
             .entry(task_id)
@@ -2971,7 +3001,7 @@ impl Engine {
         let task_id = format!("{}:{}", group_name, task_name);
 
         if self.running_tasks.contains(&task_id) {
-            self.queue_rerun(task_id, files);
+            self.queue_rerun(group_name, task_name, files);
             return;
         }
 
@@ -2984,9 +3014,8 @@ impl Engine {
         let executor =
             executor.with_spawn_hook(self.ledger.hook(format!("{group_name}/{task_name}")));
 
-        let (run, limit) =
-            RunRecord::new(group_name, task_name, self.run_limit(group_name, task_name));
-        let watch = RunWatch::new(limit, run.marks.clone(), self.warn_after);
+        let limit = self.run_limit(group_name, task_name);
+        let (run, watch) = RunRecord::new(group_name, task_name, limit, files, self.warn_after);
         self.runs.insert(task_id.clone(), run);
 
         let ctx = TaskExecutionContext {
@@ -3199,6 +3228,9 @@ impl Engine {
                 .remove(&completion.task_id)
                 .and_then(|run| run.marks.stop_reason.get().copied());
 
+            // A run zaz stopped for a restart leaves no outcome, however it ended.
+            let dropped = stopped == Some(StopReason::Restart);
+
             self.settle_silenced_run(&completion);
 
             if let (Some(console), Some(reason)) = (self.console.clone(), stopped) {
@@ -3206,7 +3238,7 @@ impl Engine {
                 self.drain_task_logs();
                 print_to(
                     &console,
-                    &LogLine::daemon(&completion.task_name, reason.failure_line()),
+                    &LogLine::daemon(&completion.task_name, reason.end_line()),
                 );
             }
 
@@ -3228,12 +3260,12 @@ impl Engine {
 
                 // No rerun of it can follow, so none may keep the group from being computed.
                 self.pending_tasks.remove(&completion.task_id);
-            } else {
-                crate::notify::send_notification(
-                    &self.notification_config,
-                    completion_event(&completion, stopped),
-                );
+            } else if let Some(event) = completion_event(&completion, stopped) {
+                crate::notify::send_notification(&self.notification_config, event);
             }
+
+            // The rerun a restart owes settles the group, so this run does not.
+            let owes_rerun = self.owes_rerun(&completion.group_name, &completion.task_name);
 
             // Update task state and recalculate group status. The result lands on the task of
             // this name, never on the one at the index it had when it spawned. A reload that
@@ -3249,9 +3281,15 @@ impl Engine {
                     .iter_mut()
                     .find(|t| t.name == completion.task_name)
                 {
-                    task.status = completion.status;
-                    task.duration_ms = completion.duration_ms;
-                    task.exit_code = completion.exit_code;
+                    if dropped {
+                        task.status = ProcessStatus::Pending;
+                        task.duration_ms = None;
+                        task.exit_code = None;
+                    } else {
+                        task.status = completion.status;
+                        task.duration_ms = completion.duration_ms;
+                        task.exit_code = completion.exit_code;
+                    }
                     task.last_finished_at = Some(completion.finished_at);
                     task.last_finish_carried = stale;
                 }
@@ -3269,6 +3307,7 @@ impl Engine {
                 // waiting, or held short of its first run, never settles on a result it did not
                 // earn, since that would start it past the gate its dependencies hold.
                 let settles = group.state.status != GroupStatus::Waiting
+                    && !owes_rerun
                     && (!stale
                         || (group.state.status == GroupStatus::Running
                             && group.pending_ready.is_none()
@@ -3280,7 +3319,7 @@ impl Engine {
                     if !settles {
                         tracing::debug!(
                             group = %completion.group_name,
-                            "a result from an earlier instance does not settle the group"
+                            "this result does not settle the group"
                         );
                     } else {
                         let should_cascade = !self
@@ -3329,20 +3368,36 @@ impl Engine {
             }
 
             // Check if this task is pending re-run
-            if let Some(files) = self.pending_tasks.remove(&completion.task_id) {
+            let pending = self.pending_tasks.remove(&completion.task_id);
+            let owed = self.take_due_rerun(&completion.group_name, &completion.task_name);
+
+            if pending.is_some() || owed.is_some() {
                 tracing::info!(task_id = %completion.task_id, "re-running pending task");
 
+                let asked_by_change = pending.is_some();
+                let mut files = owed.clone().unwrap_or_default();
+                files.extend(pending.into_iter().flatten());
                 let files: Vec<PathBuf> = files.into_iter().collect();
 
-                if self.fold_queued_rerun(&completion.group_name, &files) {
+                // A restart's own rerun starts in a waiting group too, when the restart ran the
+                // group past its gate.
+                let may_fold =
+                    owed.is_none() || self.standing_of(&completion.group_name) != Standing::Waiting;
+
+                if may_fold && self.fold_queued_rerun(&completion.group_name, &files) {
+                    if let Some(files) = owed {
+                        self.keep_owed_rerun(&completion.group_name, &completion.task_name, files);
+                    }
                     self.end_runs(&completion.group_name);
                     self.update_state();
                     continue;
                 }
 
                 // Whatever asked for the run that ended, a change asks for this one.
-                if let Some(group) = self.groups.get_mut(&completion.group_name) {
-                    group.restart.change_joined = true;
+                if asked_by_change {
+                    if let Some(group) = self.groups.get_mut(&completion.group_name) {
+                        group.restart.change_joined = true;
+                    }
                 }
 
                 let group_name = completion.group_name.as_str();
@@ -3358,15 +3413,7 @@ impl Engine {
                         .enumerate()
                         .find(|(_, t)| t.name() == task_name)
                     {
-                        let context = Context::new()
-                            .with_variables(self.config.variables.clone())
-                            .with_files(files.clone())
-                            .with_root(
-                                self.config_path
-                                    .parent()
-                                    .unwrap_or(Path::new("."))
-                                    .to_path_buf(),
-                            );
+                        let context = self.vars_with_files(files.clone());
                         let expander = zaz_vars::Expander::new(&context);
                         match expander.expand(&task.command) {
                             Ok(command) => {
@@ -4056,7 +4103,9 @@ impl Engine {
             return Err(DaemonError::GroupNotFound(group_name.to_string()));
         }
         tracing::info!(group = group_name, "restarting group");
-        let trigger_ctx = self.manual_restart_context(RestartScope::Group(group_name.to_string()));
+        let scope = RestartScope::Group(group_name.to_string());
+        self.stop_runs_for_restart(&scope);
+        let trigger_ctx = self.manual_restart_context(scope);
         let mut chain = StartChain::default();
         self.execute_groups(&[group_name.to_string()], &trigger_ctx, &mut chain)
             .await;
@@ -4069,6 +4118,9 @@ impl Engine {
     /// ordering. Returns immediately after queuing the work.
     pub async fn restart_all(&mut self) -> Result<(), DaemonError> {
         tracing::info!("restarting all groups");
+
+        // Ahead of the reset and the parking, so no run goes on against a dependency being rebuilt.
+        self.stop_runs_for_restart(&RestartScope::All);
         self.reset_for_rerun();
         let trigger_ctx = self.manual_restart_context(RestartScope::All);
 
@@ -4534,7 +4586,9 @@ impl Engine {
 
                         if let Some(old) = old_groups.get(&group.name) {
                             carry_finished_runs(&old.state, &mut rebuilt.state);
-                            rebuilt.restart.carry_change(&old.restart);
+                            rebuilt
+                                .restart
+                                .carry_change(&old.restart, &rebuilt.config.tasks);
                             adopt_service_silence(old, &mut rebuilt);
                         }
 
@@ -4582,6 +4636,10 @@ impl Engine {
             .enumerate()
             .find(|(_, t)| t.name() == process_name)
         {
+            let scope = RestartScope::Process {
+                group: group_name.to_string(),
+                process: process_name.to_string(),
+            };
             tracing::info!(
                 group = group_name,
                 task = process_name,
@@ -4589,7 +4647,10 @@ impl Engine {
                 "restarting task"
             );
 
-            let expander = zaz_vars::Expander::new(&trigger_ctx.vars);
+            // Expanded ahead of the stop, so a command that will not expand stops nothing.
+            let files = self.rerun_files(group_name, process_name);
+            let vars = self.vars_with_files(files.clone());
+            let expander = zaz_vars::Expander::new(&vars);
             let command = expander
                 .expand(&task_config.command)
                 .map_err(|e| DaemonError::VarExpansion(e.to_string()))?;
@@ -4597,8 +4658,15 @@ impl Engine {
             let executor = group.task_executor(task_idx);
             let silence = task_config.silence;
 
+            self.stop_runs_for_restart(&scope);
+
+            // A rerun queued behind a running task stays on record. One that starts now takes it.
+            let task_id = format!("{group_name}:{process_name}");
+            if !self.running_tasks.contains(&task_id) {
+                self.forget_rerun(group_name, process_name);
+            }
+
             // Spawn task in background (same as restart_group) for proper log streaming
-            let files = trigger_ctx.changed_files().to_vec();
             self.spawn_task(group_name, process_name, command, executor, silence, &files);
 
             if let Some(group) = self.groups.get_mut(group_name) {
@@ -4762,6 +4830,7 @@ impl Engine {
         self.drop_owed_actions(group_name);
 
         if let Some(group) = self.groups.get_mut(group_name) {
+            group.restart.park_reruns();
             group.state.status = GroupStatus::Waiting;
             group.clear_failed_boot();
             group.queued_start = None;
@@ -4829,6 +4898,7 @@ impl Engine {
         if let Some(group) = self.groups.get_mut(group_name) {
             group.state.status = status;
             if status == GroupStatus::Skipped {
+                group.restart.park_reruns();
                 group.clear_failed_boot();
                 group.restart.skips_hold = false;
             }
@@ -4847,6 +4917,7 @@ impl Engine {
         }
 
         for group in self.groups.values_mut() {
+            group.restart.park_reruns();
             group.state.status = GroupStatus::Pending;
             group.clear_failed_boot();
             group.reached_ready = false;
@@ -4977,17 +5048,23 @@ impl Engine {
         }
     }
 
+    /// The variables a command expands with for these changed files.
+    fn vars_with_files(&self, files: Vec<PathBuf>) -> Context {
+        let config_dir = self.config_path.parent().unwrap_or(Path::new("."));
+
+        Context::new()
+            .with_variables(self.config.variables.clone())
+            .with_files(files)
+            .with_root(config_dir.to_path_buf())
+    }
+
     /// Create a trigger context for file change events.
     fn file_change_context(&self, files: Vec<PathBuf>) -> TriggerContext {
-        let config_dir = self.config_path.parent().unwrap_or(Path::new("."));
         TriggerContext {
             source: TriggerSource::FileChange {
                 files: files.clone(),
             },
-            vars: Context::new()
-                .with_variables(self.config.variables.clone())
-                .with_files(files)
-                .with_root(config_dir.to_path_buf()),
+            vars: self.vars_with_files(files),
             run_on_change_tasks: true, // Run all tasks including on_change_only
             should_cascade: true,
             acts_at_once: false,
@@ -8768,6 +8845,11 @@ stop_timeout = "{timeout}"
         }
     }
 
+    /// Kill what a test's engine left running, however the test ends.
+    pub(super) fn guarded(engine: Engine) -> KillOnDrop {
+        KillOnDrop(engine)
+    }
+
     /// Build an engine for a test whose processes ignore SIGTERM.
     pub(super) fn stubborn_engine(config_path: &Path) -> KillOnDrop {
         KillOnDrop(Engine::new(config_path).unwrap())
@@ -11681,7 +11763,7 @@ command = "true"
     }
 
     /// Catches a limit stop reported by its exit code alone, which reads as the command's own
-    /// failure.
+    /// failure, and a restart's stop reported at all.
     #[test]
     fn a_limit_stop_chooses_a_failure_notification_that_names_the_limit() {
         use crate::notify::NotifyEvent;
@@ -11699,7 +11781,7 @@ command = "true"
         };
         let limit = StopReason::Limit(limits::RunLimit::Set(Duration::from_millis(600)));
 
-        let event = completion_event(&completion(false), Some(limit));
+        let event = completion_event(&completion(false), Some(limit)).unwrap();
         assert!(
             matches!(
                 event,
@@ -11709,7 +11791,7 @@ command = "true"
             "{event:?}"
         );
 
-        let event = completion_event(&completion(false), None);
+        let event = completion_event(&completion(false), None).unwrap();
         assert!(
             matches!(
                 event,
@@ -11720,6 +11802,8 @@ command = "true"
             ),
             "{event:?}"
         );
+
+        assert!(completion_event(&completion(false), Some(StopReason::Restart)).is_none());
     }
 
     /// The clock reads 5000 when the process exits and 9000 when the completion is drained, as
@@ -11741,11 +11825,7 @@ command = "true"
             _reservation: registry.reserve(),
             groups: registry,
             clock: clock.clone(),
-            watch: RunWatch::new(
-                RunRecord::new("g", "t", limits::RunLimit::Auto).1,
-                Arc::default(),
-                WARN_AFTER,
-            ),
+            watch: RunRecord::new("g", "t", limits::RunLimit::Auto, &[], WARN_AFTER).1,
             console: None,
             notification_config: engine.notification_config.clone(),
         };
