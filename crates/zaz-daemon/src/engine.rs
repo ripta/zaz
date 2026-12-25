@@ -3225,6 +3225,9 @@ impl Engine {
                     task_id = %completion.task_id,
                     "dropping a completion for a task the rebuilt group no longer has"
                 );
+
+                // No rerun of it can follow, so none may keep the group from being computed.
+                self.pending_tasks.remove(&completion.task_id);
             } else {
                 crate::notify::send_notification(
                     &self.notification_config,

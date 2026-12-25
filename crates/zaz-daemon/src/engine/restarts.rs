@@ -1442,6 +1442,43 @@ pub(super) mod tests {
         engine.shutdown().await.unwrap();
     }
 
+    /// Catches a removed task's queued rerun that keeps its group from being computed, which
+    /// leaves the group `Running` with nothing to end it.
+    #[tokio::test]
+    async fn a_removed_task_with_a_queued_rerun_does_not_hold_its_group() {
+        let dir = TempDir::new().unwrap();
+        let [go, fail, trace] = ["go", "fail", "trace"].map(|n| dir.path().join(n));
+        let mut b = task_group("b", &[], &held_open(&trace, &go, &fail));
+        b.tasks.push(TaskCommand::new("keep", "true"));
+
+        let mut engine = create_test_engine(vec![b.clone()]);
+        engine.startup().await.unwrap();
+        until_running(&mut engine, "b:b-task").await;
+        save(&mut engine, "x.b").await;
+
+        b.tasks.remove(0);
+        let evaluated = engine.evaluated.clone();
+        engine
+            .apply_prepared(Prepared {
+                config: test_config(vec![b]),
+                evaluated,
+            })
+            .await;
+
+        // The rebuilt group's other run ends first, so the removed task's run is the last one.
+        let kept = pump_until(&mut engine, |e| !e.running_tasks.contains("b:keep")).await;
+        assert!(kept);
+        std::fs::write(&go, "").unwrap();
+        let ready = pump_until(&mut engine, |e| {
+            e.running_tasks.is_empty() && group_status(e, "b") == GroupStatus::Ready
+        })
+        .await;
+        assert!(ready, "{:?}", engine.state().groups);
+        assert!(engine.pending_tasks.is_empty());
+
+        engine.shutdown().await.unwrap();
+    }
+
     pub(in crate::engine) fn has_nothing_waiting(engine: &mut Engine, groups: &[&str]) -> bool {
         all_ready(engine, groups)
             && engine.owed_service_actions.is_empty()
