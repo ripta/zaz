@@ -268,9 +268,13 @@ dependent groups wait as at startup, so the failure marks them `Skipped`. Their
 old services keep running, and their restarts stay waiting.
 
 In both cases the restart waits for the failed dependency. The group's log reads
-`restart waits for 'b', which failed`. The line says the same for a dependency
-that was skipped. The restart goes out once `b` is `Ready` again. A save that
-fixes `b`, a `zaz restart`, or a reload that rebuilds `b` can get it there. If
+`restart waits for 'b', which failed`. A dependency that was itself skipped is
+named with the group that failed behind it, as in
+`restart waits for 'c', which was skipped because 'b' failed`. The line says
+only `which was skipped` once no group behind it is failed.
+
+The restart goes out once the dependency is `Ready` again. A save that fixes
+`b`, a `zaz restart`, or a reload that rebuilds `b` can get it there. If
 `b` reads `Failed` from a task run, its tasks have to pass. Restarting its
 service is not enough.
 
