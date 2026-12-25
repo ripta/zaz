@@ -44,9 +44,10 @@ ignored it. That config now fails to load until the key is fixed. Run
 
 A config that uses `env_file`, `env_command`, `env_watch`, `env_passthrough`,
 or `env_command_timeout` needs a zaz release after v2026.7.1. The first such
-release is the minimum version. An older zaz drops these keys from a TOML
-config without an error and starts every process with no loaded environment.
-Check the version before you share a config that uses them.
+release is the minimum version. v2026.7.1 rejects these keys in
+`[settings]`, on a task, or on a service. It drops them from a group in a TOML
+config without an error, and starts that group's processes with no loaded
+environment. Check the version before you share a config that uses them.
 
 This is a deliberate contrast with [user config](user-configuration.md),
 which is permissive and falls back to defaults on parse failure. Project
