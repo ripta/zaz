@@ -472,10 +472,12 @@ fn spawn_start(
 
             // The new process runs the code on disk. A dependency's restart is settled apart,
             // once every dependency is ready.
+            //
+            // A task run that took a held restart's place keeps it through this spawn. Its pass
+            // restarts the service again, so this boot is about to be replaced too.
             let hold = &mut group.holds[idx];
             hold.save = false;
             hold.since = None;
-            hold.replaced = false;
             hold.restored = false;
             hold.on_its_way = false;
 

@@ -709,8 +709,12 @@ exits, then `Backoff` until it respawns. No waiting group is skipped. A task
 run that took a held restart's place keeps the same boot from failing the group
 while the run is in progress.
 
-The respawn gets a window of its own, and a timeout there fails the group when
-no further restart is owed, even while such a run is still going.
+An exit or a direct restart of the service can respawn it during that run. A
+timeout of that respawn does not fail the group either. The run's pass restarts
+the service again, and the run's failure fails the group.
+
+Any other respawn gets a window of its own, and a timeout there fails the group
+when no further restart is owed.
 
 One owed restart is the exception. A dependency's restart that waits behind a
 failed dependency holds nothing. When it is the only one owed, a timeout fails
