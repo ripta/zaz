@@ -84,7 +84,7 @@ impl<'de> Deserialize<'de> for HumanDuration {
             where
                 E: de::Error,
             {
-                humantime::parse_duration(value)
+                parse_duration(value)
                     .map(HumanDuration)
                     .map_err(|e| de::Error::custom(format!("invalid duration '{}': {}", value, e)))
             }
@@ -109,6 +109,57 @@ impl<'de> Deserialize<'de> for HumanDuration {
         }
 
         deserializer.deserialize_any(HumanDurationVisitor)
+    }
+}
+
+/// Read a duration string, such as `1m30s`, reporting every value too large for a `Duration` as an
+/// error.
+///
+/// humantime panics on some sums past the largest `Duration` rather than failing. It is given one
+/// part at a time, which cannot panic, and the parts are added here with a check.
+fn parse_duration(value: &str) -> Result<Duration, String> {
+    // A part ends where humantime would add it to the sum: before a digit that follows a unit, or
+    // before whatever follows a unit and a space.
+    let mut starts = vec![0];
+    let mut after_unit = false;
+    let mut after_space = false;
+    for (at, c) in value.char_indices() {
+        if after_unit && !c.is_whitespace() && (after_space || c.is_ascii_digit()) {
+            starts.push(at);
+        }
+        after_space = c.is_whitespace();
+        if !after_space {
+            after_unit = c.is_alphabetic();
+        }
+    }
+
+    let ends = starts.iter().skip(1).copied().chain([value.len()]);
+    let mut total = Duration::ZERO;
+    for (start, end) in starts.iter().copied().zip(ends) {
+        // humantime takes a lone `0` as a whole value. As the last of several parts it lacks a
+        // unit, and the space keeps it read that way.
+        let part = match &value[start..end] {
+            "0" if start > 0 => "0 ",
+            part => part,
+        };
+        let part = humantime::parse_duration(part).map_err(|e| at_offset(e, start).to_string())?;
+        total = total
+            .checked_add(part)
+            .ok_or_else(|| "number is too large".to_string())?;
+    }
+
+    Ok(total)
+}
+
+/// A humantime error for a part that starts at `start`, with its position counted from the start
+/// of the whole value.
+fn at_offset(error: humantime::DurationError, start: usize) -> humantime::DurationError {
+    use humantime::DurationError;
+
+    match error {
+        DurationError::InvalidCharacter(at) => DurationError::InvalidCharacter(start + at),
+        DurationError::NumberExpected(at) => DurationError::NumberExpected(start + at),
+        other => other,
     }
 }
 
@@ -784,4 +835,68 @@ pub enum Signal {
     Sigquit,
     Sigusr1,
     Sigusr2,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(value: &str) -> Result<HumanDuration, serde::de::value::Error> {
+        HumanDuration::deserialize(
+            IntoDeserializer::<serde::de::value::Error>::into_deserializer(value),
+        )
+    }
+
+    /// A sum past the largest `Duration` is a load error. Catches a parser panic, which takes the
+    /// daemon down on a config it should reject.
+    #[test]
+    fn a_duration_that_overflows_while_adding_is_an_error_not_a_panic() {
+        for value in [
+            "18446744073709551615s 1000ms",
+            "18446744073709551615s1000ms",
+            "18446744073709551615 s 500ms 500 ms",
+            "18446744073709551615s 1000ms soon",
+            "18446744073709551615s 1s",
+        ] {
+            let message = read(value).unwrap_err().to_string();
+
+            assert!(message.contains(value), "{message}");
+            assert!(message.contains("too large"), "{message}");
+        }
+    }
+
+    /// Catches the overflow check refusing what fits, or reading a sum as another value.
+    #[test]
+    fn a_duration_of_several_parts_that_fits_loads_as_their_sum() {
+        let cases = [
+            ("0", Duration::ZERO),
+            ("1m30s", Duration::from_secs(90)),
+            ("1h 2m 3s 4ms", Duration::from_millis(3_723_004)),
+            (" 1 m 30 s ", Duration::from_secs(90)),
+            ("1.5h", Duration::from_secs(5_400)),
+            (
+                "18446744073709551615s 999999999ns",
+                Duration::new(u64::MAX, 999_999_999),
+            ),
+        ];
+
+        for (value, expected) in cases {
+            assert_eq!(read(value).unwrap().0, expected, "{value}");
+        }
+    }
+
+    /// Reading a part at a time must reject what humantime rejects whole, for the same reason.
+    /// Catches a split that accepts a fragment, or reports a position within a part.
+    #[test]
+    fn a_bad_duration_of_several_parts_reports_what_humantime_reports_of_the_whole() {
+        for value in [
+            "", " ", "1m 0", "1s0", "1m sec", "1m !", "1m30x", "1m30s!", "1m 2..s",
+        ] {
+            let expected = humantime::parse_duration(value).unwrap_err().to_string();
+
+            let message = read(value).unwrap_err().to_string();
+
+            assert!(message.contains(&expected), "{value:?}: {message}");
+        }
+    }
 }
