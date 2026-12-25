@@ -123,6 +123,9 @@ A run stopped at its `run_timeout` notifies as a failure, and names the limit:
 - Title: `zaz: test failed`
 - Body: `Task test in backend was stopped after passing its run_timeout of 15m`
 
+A run that a [manual restart](configuration.md#restarting-a-running-task) stops
+sends no notification.
+
 ## `[log_storage]`
 
 Controls how the daemon stores the API-visible log stream. Two backends

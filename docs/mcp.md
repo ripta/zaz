@@ -38,6 +38,11 @@ written to stderr or to `--log-file`. Never redirect stdout when invoking
 | `zaz_restart_all` | (none) | Restart every group, respecting `depends_on`. |
 | `zaz_reload_config` | (none) | Re-read `zaz.toml`/`zaz.json` from disk and apply diffs. |
 
+The three restart tools stop each running task they cover, and rerun it. A run stopped this way
+sends no notification. A file change queues a rerun behind the run, so an agent need not restart
+after editing a watched file. See
+[Restarting a running task](configuration.md#restarting-a-running-task).
+
 `zaz_env` reports key names, never values, because MCP clients are language models and a value
 would reach model context. The error of a failed source is reported as it is, so it can carry the
 failed command's stderr, capped and stripped of escape sequences.

@@ -173,7 +173,7 @@ impl ZazMcpServer {
     #[tool(
         name = "zaz_restart_group",
         annotations(read_only_hint = false, destructive_hint = true),
-        description = "Restart all tasks and services in the named group. Running processes are killed and started fresh, the same as a file-change-triggered restart. Use after editing code that the group watches when you want to skip the file event and restart immediately. Against a workspace supervisor, set `project` to select the member."
+        description = "Restart all tasks and services in the named group. A running task is stopped and rerun. Services restart once the tasks that run have passed. An idle `on_change_only` task does not run, and a running one is stopped and rerun. A restart stops the run in flight, and a file change already queues a rerun, so no restart is needed after editing a watched file. Against a workspace supervisor, set `project` to select the member."
     )]
     async fn zaz_restart_group(
         &self,
@@ -189,7 +189,7 @@ impl ZazMcpServer {
     #[tool(
         name = "zaz_restart_process",
         annotations(read_only_hint = false, destructive_hint = true),
-        description = "Restart a single process inside a group. `group` is the group name and `process` is the task or service `name` field as declared in the config. Kills the running instance and starts a fresh one the same way a file change would. Against a workspace supervisor, set `project` to select the member."
+        description = "Restart a single process inside a group. `group` is the group name and `process` is the task or service `name` field as declared in the config. A running task is stopped and rerun once. An idle task runs, even an `on_change_only` one. A service is restarted. Against a workspace supervisor, set `project` to select the member."
     )]
     async fn zaz_restart_process(
         &self,
@@ -210,7 +210,7 @@ impl ZazMcpServer {
     #[tool(
         name = "zaz_restart_all",
         annotations(read_only_hint = false, destructive_hint = true),
-        description = "Restart every configured group, respecting `depends_on` ordering. Every running process is killed and started fresh. Use sparingly; prefer `zaz_restart_group` when the change is scoped to one group."
+        description = "Restart every configured group, respecting `depends_on` ordering. Every running task is stopped and rerun, and the stops go out before any group restarts. An idle `on_change_only` task does not run, and a running one is stopped and rerun. A group with a `depends_on` waits for its dependencies before it runs or restarts anything. If such a group is skipped, its stopped tasks do not rerun until it next runs. Use sparingly; prefer `zaz_restart_group` when the change is scoped to one group."
     )]
     async fn zaz_restart_all(&self) -> Result<Json<MutationReport>, ErrorData> {
         let message = client::restart_all(&self.socket_path)
@@ -351,6 +351,61 @@ mod tests {
             "`restart_owed`",
         ] {
             assert!(description.contains(phrase), "missing {phrase:?}");
+        }
+    }
+
+    /// Catches a restart description that promises a kill the daemon does not do, or compares a
+    /// restart to a file change, which only queues behind a running task. It cannot prove that the
+    /// daemon stops anything.
+    #[test]
+    fn the_restart_descriptions_say_a_running_task_is_stopped() {
+        let router = ZazMcpServer::tool_router();
+        let tools = router.list_all();
+        let describe = |name: &str| -> String {
+            tools
+                .iter()
+                .find(|t| t.name.as_ref() == name)
+                .and_then(|t| t.description.as_ref())
+                .map(|d| d.to_string())
+                .unwrap_or_default()
+        };
+
+        for (tool, phrases) in [
+            (
+                "zaz_restart_group",
+                &[
+                    "A running task is stopped and rerun",
+                    "idle `on_change_only` task does not run",
+                    "a running one is stopped and rerun",
+                    "stops the run in flight",
+                    "a file change already queues a rerun",
+                ][..],
+            ),
+            (
+                "zaz_restart_process",
+                &["A running task is stopped and rerun"][..],
+            ),
+            (
+                "zaz_restart_all",
+                &[
+                    "Every running task is stopped and rerun",
+                    "idle `on_change_only` task does not run",
+                    "a running one is stopped and rerun",
+                ][..],
+            ),
+        ] {
+            let description = describe(tool);
+            for phrase in phrases {
+                assert!(description.contains(phrase), "{tool} missing {phrase:?}");
+            }
+
+            for stale in [
+                "file-change-triggered",
+                "the same way a file change would",
+                "Use after editing code",
+            ] {
+                assert!(!description.contains(stale), "{tool} still says {stale:?}");
+            }
         }
     }
 
