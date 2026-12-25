@@ -7,9 +7,16 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::{UnixListener, UnixSocket, UnixStream};
 use tokio::sync::mpsc;
+
+/// Connections the kernel may queue before the server accepts them. The kernel caps it lower.
+const LISTEN_BACKLOG: u32 = 1024;
+
+/// How long a refused client gets to read why, before its connection closes.
+const REFUSAL_LINGER: Duration = Duration::from_secs(1);
 
 /// Get socket path for a specific config file.
 ///
@@ -196,6 +203,10 @@ fn default_socket_path() -> PathBuf {
 pub struct Server {
     listener: UnixListener,
     socket_path: PathBuf,
+
+    /// The only user this server answers.
+    owner_uid: u32,
+
     command_tx: mpsc::Sender<EngineCommand>,
     shutdown_tx: mpsc::Sender<()>,
 }
@@ -209,6 +220,8 @@ impl Server {
     ///
     /// `lock` must be held for `path`. With it held no other daemon serves the
     /// socket, so a socket file already there is stale and is replaced.
+    ///
+    /// The server answers only clients that run as this process's effective user.
     pub async fn bind(
         path: impl AsRef<Path>,
         lock: &DaemonLock,
@@ -228,13 +241,18 @@ impl Server {
             std::fs::create_dir_all(parent)?;
         }
 
-        let listener = UnixListener::bind(path)?;
+        // The socket file starts with the mode the umask gives it. A socket that does not listen
+        // refuses every connect, so nobody gets in before the mode is narrowed.
+        let socket = UnixSocket::new_stream()?;
+        socket.bind(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        let listener = socket.listen(LISTEN_BACKLOG)?;
 
         tracing::info!(path = %path.display(), "API server listening");
         Ok(Self {
             listener,
             socket_path: path.to_path_buf(),
+            owner_uid: nix::unistd::geteuid().as_raw(),
             command_tx,
             shutdown_tx,
         })
@@ -250,6 +268,14 @@ impl Server {
         loop {
             match self.listener.accept().await {
                 Ok((stream, _)) => {
+                    // The socket's mode is not enough. Whoever can write its directory can move the
+                    // socket aside before the mode is set, and a mode can be loosened later.
+                    if let Err(reason) = check_peer(&stream, self.owner_uid) {
+                        tracing::warn!(%reason, "client refused");
+                        tokio::spawn(refuse_connection(stream, reason));
+                        continue;
+                    }
+
                     tracing::info!("client connected");
                     let command_tx = self.command_tx.clone();
                     let shutdown_tx = self.shutdown_tx.clone();
@@ -274,6 +300,36 @@ impl Drop for Server {
         // Clean up socket file
         let _ = std::fs::remove_file(&self.socket_path);
     }
+}
+
+/// Check that the process on the other end of `stream` runs as `owner_uid`. The error says why
+/// not. Root gets no exception.
+fn check_peer(stream: &UnixStream, owner_uid: u32) -> Result<(), String> {
+    match stream.peer_cred() {
+        Ok(peer) if peer.uid() == owner_uid => Ok(()),
+        Ok(peer) => Err(format!(
+            "this daemon runs as uid {owner_uid} and refuses clients of other users; \
+             this client runs as uid {}",
+            peer.uid()
+        )),
+        Err(e) => Err(format!("could not tell which user the client runs as: {e}")),
+    }
+}
+
+/// Tell a client why it is refused, then close its connection. None of its input is acted on.
+async fn refuse_connection(mut stream: UnixStream, reason: String) {
+    let Ok(mut reply) = serde_json::to_vec(&ApiResponse::error(reason)) else {
+        return;
+    };
+    reply.push(b'\n');
+
+    // Closing at once would fail the client's own write, and it would never read the reply. So its
+    // input is thrown away until it hangs up.
+    let _ = tokio::time::timeout(REFUSAL_LINGER, async {
+        stream.write_all(&reply).await?;
+        tokio::io::copy(&mut stream, &mut tokio::io::sink()).await
+    })
+    .await;
 }
 
 async fn handle_connection(
@@ -372,7 +428,6 @@ impl Client {
 mod tests {
     use super::*;
     use crate::ApiRequest;
-    use std::time::Duration;
     use tempfile::TempDir;
 
     #[tokio::test]
@@ -424,6 +479,97 @@ mod tests {
         handler.abort();
         server_handle.abort();
         let _ = std::fs::remove_file(&socket_path);
+    }
+
+    /// Catches a bind that accepts clients before the socket is closed to other users. The watcher
+    /// connects before it reads the mode, and the mode only ever narrows. So a loose mode after a
+    /// connect proves the connect came first. A miss proves nothing, hence the many rounds.
+    #[tokio::test]
+    async fn no_client_connects_before_the_socket_is_closed_to_others() {
+        let temp = TempDir::new().unwrap();
+        let socket_path = temp.path().join("z.sock");
+        let lock = DaemonLock::acquire(&socket_path).unwrap();
+
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watcher = std::thread::spawn({
+            let socket_path = socket_path.clone();
+            let done = done.clone();
+
+            move || {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    if std::os::unix::net::UnixStream::connect(&socket_path).is_err() {
+                        continue;
+                    }
+
+                    if let Ok(metadata) = std::fs::metadata(&socket_path) {
+                        let mode = metadata.permissions().mode() & 0o777;
+                        if mode != 0o600 {
+                            return Some(mode);
+                        }
+                    }
+                }
+
+                None
+            }
+        });
+
+        for _ in 0..2000 {
+            if watcher.is_finished() {
+                break;
+            }
+
+            let (command_tx, _command_rx) = mpsc::channel::<EngineCommand>(1);
+            let (shutdown_tx, _shutdown_rx) = mpsc::channel::<()>(1);
+            let server = Server::bind(&socket_path, &lock, command_tx, shutdown_tx)
+                .await
+                .unwrap();
+            drop(server);
+        }
+
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let loose = watcher.join().unwrap();
+        assert_eq!(
+            loose.map(|mode| format!("{mode:o}")),
+            None,
+            "a client connected while the socket had this mode"
+        );
+    }
+
+    /// Catches a server that acts on another user's request. The test cannot connect as a second
+    /// user without root, so it gives the server a different owner instead.
+    #[tokio::test]
+    async fn a_client_of_another_user_is_refused_and_told_why() {
+        let temp = TempDir::new().unwrap();
+        let socket_path = temp.path().join("z.sock");
+        let lock = DaemonLock::acquire(&socket_path).unwrap();
+        let (command_tx, mut command_rx) = mpsc::channel::<EngineCommand>(1);
+        let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
+
+        let mut server = Server::bind(&socket_path, &lock, command_tx, shutdown_tx)
+            .await
+            .unwrap();
+        let own_uid = nix::unistd::geteuid().as_raw();
+        let other_uid = own_uid + 1;
+        server.owner_uid = other_uid;
+        let server_handle = tokio::spawn(async move { server.run().await });
+
+        let mut client = Client::connect(&socket_path).await.unwrap();
+        let response = tokio::select! {
+            response = client.request(&ApiRequest::Shutdown) => response.unwrap(),
+            command = command_rx.recv() => {
+                panic!("the engine got {:?}", command.map(|c| c.request))
+            }
+        };
+
+        let ApiResponse::Error { message, .. } = response else {
+            panic!("expected a refusal, got {response:?}");
+        };
+        assert!(message.contains(&format!("uid {other_uid}")), "{message}");
+        assert!(message.contains(&format!("uid {own_uid}")), "{message}");
+        assert!(command_rx.try_recv().is_err());
+        assert!(shutdown_rx.try_recv().is_err());
+
+        server_handle.abort();
     }
 
     #[tokio::test]
