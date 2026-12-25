@@ -753,8 +753,9 @@ group does not exist, or when the daemon API returns an error.
 
 Strict-mutating: tells a running daemon to reread its config file, validate
 it, and apply diffs. Reload preserves the daemon process and its socket;
-running daemons stay up if their definitions did not change. Reload does
-not re-run startup tasks — use `zaz restart` for that.
+running daemons stay up if their definitions did not change. Reload runs
+the startup tasks of each group it adds or rebuilds. Use `zaz restart` to
+rerun those of the other groups.
 
 Reload returns once the services it stopped are gone. A service that ignores
 its stop holds the reload until its `stop_timeout` force kills it. The reply
