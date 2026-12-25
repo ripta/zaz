@@ -33,7 +33,7 @@ written to stderr or to `--log-file`. Never redirect stdout when invoking
 | `zaz_logs` | `name?`, `offset?`, `limit?`, `search?` | Paginated log lines for one process, or `*` for all. Includes silenced lines, marked by `silenced`. |
 | `zaz_env` | `project?`, `group?` | Environment variable names the running config loaded, and the source of each. Never values. |
 | `zaz_config` | (none) | Parsed config: settings, variables, groups, tasks, services. |
-| `zaz_restart_group` | `name` | Restart every process in one group. |
+| `zaz_restart_group` | `name` | Restart one group. An idle `on_change_only` task does not run. |
 | `zaz_restart_process` | `group`, `process` | Restart a single task or service. |
 | `zaz_restart_all` | (none) | Restart every group, respecting `depends_on`. |
 | `zaz_reload_config` | (none) | Re-read `zaz.toml`/`zaz.json` from disk and apply diffs. |
@@ -85,7 +85,7 @@ was, and `last_change_at` with `last_change_age_ms` gives the same moment in the
 
 Every time is held in daemon memory, so a daemon restart resets them all. An agent then sees `null`
 for a task that passed before the restart, and `daemon_started_at` says when that happened. An
-`on_change_only` task stays unknown until the next file change.
+`on_change_only` task stays unknown until the next file change, or a `zaz_restart_process` of it.
 
 To find a past finish after a restart, query `zaz_logs` for the task's name. Each completion writes
 a log line. The lines survive a restart only with the SQLite backend. The default `memory` backend

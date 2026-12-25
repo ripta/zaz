@@ -28,7 +28,7 @@ The subcommands fall into three exit-policy categories:
 - **Idempotent-mutating** — `start`, `stop`. Ensure a postcondition; `0`
   even when the daemon is already in the desired state.
 
-The categories are spelled out in `src/main.rs` above the `Commands` enum.
+The categories are spelled out in `src/cli.rs` above the `Commands` enum.
 
 ## Generated surfaces
 

@@ -234,11 +234,12 @@ reaches a group that `zaz restart` with no group skipped while its services
 still run. A group that was skipped at startup stays skipped.
 
 A restarted group runs its startup tasks and then restarts its services. It
-does not run its `on_change_only` tasks. A group whose services have started
-and whose last task run failed is different. Its services respawn on what is on
-disk, no task reruns, and the group still reads `Failed`. Any other group
-reruns its startup tasks, even after a failed run. A group whose own task run
-fails restarts nothing behind it.
+does not run its `on_change_only` tasks. A group that restarts because a
+dependency did is different when its services have started and its last task
+run failed. Its services respawn on what is on disk, no task reruns, and the
+group still reads `Failed`. Any other group reruns its startup tasks, even
+after a failed run. A group whose own task run fails restarts nothing behind
+it.
 
 Old services keep running during the wait. The log says what the restart waits
 for. Each service of the waiting group logs a line such as
@@ -296,7 +297,7 @@ Tasks run to completion. Each task lives inside a group.
 |-------|------|---------|-------|
 | `name` | string | derived | Display name. Derived from `command` when unset; see below. Unique among the group's tasks and services. |
 | `command` | string | required | Shell command to run; non-empty. |
-| `on_change_only` | bool | `false` | When `true`, the task does not run on initial startup, only on file changes. |
+| `on_change_only` | bool | `false` | When `true`, the task does not run on initial startup or on a group restart. A file change runs it, and so does a restart of the task itself. |
 | `run_timeout` | string or duration | inherits | Time limit of a run. Takes `"auto"` or a duration. Unset takes the `[settings]` value. See [Time limits](#time-limits). |
 | `silence` | enum | `none` | Which output streams to hide from displays. Hidden lines stay in the log store, and the API returns them. `zaz task` prints them if the task fails. See [`Silence`](#silence). |
 | `working_dir` | string | inherits | Overrides the group's `working_dir` for this task. A relative path resolves against the config directory. |
