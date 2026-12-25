@@ -1016,8 +1016,8 @@ against the running environment.
 - **An MCP reload can outlast the host's tool timeout.** `zaz_reload_config` waits for the evaluation. A cold Nix run
   can exceed a host's limit, so the agent sees a failed call for a reload that went through. `zaz_status` and `zaz_env`
   show the outcome.
-- **An older zaz silently drops the fields.** See [Schema validation policy](#schema-validation-policy) for the
-  minimum version.
+- **An older zaz does not load the fields.** v2026.7.1 rejects them, except on a group in a TOML config, where it
+  drops them without a word. See [Schema validation policy](#schema-validation-policy) for the minimum version.
 
 ### Error codes
 
