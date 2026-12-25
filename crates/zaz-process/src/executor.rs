@@ -358,8 +358,21 @@ impl StreamingRun {
         {
             let exited = leader_exit(pgid, &mut children);
             tokio::pin!(exited);
+            let mut looked_at = Instant::now();
 
             loop {
+                // A line that is always ready keeps the exit below from ever being polled. It is
+                // looked for here too, so something that prints without pause cannot hold the run
+                // open past its leader.
+                if looked_at.elapsed() >= STOP_POLL_INTERVAL {
+                    if let Some(pid) = pgid {
+                        if leader_has_exited(pid).map_err(ProcessError::Spawn)? {
+                            break;
+                        }
+                    }
+                    looked_at = Instant::now();
+                }
+
                 tokio::select! {
                     biased;  // Prefer earlier branches to ensure we drain output before checking wait
 
@@ -407,6 +420,21 @@ impl StreamingRun {
 
             if give_up_at.is_some_and(|at| now >= at) {
                 tracing::debug!("streaming run: output drain timed out, pipe still held");
+
+                // What the readers have already taken off the pipes is kept. Something still
+                // printing adds to it without end, so only what is queued now is taken.
+                for _ in 0..stdout_rx.len() {
+                    if let Ok(line) = stdout_rx.try_recv() {
+                        on_output(OutputLine::Stdout(line.clone()));
+                        stdout_lines.push(line);
+                    }
+                }
+                for _ in 0..stderr_rx.len() {
+                    if let Ok(line) = stderr_rx.try_recv() {
+                        on_output(OutputLine::Stderr(line.clone()));
+                        stderr_lines.push(line);
+                    }
+                }
                 break;
             }
 
@@ -670,5 +698,53 @@ mod tests {
         child.wait().await.unwrap();
 
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "ff61fe");
+    }
+
+    /// Catches output already read off the pipes being dropped when the drain gives up, which a
+    /// reader slower than the command reaches with nothing still holding the pipes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lines_still_queued_when_the_drain_gives_up_are_kept() {
+        let run = Executor::new(None).spawn_streaming("seq 100").unwrap();
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&seen);
+
+        let output = run
+            .drive(move |_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 100);
+        assert_eq!(output.stdout.len(), 100);
+    }
+
+    /// Kills a test's process group, however the test ends.
+    struct KillGroup(u32);
+
+    impl Drop for KillGroup {
+        fn drop(&mut self) {
+            let _ = SignalHandler::send_to_group(self.0 as i32, Signal::SIGKILL);
+        }
+    }
+
+    /// Catches a run that never ends because something it left behind keeps printing, which hides
+    /// its leader's exit behind a line that is always ready. A reader slower than the printer
+    /// makes sure one always is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_ends_when_its_leader_exits_under_a_flood_of_output() {
+        let run = Executor::new(None)
+            .spawn_streaming("while :; do echo y; sleep 0.005; done & sleep 0.3")
+            .unwrap();
+        let _group = KillGroup(run.pgid().unwrap());
+        let slow = |_| std::thread::sleep(std::time::Duration::from_millis(10));
+
+        let output = tokio::time::timeout(std::time::Duration::from_secs(5), run.drive(slow))
+            .await
+            .expect("the leader's exit was never seen")
+            .unwrap();
+
+        assert_eq!(output.exit_code, Some(0));
     }
 }
