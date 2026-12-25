@@ -567,9 +567,12 @@ enum StopFallback {
 /// ran. The hook itself is driven detached, since the poll branch that starts it is
 /// cancelled whenever an API command arrives.
 ///
+/// Nothing here waits, for the same reason. A caller that signals several services, or runs
+/// several groups for one save, would lose the rest of them at the wait.
+///
 /// A service this daemon never spawned is left alone. Its `stop_command` would act on
 /// whatever already answers to it, such as a container something else started.
-async fn stop_service(
+fn stop_service(
     service: &mut Service,
     group_name: &str,
     fallback: StopFallback,
@@ -595,14 +598,14 @@ async fn stop_service(
                 error = %e,
                 "stop_command expansion failed; signalling the service instead"
             );
-            log_hook_skipped(HookKind::Stop, &name, group_name, &e.to_string(), log_tx).await;
+            log_hook_skipped(HookKind::Stop, &name, group_name, &e.to_string(), log_tx);
             return signal_service(service, fallback);
         }
     };
 
     tracing::info!(service = %name, command = %command, "running service stop hook");
 
-    log_hook_header(HookKind::Stop, &name, group_name, &command, log_tx).await;
+    log_hook_header(HookKind::Stop, &name, group_name, &command, log_tx);
 
     let hook = match service.begin_hook(&command) {
         Ok(hook) => hook,
@@ -612,12 +615,10 @@ async fn stop_service(
                 error = %e,
                 "stop_command could not spawn; signalling the service instead"
             );
-            let _ = log_tx
-                .send(
-                    LogLine::daemon(&name, format!("stop failed: {}", e))
-                        .with_group(group_name.to_string()),
-                )
-                .await;
+            log_tx.write(
+                LogLine::daemon(&name, format!("stop failed: {}", e))
+                    .with_group(group_name.to_string()),
+            );
             return signal_service(service, fallback);
         }
     };
@@ -659,7 +660,7 @@ async fn kill_service(
                 error = %e,
                 "kill_command expansion failed; force killing the service instead"
             );
-            log_hook_skipped(HookKind::Kill, &name, group_name, &e.to_string(), log_tx).await;
+            log_hook_skipped(HookKind::Kill, &name, group_name, &e.to_string(), log_tx);
             service.force_kill();
             return;
         }
@@ -667,7 +668,7 @@ async fn kill_service(
 
     tracing::warn!(service = %name, command = %command, "running service kill hook");
 
-    log_hook_header(HookKind::Kill, &name, group_name, &command, log_tx).await;
+    log_hook_header(HookKind::Kill, &name, group_name, &command, log_tx);
 
     match service.begin_hook(&command) {
         Ok(hook) => spawn_hook_driver(
@@ -979,7 +980,7 @@ async fn start_ready_probe(
                 error = %e,
                 "ready_check expansion failed; the service cannot report ready"
             );
-            log_hook_skipped(HookKind::Ready, &name, group_name, &e.to_string(), log_tx).await;
+            log_hook_skipped(HookKind::Ready, &name, group_name, &e.to_string(), log_tx);
             service.abandon_readiness();
 
             return Some(ProcessStatus::Failed);
@@ -987,7 +988,7 @@ async fn start_ready_probe(
     };
 
     if first {
-        log_hook_header(HookKind::Ready, &name, group_name, &command, log_tx).await;
+        log_hook_header(HookKind::Ready, &name, group_name, &command, log_tx);
     }
 
     match service.begin_ready_probe(&command) {
@@ -1104,35 +1105,31 @@ async fn drive_hook(
 }
 
 /// Log the header naming the expanded command a hook is about to run.
-async fn log_hook_header(
+fn log_hook_header(
     kind: HookKind,
     name: &str,
     group_name: &str,
     command: &str,
     log_tx: &LogSender,
 ) {
-    let _ = log_tx
-        .send(
-            LogLine::daemon(name, format!("{}: {}", kind.label(), command))
-                .with_group(group_name.to_string()),
-        )
-        .await;
+    log_tx.write(
+        LogLine::daemon(name, format!("{}: {}", kind.label(), command))
+            .with_group(group_name.to_string()),
+    );
 }
 
 /// Log a hook that never ran, naming why.
-async fn log_hook_skipped(
+fn log_hook_skipped(
     kind: HookKind,
     name: &str,
     group_name: &str,
     reason: &str,
     log_tx: &LogSender,
 ) {
-    let _ = log_tx
-        .send(
-            LogLine::daemon(name, format!("{} skipped: {}", kind.label(), reason))
-                .with_group(group_name.to_string()),
-        )
-        .await;
+    log_tx.write(
+        LogLine::daemon(name, format!("{} skipped: {}", kind.label(), reason))
+            .with_group(group_name.to_string()),
+    );
 }
 
 /// Send one line of hook output to the log store, marked by the service's silence now.
@@ -2781,8 +2778,7 @@ impl Engine {
                     .map(|group| !group.services_started)
                     .unwrap_or(true);
 
-                self.restart_services(group_name, should_start, trigger_ctx.should_cascade, chain)
-                    .await;
+                self.restart_services(group_name, should_start, trigger_ctx.should_cascade, chain);
                 self.settle_or_hold(group_name, trigger_ctx.should_cascade, Stopping::NONE)
                     .await;
 
@@ -3555,7 +3551,7 @@ impl Engine {
                 .and_then(|entry| entry.signals.first().copied())
             {
                 let plan = self.owed_service_actions.get(at).map_or(0, |e| e.plan);
-                self.signal_if_unsignalled(&owed.group, idx, plan).await;
+                self.signal_if_unsignalled(&owed.group, idx, plan);
 
                 if let Some(entry) = self.owed_service_actions.get_mut(at) {
                     entry.signals.remove(0);
@@ -3904,8 +3900,7 @@ impl Engine {
                     StopFallback::Terminate,
                     &expander,
                     &log_tx,
-                )
-                .await;
+                );
 
                 if let Err(e) = stopped {
                     tracing::warn!(
@@ -4275,9 +4270,7 @@ impl Engine {
                         StopFallback::Terminate,
                         &expander,
                         &log_tx,
-                    )
-                    .await
-                    {
+                    ) {
                         tracing::warn!(
                             service = %service.name(),
                             group = %group_name,
@@ -14889,9 +14882,7 @@ no_pty = true
         ]);
 
         for name in ["s", "k"] {
-            engine
-                .plan_service_action(name, true, &mut StartChain::default())
-                .await;
+            engine.plan_service_action(name, true, &mut StartChain::default());
         }
 
         let stopping = names_of(&["s"]);
@@ -15194,9 +15185,7 @@ no_pty = true
             .owed_service_actions
             .push_back(OwedAction::new("queued", generation, true, false));
 
-        engine
-            .plan_service_action("running", true, &mut StartChain::default())
-            .await;
+        engine.plan_service_action("running", true, &mut StartChain::default());
         assert_eq!(running_services(&engine, "running"), [true]);
 
         engine.begin_stopping(&names_of(&["r"]));
@@ -15268,9 +15257,7 @@ no_pty = true
         hooked.services[0].cleanup_command = Some("sleep 0.3".to_string());
         let mut engine = create_test_engine(vec![group_of("r", &[], vec![]), hooked]);
 
-        engine
-            .plan_service_action("held", true, &mut StartChain::default())
-            .await;
+        engine.plan_service_action("held", true, &mut StartChain::default());
         assert!(engine.groups["held"].services[0].cleanup_running());
 
         let stopping = names_of(&["r"]);
@@ -15307,9 +15294,7 @@ no_pty = true
             group_of("r", &[], vec![svc("r", "sleep 30")]),
             group_of("c", &["r"], vec![svc("c", &command)]),
         ]);
-        engine
-            .plan_service_action("c", true, &mut StartChain::default())
-            .await;
+        engine.plan_service_action("c", true, &mut StartChain::default());
         wait_until_exited(&mut engine, "c").await;
 
         let stopping = names_of(&["r"]);
@@ -15610,9 +15595,7 @@ no_pty = true
         ]);
 
         for name in ["s", "kept"] {
-            engine
-                .plan_service_action(name, true, &mut StartChain::default())
-                .await;
+            engine.plan_service_action(name, true, &mut StartChain::default());
         }
         assert!(engine.groups["s"].services[0].cleanup_running());
         wait_until_exited(&mut engine, "kept").await;
@@ -15896,9 +15879,7 @@ no_pty = true
         }
         assert!(moved.exists(), "the first service never left its group");
 
-        engine
-            .plan_service_action("g", false, &mut StartChain::default())
-            .await;
+        engine.plan_service_action("g", false, &mut StartChain::default());
 
         assert!(
             engine.groups["g"].services[1].has_stop_deadline(),

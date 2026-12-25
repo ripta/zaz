@@ -1163,6 +1163,7 @@ pub(super) mod tests {
         create_test_engine, group_of, group_status, pump_until, read_trace, svc, test_config,
     };
     use super::super::*;
+    use crate::log_store::{LogStore, SharedLogStore};
     use std::path::Path;
     use tempfile::TempDir;
     use zaz_config::{Group, ServiceCommand, TaskCommand};
@@ -2682,6 +2683,42 @@ pub(super) mod tests {
 
         engine.check_services().await.unwrap();
         assert!(engine.groups["c"].services[0].has_stop_deadline());
+
+        engine.shutdown().await.unwrap();
+    }
+
+    /// One save restarts `a`, which has two services, and `b`. The log channel fills after the first
+    /// signal, and the save is dropped at its first await, as a tick is when a request comes in.
+    /// Catches a signal that waits for room in the log and takes the rest of the save with it.
+    #[tokio::test]
+    async fn a_save_signals_every_service_when_a_full_log_cuts_its_tick_short() {
+        let mut a = service_group("a", &[]);
+        a.services.push(svc("a2", "sleep 30"));
+        let mut b = service_group("b", &[]);
+        b.patterns = a.patterns.clone();
+        for service in a.services.iter_mut().chain(&mut b.services) {
+            service.stop_command = Some("true".to_string());
+        }
+
+        let mut engine = create_test_engine(vec![a, b]);
+        engine.log_store = SharedLogStore::new(LogStore::with_capacity(1));
+        engine.startup().await.unwrap();
+        settle(&mut engine, &["a", "b"]).await;
+
+        let finished = {
+            let mut save = std::pin::pin!(save(&mut engine, "x.a"));
+            std::future::poll_fn(|cx| std::task::Poll::Ready(save.as_mut().poll(cx).is_ready()))
+                .await
+        };
+        tick(&mut engine, 3).await;
+
+        let signalled =
+            |group: &str, idx: usize| engine.groups[group].services[idx].has_stop_deadline();
+        assert_eq!(
+            [signalled("a", 0), signalled("a", 1), signalled("b", 0)],
+            [true; 3],
+            "the save finished in one poll: {finished}"
+        );
 
         engine.shutdown().await.unwrap();
     }

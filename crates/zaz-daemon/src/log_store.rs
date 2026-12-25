@@ -492,6 +492,20 @@ impl LogSender {
         }
     }
 
+    /// Write a line straight to the store, behind the lines already in the channel.
+    ///
+    /// It never waits, so a caller whose future may be dropped has no await here to be cut at. The
+    /// line is lost when the store is gone, as nobody is left to read it.
+    pub fn write(&self, line: LogLine) {
+        let Some(store) = self.store.upgrade() else {
+            return;
+        };
+
+        if let Err(error) = SharedLogStore(store).drain_and_push(line) {
+            tracing::warn!(error = %error, "failed to write a log line to the store");
+        }
+    }
+
     /// One attempt to send. A full channel is drained and the line handed back to try again.
     fn offer(&self, line: LogLine) -> Result<Result<(), mpsc::error::SendError<LogLine>>, LogLine> {
         match self.tx.try_send(line) {
@@ -558,6 +572,14 @@ impl SharedLogStore {
     /// Add a log line to storage.
     pub fn push(&self, log: LogLine) -> Result<(), LogStorageError> {
         self.lock().push(log)
+    }
+
+    /// Add a log line to storage, behind the lines already in the channel.
+    fn drain_and_push(&self, log: LogLine) -> Result<(), LogStorageError> {
+        let mut store = self.lock();
+        let drained = store.drain();
+
+        store.push(log).and(drained)
     }
 
     /// Get stored logs for a process, or for all of them with `*`.

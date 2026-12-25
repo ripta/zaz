@@ -967,14 +967,13 @@ impl Engine {
 
     /// [`Engine::restart_services`] without the cascade.
     #[cfg(test)]
-    pub(super) async fn plan_service_action(
+    pub(super) fn plan_service_action(
         &mut self,
         group_name: &str,
         should_start: bool,
         chain: &mut StartChain,
     ) {
-        self.restart_services(group_name, should_start, false, chain)
-            .await;
+        self.restart_services(group_name, should_start, false, chain);
     }
 
     /// Plan the start or restart of a group's services.
@@ -985,7 +984,9 @@ impl Engine {
     /// ahead of it.
     ///
     /// The groups behind this one restart too when `cascade` is set and the restart is not held.
-    pub(super) async fn restart_services(
+    ///
+    /// Nothing here waits. A dropped tick would otherwise lose the signals still to send.
+    pub(super) fn restart_services(
         &mut self,
         group_name: &str,
         should_start: bool,
@@ -1001,8 +1002,7 @@ impl Engine {
         }
 
         for idx in planned.signals {
-            self.signal_if_unsignalled(group_name, idx, planned.plan)
-                .await;
+            self.signal_if_unsignalled(group_name, idx, planned.plan);
         }
 
         self.update_state();
@@ -1266,7 +1266,7 @@ impl Engine {
     ///
     /// A replay after a cut finds the service signalled, or already respawned and not running by
     /// the old process, and leaves it alone.
-    pub(super) async fn signal_if_unsignalled(&mut self, group_name: &str, idx: usize, plan: u64) {
+    pub(super) fn signal_if_unsignalled(&mut self, group_name: &str, idx: usize, plan: u64) {
         let Some(group) = self.groups.get_mut(group_name) else {
             return;
         };
@@ -1276,15 +1276,15 @@ impl Engine {
             .is_some_and(|start| start.phase == StartPhase::Exiting);
 
         if group.services[idx].is_running() && !signalled {
-            self.signal_for_restart(group_name, idx, plan).await;
+            self.signal_for_restart(group_name, idx, plan);
         }
     }
 
     /// Signal a running service to restart, and record that its exit owes a start.
     ///
-    /// The start is recorded once the signal call returns, so a call cut short leaves no start
-    /// waiting on a signal that never went out.
-    pub(super) async fn signal_for_restart(&mut self, group_name: &str, idx: usize, plan: u64) {
+    /// The signal and the record are one step with no wait between them, so neither is left without
+    /// the other.
+    pub(super) fn signal_for_restart(&mut self, group_name: &str, idx: usize, plan: u64) {
         let config_dir = self
             .config_path
             .parent()
@@ -1310,9 +1310,7 @@ impl Engine {
             StopFallback::Restart,
             &expander,
             &log_tx,
-        )
-        .await
-        {
+        ) {
             tracing::warn!(
                 service = %service.name(),
                 error = %e,
@@ -1384,9 +1382,8 @@ impl Engine {
                     );
                 }
 
-                // Recorded ahead of the signal, so a call cut short loses neither.
                 self.follow_direct_restart(group_name, cascade);
-                self.signal_for_restart(group_name, idx, plan).await;
+                self.signal_for_restart(group_name, idx, plan);
             }
 
             return;
