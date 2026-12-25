@@ -326,6 +326,13 @@ async fn execute_task(ctx: TaskExecutionContext, log_tx: TaskLogSender) -> TaskC
         tokio::select! {
             biased;
 
+            // A command that prints without pause uses up the task's poll budget on every poll,
+            // so whatever is polled after it never gets a turn.
+            Some(line) = output_rx.recv() => {
+                let line = task_output_line(&ctx.task_name, &ctx.group_name, ctx.silence, line);
+                let _ = log_tx.send(line).await;
+            }
+
             result = &mut command_future => {
                 // Drain remaining output
                 while let Some(line) = output_rx.recv().await {
@@ -333,11 +340,6 @@ async fn execute_task(ctx: TaskExecutionContext, log_tx: TaskLogSender) -> TaskC
                     let _ = log_tx.send(line).await;
                 }
                 break result;
-            }
-
-            Some(line) = output_rx.recv() => {
-                let line = task_output_line(&ctx.task_name, &ctx.group_name, ctx.silence, line);
-                let _ = log_tx.send(line).await;
             }
         }
     };
@@ -8924,6 +8926,40 @@ kill_command = "true"
              stop_timeout, taking {:?}",
             elapsed
         );
+    }
+
+    /// Catches a task that prints without pause having none of its output reach the log until it
+    /// ends, while the lines queue up in memory.
+    #[tokio::test]
+    async fn output_reaches_the_log_while_a_task_prints_without_pause() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        let pid_path = temp_dir.path().join("pid");
+        write_long_task_config(&config_path, &pid_path, "echo $$ > '{pid}'; exec yes");
+
+        // Silenced, so the flood is not echoed into the test run's own output.
+        let config = std::fs::read_to_string(&config_path).unwrap();
+        std::fs::write(&config_path, config + "silence = \"all\"\n").unwrap();
+
+        let mut engine = stubborn_engine(&config_path);
+        engine.startup().await.unwrap();
+        wait_for_task_group(&pid_path).await;
+
+        let mut logged = false;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            engine.drain_task_logs();
+            let lines = engine.get_logs("slow", None).unwrap();
+            logged = lines.iter().any(|line| line.content == "y");
+            if logged {
+                break;
+            }
+        }
+        engine.shutdown().await.unwrap();
+
+        assert!(logged, "no output reached the log while the task ran");
     }
 
     /// Write a config whose only task records its process group and then outlives the test.
