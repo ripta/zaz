@@ -1,7 +1,7 @@
 //! File system watcher implementation.
 
 use crate::paths::{normalize, normalize_cached};
-use crate::{EventBatch, PatternSet, WatchError};
+use crate::{EventBatch, WatchError};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -275,9 +275,12 @@ impl Watcher {
 
     /// Process pending events and return batched events if ready.
     ///
-    /// An event passes when it names a registered source, or when a group pattern matches a path
-    /// under a recursively watched directory. A source is never subject to the patterns' ignores.
-    pub fn poll(&mut self, patterns: &PatternSet) -> Option<Vec<FileEvent>> {
+    /// An event passes when it names a registered source, or when `matches` accepts a path under a
+    /// recursively watched directory. A source is never subject to `matches`.
+    ///
+    /// The filter is a predicate so that a caller with several pattern sets can ask each of them.
+    /// Merging the sets into one would let the ignores of one set exclude what another includes.
+    pub fn poll(&mut self, matches: impl Fn(&Path) -> bool) -> Option<Vec<FileEvent>> {
         let mut resync = false;
         let mut parents: HashMap<PathBuf, PathBuf> = HashMap::new();
 
@@ -292,7 +295,7 @@ impl Watcher {
             };
 
             for path in event.paths {
-                let by_pattern = patterns.matches(&path);
+                let by_pattern = matches(&path);
                 let could_be_source = path
                     .file_name()
                     .is_some_and(|name| self.names.contains(name));
@@ -359,6 +362,7 @@ impl Watcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PatternSet;
     use std::time::Instant;
 
     fn watcher() -> Watcher {
@@ -378,7 +382,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(15);
 
         while Instant::now() < deadline {
-            if let Some(events) = watcher.poll(patterns) {
+            if let Some(events) = watcher.poll(|path| patterns.matches(path)) {
                 if found(&events) {
                     return;
                 }
@@ -394,7 +398,7 @@ mod tests {
         let quiet_until = Instant::now() + Duration::from_millis(700);
 
         while Instant::now() < quiet_until {
-            watcher.poll(patterns);
+            watcher.poll(|path| patterns.matches(path));
             std::thread::sleep(Duration::from_millis(25));
         }
     }
