@@ -185,7 +185,7 @@ impl ZazMcpServer {
         Ok(Json(MutationReport { message }))
     }
 
-    /// Restart a single task or daemon within a group.
+    /// Restart a single task or service within a group.
     #[tool(
         name = "zaz_restart_process",
         annotations(read_only_hint = false, destructive_hint = true),
