@@ -5809,7 +5809,7 @@ mod tests {
     /// Create a minimal Engine for testing.
     ///
     /// Uses a temp directory for file watching to avoid needing real files.
-    pub(super) fn create_test_engine(groups: Vec<Group>) -> Engine {
+    pub(super) fn create_test_engine(groups: Vec<Group>) -> KillOnDrop {
         use std::fs;
 
         // Create temp directory for watcher
@@ -5825,10 +5825,10 @@ mod tests {
         // Create a fake config path in temp dir
         let config_path = temp_dir.join("zaz.yaml");
 
-        Engine::from_config(config, config_path, false).unwrap()
+        KillOnDrop(Engine::from_config(config, config_path, false).unwrap())
     }
 
-    fn create_test_task_only_engine(groups: Vec<Group>) -> Engine {
+    fn create_test_task_only_engine(groups: Vec<Group>) -> KillOnDrop {
         let temp_dir = std::env::temp_dir().join("zaz-test");
         std::fs::create_dir_all(&temp_dir).unwrap();
 
@@ -5846,7 +5846,10 @@ mod tests {
         )
         .unwrap();
 
-        Engine::from_prepared(Prepared { config, evaluated }, config_path, false, true).unwrap()
+        KillOnDrop(
+            Engine::from_prepared(Prepared { config, evaluated }, config_path, false, true)
+                .unwrap(),
+        )
     }
 
     #[tokio::test]
@@ -7335,7 +7338,7 @@ on_change_only = true
         )
         .unwrap();
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         engine.wait_for_tasks().await;
 
@@ -7399,7 +7402,7 @@ on_change_only = true
         )
         .unwrap();
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         engine.wait_for_tasks().await;
 
@@ -8258,7 +8261,7 @@ command = "printf dependent >> '{dependent_log}'"
         );
         std::fs::write(&config_path, initial_config).unwrap();
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
 
@@ -8429,7 +8432,7 @@ no_pty = true
         );
         std::fs::write(&config_path, config).unwrap();
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
 
@@ -8480,7 +8483,7 @@ no_pty = true
         );
         std::fs::write(&config_path, config).unwrap();
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
 
@@ -8572,7 +8575,7 @@ no_pty = true
             "",
         );
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
 
@@ -8628,7 +8631,7 @@ no_pty = true
             "",
         );
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
 
         let mut trace = Vec::new();
@@ -8670,7 +8673,7 @@ no_pty = true
             "",
         );
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
 
         let trace = pump_until_trace(&mut engine, &trace_path, 2).await;
@@ -8712,7 +8715,7 @@ no_pty = true
             "",
         );
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
 
         let trace = wait_for_trace(&trace_path, 1).await;
@@ -8757,7 +8760,7 @@ no_pty = true
             r#"silence = "all""#,
         );
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
 
         let trace = pump_until_trace(&mut engine, &trace_path, 2).await;
@@ -8855,13 +8858,9 @@ stop_timeout = "{timeout}"
         }
     }
 
-    /// Kill what a test's engine left running, however the test ends.
-    pub(super) fn guarded(engine: Engine) -> KillOnDrop {
-        KillOnDrop(engine)
-    }
-
-    /// Build an engine for a test whose processes ignore SIGTERM.
-    pub(super) fn stubborn_engine(config_path: &Path) -> KillOnDrop {
+    /// Build an engine from a config file. The guard kills what the test left running, however it
+    /// ends.
+    pub(super) fn guarded_engine(config_path: &Path) -> KillOnDrop {
         KillOnDrop(Engine::new(config_path).unwrap())
     }
 
@@ -8914,7 +8913,7 @@ stop_timeout = "2s"
         let paths = hook_paths(temp_dir.path());
         write_mixed_stop_config(&paths);
 
-        let mut engine = stubborn_engine(&paths.config);
+        let mut engine = guarded_engine(&paths.config);
         engine.set_clock(ManualClock::at(7_000));
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
@@ -8983,7 +8982,7 @@ stop_timeout = "2s"
 
         write_stubborn_service_config(&config_path, &trace_path, &ready_path, "200ms");
 
-        let mut engine = stubborn_engine(&config_path);
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&ready_path).await;
@@ -9054,7 +9053,7 @@ stop_timeout = "45s"
         )
         .unwrap();
 
-        let engine = Engine::new(&config_path).unwrap();
+        let engine = guarded_engine(&config_path);
 
         assert_eq!(engine.stop_budget(), Duration::from_secs(52));
     }
@@ -9095,7 +9094,7 @@ kill_command = "true"
         )
         .unwrap();
 
-        let engine = Engine::new(&config_path).unwrap();
+        let engine = guarded_engine(&config_path);
 
         assert_eq!(engine.stop_budget(), Duration::from_secs(42));
     }
@@ -9109,7 +9108,7 @@ kill_command = "true"
         let config_path = temp_dir.path().join("zaz.toml");
         write_long_task_config(&config_path, &temp_dir.path().join("pid"), "true");
 
-        let engine = Engine::new(&config_path).unwrap();
+        let engine = guarded_engine(&config_path);
 
         assert_eq!(engine.stop_budget(), Duration::from_secs(9));
     }
@@ -9125,7 +9124,7 @@ kill_command = "true"
 
         write_stubborn_service_config(&config_path, &trace_path, &ready_path, "200ms");
 
-        let mut engine = stubborn_engine(&config_path);
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&ready_path).await;
@@ -9162,7 +9161,7 @@ kill_command = "true"
         let config = std::fs::read_to_string(&config_path).unwrap();
         std::fs::write(&config_path, config + "silence = \"all\"\n").unwrap();
 
-        let mut engine = stubborn_engine(&config_path);
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         wait_for_task_group(&pid_path).await;
 
@@ -9224,7 +9223,7 @@ command = "{body}"
 
         write_long_task_config(&config_path, &pid_path, "echo $$ > '{pid}'; exec sleep 60");
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         let pgid = wait_for_task_group(&pid_path).await;
 
@@ -9252,7 +9251,7 @@ command = "{body}"
             "trap '' TERM; echo $$ > '{pid}'; while true; do sleep 1; done",
         );
 
-        let mut engine = stubborn_engine(&config_path);
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         let pgid = wait_for_task_group(&pid_path).await;
 
@@ -9283,7 +9282,7 @@ command = "{body}"
             "(trap '' TERM; echo $$ > '{pid}'; exec sleep 60) & exec sleep 60",
         );
 
-        let mut engine = stubborn_engine(&config_path);
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         let pgid = wait_for_task_group(&pid_path).await;
 
@@ -9312,7 +9311,7 @@ command = "{body}"
             "(trap '' TERM; echo $$ > '{pid}'; exec sleep 60) > /dev/null 2>&1 & exec sleep 60",
         );
 
-        let mut engine = stubborn_engine(&config_path);
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         let pgid = wait_for_task_group(&pid_path).await;
 
@@ -9360,7 +9359,7 @@ no_pty = true
         );
         std::fs::write(&config_path, config).unwrap();
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
 
@@ -9492,7 +9491,7 @@ stop_timeout = "{timeout}"
 
         write_stop_hook_config(&paths, "5s", true, "");
 
-        let mut engine = stubborn_engine(&paths.config);
+        let mut engine = guarded_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -9514,6 +9513,35 @@ stop_timeout = "{timeout}"
         panic!("service group {pgid} outlived the engine that started it");
     }
 
+    /// An engine built from groups is guarded too, with no step for a test to forget. Catches a
+    /// failed test leaving its services behind because it never reached its `shutdown`.
+    #[tokio::test]
+    async fn test_an_engine_built_from_groups_kills_its_services_when_dropped() {
+        let mut engine = create_test_engine(vec![test_service_group("s", "sleep 30")]);
+        engine.startup().await.unwrap();
+
+        let started = pump_until(&mut engine, |e| {
+            e.groups["s"].state.services[0].pid.is_some()
+        })
+        .await;
+        assert!(started);
+
+        let pgid = engine.groups["s"].state.services[0].pid.unwrap() as i32;
+        drop(engine);
+
+        for _ in 0..100 {
+            if !zaz_process::SignalHandler::group_is_alive(pgid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let leftover = GroupRegistry::new();
+        let _tracked = leftover.track(pgid as u32);
+        leftover.kill();
+        panic!("service group {pgid} outlived the engine that started it");
+    }
+
     #[tokio::test]
     async fn test_stop_command_replaces_the_restart_signal() {
         use tempfile::TempDir;
@@ -9531,7 +9559,7 @@ stop_timeout = "{timeout}"
             ),
         );
 
-        let mut engine = stubborn_engine(&paths.config);
+        let mut engine = guarded_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -9579,7 +9607,7 @@ stop_timeout = "{timeout}"
             ),
         );
 
-        let mut engine = stubborn_engine(&paths.config);
+        let mut engine = guarded_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -9642,8 +9670,8 @@ stop_timeout = "1s"
     }
 
     /// Starts the engine and returns once `c`'s service runs while `b` still waits.
-    async fn start_with_unstarted_service(config: &Path) -> Engine {
-        let mut engine = Engine::new(config).unwrap();
+    async fn start_with_unstarted_service(config: &Path) -> KillOnDrop {
+        let mut engine = guarded_engine(config);
         engine.startup().await.unwrap();
 
         for _ in 0..200 {
@@ -9763,7 +9791,7 @@ stop_timeout = "1s"
             ),
         );
 
-        let mut engine = stubborn_engine(&paths.config);
+        let mut engine = guarded_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -9822,7 +9850,7 @@ stop_timeout = "1s"
             ),
         );
 
-        let mut engine = stubborn_engine(&paths.config);
+        let mut engine = guarded_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -9900,7 +9928,7 @@ stop_timeout = "1s"
             ),
         );
 
-        let mut engine = stubborn_engine(&paths.config);
+        let mut engine = guarded_engine(&paths.config);
         let started = tokio::time::timeout(Duration::from_secs(60), engine.startup()).await;
 
         assert!(started.is_ok(), "start stalled behind the cleanup hook");
@@ -9957,7 +9985,7 @@ stop_timeout = "1s"
             ),
         );
 
-        let mut engine = stubborn_engine(&paths.config);
+        let mut engine = guarded_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -10004,7 +10032,7 @@ stop_timeout = "1s"
             ),
         );
 
-        let mut engine = stubborn_engine(&paths.config);
+        let mut engine = guarded_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -10042,7 +10070,7 @@ stop_timeout = "1s"
             ),
         );
 
-        let mut engine = stubborn_engine(&paths.config);
+        let mut engine = guarded_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -10094,7 +10122,7 @@ stop_timeout = "1s"
             ),
         );
 
-        let mut engine = stubborn_engine(&paths.config);
+        let mut engine = guarded_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -10156,7 +10184,7 @@ stop_timeout = "1s"
             ),
         );
 
-        let mut engine = stubborn_engine(&paths.config);
+        let mut engine = guarded_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -10205,7 +10233,7 @@ stop_timeout = "1s"
             ),
         );
 
-        let mut engine = stubborn_engine(&paths.config);
+        let mut engine = guarded_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -10256,7 +10284,7 @@ stop_timeout = "1s"
             ),
         );
 
-        let mut engine = stubborn_engine(&paths.config);
+        let mut engine = guarded_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -10307,7 +10335,7 @@ stop_timeout = "1s"
             ),
         );
 
-        let mut engine = stubborn_engine(&paths.config);
+        let mut engine = guarded_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -10395,7 +10423,7 @@ stop_timeout = "1s"
 
         write_stop_hook_config(&paths, "200ms", true, "");
 
-        let mut engine = stubborn_engine(&paths.config);
+        let mut engine = guarded_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -10442,7 +10470,7 @@ command = "true"
         let kill_command = format!("kill_command = \"{}\"", tracing_killer(&paths, "kill"));
         write_stop_hook_config(&paths, "200ms", true, &kill_command);
 
-        let mut engine = stubborn_engine(&paths.config);
+        let mut engine = guarded_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -10489,7 +10517,7 @@ command = "true"
 
         write_stop_hook_config(&paths, "200ms", true, "");
 
-        let mut engine = stubborn_engine(&paths.config);
+        let mut engine = guarded_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.ready).await;
@@ -10596,7 +10624,7 @@ no_pty = true
 
         write_ready_check_config(&config_path, "");
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
 
@@ -10628,7 +10656,7 @@ no_pty = true
             ),
         );
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
 
@@ -10690,7 +10718,7 @@ no_pty = true
              ready_timeout = \"200ms\"",
         );
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
 
@@ -10735,7 +10763,7 @@ no_pty = true
             ),
         );
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         assert_eq!(
@@ -10774,7 +10802,7 @@ no_pty = true
              ready_timeout = \"10s\"",
         );
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
 
@@ -10825,7 +10853,7 @@ command = "sleep 0.2; touch '{marker}'"
         )
         .unwrap();
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         engine.shutdown().await.unwrap();
 
@@ -10911,7 +10939,7 @@ command = "touch '{marker}'"
             ),
         );
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
 
         assert_eq!(
@@ -10977,7 +11005,7 @@ command = "touch '{marker}'"
              ready_timeout = \"200ms\"",
         );
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
 
         let web = pump_until_group(&mut engine, "web", GroupStatus::Failed).await;
@@ -11006,7 +11034,7 @@ command = "touch '{marker}'"
 
         write_dependent_ready_config(&config_path, &api_ran, "");
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
 
         let web = group_status(&engine, "web");
@@ -11043,7 +11071,7 @@ command = "touch '{marker}'"
             ),
         );
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
 
         let status = pump_until_group(&mut engine, "hooked", GroupStatus::Ready).await;
@@ -11075,7 +11103,7 @@ command = "touch '{marker}'"
             ),
         );
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert_eq!(
             pump_until_group(&mut engine, "hooked", GroupStatus::Ready).await,
@@ -11166,7 +11194,7 @@ command = "true"
         let hook_out = temp_dir.path().join("hook.out");
         let config_path = write_env_file_config(temp_dir.path(), &task_out, &hook_out);
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
 
@@ -11199,7 +11227,7 @@ command = "true"
         let hook_out = temp_dir.path().join("hook.out");
         let config_path = write_env_file_config(temp_dir.path(), &task_out, &hook_out);
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
 
@@ -11233,7 +11261,7 @@ command = "true"
         let hook_out = temp_dir.path().join("hook.out");
         let config_path = write_env_file_config(temp_dir.path(), &task_out, &hook_out);
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
 
@@ -11268,7 +11296,7 @@ command = "true"
         let hook_out = temp_dir.path().join("hook.out");
         let config_path = write_env_file_config(temp_dir.path(), &task_out, &hook_out);
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         let before = engine.evaluated.clone();
@@ -12151,7 +12179,7 @@ silence = "{silence}"
             )
             .unwrap();
 
-            let mut engine = Engine::new(&config_path).unwrap();
+            let mut engine = guarded_engine(&config_path);
             engine.startup().await.unwrap();
             assert!(engine.wait_for_tasks().await);
             engine.process_incoming_logs().unwrap();
@@ -12214,7 +12242,7 @@ silence = "{silence}"
             )
             .unwrap();
 
-            let mut engine = KillOnDrop(Engine::new(&config_path).unwrap());
+            let mut engine = guarded_engine(&config_path);
             engine.startup().await.unwrap();
             assert!(engine.wait_for_tasks().await);
 
@@ -12268,7 +12296,7 @@ silence = "{silence}"
         };
 
         write("none");
-        let mut engine = KillOnDrop(Engine::new(&config_path).unwrap());
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
 
@@ -12640,7 +12668,7 @@ command = "{other_command}"
         let marker = temp_dir.path().join("listening");
 
         write_chain_config(&config_path, &marker, "sleep 30", "sleep 30", "true", "10s");
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         assert_eq!(group_status(&engine, "dependent"), GroupStatus::Waiting);
@@ -12679,7 +12707,7 @@ command = "{other_command}"
         let marker = temp_dir.path().join("listening");
 
         write_chain_config(&config_path, &marker, "sleep 30", "sleep 30", "true", "10s");
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         assert_eq!(group_status(&engine, "dependent"), GroupStatus::Waiting);
@@ -12719,7 +12747,7 @@ command = "{other_command}"
             "true",
             "400ms",
         );
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
 
@@ -12757,7 +12785,7 @@ command = "{other_command}"
         let marker = temp_dir.path().join("listening");
 
         write_chain_config(&config_path, &marker, "sleep 30", "sleep 30", "true", "10s");
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
 
@@ -12791,7 +12819,7 @@ command = "{other_command}"
             "true",
             "300ms",
         );
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         assert!(
@@ -12819,7 +12847,7 @@ command = "{other_command}"
     }
 
     /// Two service groups, `r` and `d` depending on `r`.
-    fn held_pair_engine() -> Engine {
+    fn held_pair_engine() -> KillOnDrop {
         let r = test_service_group("r", "sleep 30");
         let mut d = test_service_group("d", "sleep 30");
         d.depends_on = vec!["r".to_string()];
@@ -13163,7 +13191,7 @@ no_pty = true
         );
         std::fs::write(&config_path, config).unwrap();
 
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         engine.check_services().await.unwrap();
@@ -13201,7 +13229,7 @@ name = "setup"
 command = "true"
 "#;
         std::fs::write(&config_path, base).unwrap();
-        let mut engine = Engine::new(&config_path).unwrap();
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         assert!(engine.groups["a"].reached_ready);
@@ -13504,7 +13532,7 @@ no_pty = true
             ),
         );
 
-        let mut engine = stubborn_engine(&config_path);
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
 
         for _ in 0..200 {
@@ -13571,7 +13599,7 @@ no_pty = true
             ),
         );
 
-        let mut engine = stubborn_engine(&config_path);
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert_eq!(named_group_status(&engine, "g"), GroupStatus::Running);
 
@@ -13613,7 +13641,7 @@ no_pty = true
             "[[group.service]]\nname = \"s\"\nno_pty = true\ncommand = \"echo ${NOPE_UNSET; sleep 30\"\n",
         );
 
-        let mut engine = stubborn_engine(&config_path);
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         for _ in 0..5 {
             engine.check_services().await.unwrap();
@@ -13661,7 +13689,7 @@ no_pty = true
             ),
         );
 
-        let mut engine = stubborn_engine(&config_path);
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
 
         let later = Instant::now() + Duration::from_secs(7_200);
@@ -13826,7 +13854,7 @@ no_pty = true
             ),
         );
 
-        let mut engine = stubborn_engine(&config_path);
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
 
         let mut hooked = false;
@@ -13875,7 +13903,7 @@ no_pty = true
              [[group.service]]\nname = \"loop\"\nno_pty = true\ncommand = \"exit 1\"\n",
         );
 
-        let mut engine = stubborn_engine(&config_path);
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
 
         let status = pump_until_group(&mut engine, "g", GroupStatus::Failed).await;
@@ -14045,7 +14073,7 @@ no_pty = true
              [[group.service]]\nname = \"late\"\nno_pty = true\ndelay = \"100ms\"\ncommand = \"sleep 30\"\n",
         );
 
-        let mut engine = stubborn_engine(&config_path);
+        let mut engine = guarded_engine(&config_path);
         let base = Instant::now();
         engine.startup().await.unwrap();
         assert_eq!(named_group_status(&engine, "g"), GroupStatus::Running);
@@ -14628,7 +14656,7 @@ no_pty = true
              working_dir = \"/nonexistent-zaz-dir\"\n",
         );
 
-        let mut engine = stubborn_engine(&config_path);
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
 
         let status = pump_until_group(&mut engine, "g", GroupStatus::Failed).await;
@@ -14653,7 +14681,7 @@ no_pty = true
             "[[group.service]]\nname = \"s\"\nno_pty = true\ncommand = \"exit 1\"\n",
         );
 
-        let mut engine = stubborn_engine(&config_path);
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
 
         let mut crashed = false;
@@ -14706,7 +14734,7 @@ no_pty = true
         )
         .unwrap();
 
-        let mut engine = stubborn_engine(&config_path);
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
         assert_eq!(
             pump_until_group(&mut engine, "d", GroupStatus::Ready).await,
@@ -14761,7 +14789,7 @@ no_pty = true
         )
         .unwrap();
 
-        let mut engine = stubborn_engine(&config_path);
+        let mut engine = guarded_engine(&config_path);
         engine.startup().await.unwrap();
 
         let mut backing_off = false;
@@ -15178,7 +15206,8 @@ no_pty = true
         ]);
 
         engine.mark_waiting("queued");
-        engine.keep_waiting_trigger("queued", &engine.startup_context());
+        let startup = engine.startup_context();
+        engine.keep_waiting_trigger("queued", &startup);
         engine.queue_service_action("queued", true, false);
         let generation = engine.groups["queued"].generation;
         engine
@@ -15617,7 +15646,7 @@ no_pty = true
     }
 
     /// Run `settle_groups` with `a` ready to settle, and `s` waiting on it.
-    fn engine_with_stopping_waiter(extra_group: Option<Group>) -> Engine {
+    fn engine_with_stopping_waiter(extra_group: Option<Group>) -> KillOnDrop {
         let mut groups = vec![
             test_group("a", &[]),
             test_group_with_deps("s", &[], &["a"]),
@@ -16000,7 +16029,7 @@ no_pty = true
 
     /// Start the engine and wait for the holding service to trap SIGTERM.
     async fn start_holding(paths: &PollPaths) -> KillOnDrop {
-        let mut engine = stubborn_engine(&paths.config);
+        let mut engine = guarded_engine(&paths.config);
         engine.startup().await.unwrap();
         assert!(engine.wait_for_tasks().await);
         wait_until_trapping(&paths.trapping).await;

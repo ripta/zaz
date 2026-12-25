@@ -523,7 +523,7 @@ impl Default for Executor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const PROBE: &str = "printf '%s' \"${ZAZ_TEST_ABSENT-unset}\"";
@@ -726,7 +726,7 @@ mod tests {
     }
 
     /// Kills a test's process group, however the test ends.
-    struct KillGroup(u32);
+    pub(crate) struct KillGroup(pub(crate) u32);
 
     impl Drop for KillGroup {
         fn drop(&mut self) {
