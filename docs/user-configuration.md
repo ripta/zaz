@@ -18,9 +18,9 @@ The format is TOML.
 
 User config resolves in this order:
 
-1. `$XDG_CONFIG_HOME/zaz/config.toml` when `XDG_CONFIG_HOME` is set.
-2. `$HOME/.config/zaz/config.toml` otherwise.
-3. `./config.toml` as a last-resort fallback.
+1. `$XDG_CONFIG_HOME/zaz/config.toml` when `XDG_CONFIG_HOME` is an absolute path.
+2. `$HOME/.config/zaz/config.toml` otherwise, when `HOME` is an absolute path.
+3. `./zaz/config.toml` as a last-resort fallback.
 
 The first existing file wins. A missing file is silent — zaz uses
 defaults without warning.
