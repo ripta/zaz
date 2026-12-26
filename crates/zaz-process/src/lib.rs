@@ -9,6 +9,7 @@ mod executor;
 mod groups;
 mod launcher;
 mod pty;
+mod reaper;
 mod service;
 mod signal;
 mod task;
@@ -22,6 +23,7 @@ pub use executor::{describe_signal, CommandOutput, Executor, OutputLine, SpawnHo
 pub use groups::{GroupGuard, GroupRegistry, Reservation, RunStop};
 pub use launcher::{DaemonLauncher, LaunchHandle};
 pub use pty::{ManagedChild, OutputPipes};
+pub use reaper::reap_abandoned;
 pub use service::{
     CleanupDoneGuard, CleanupRun, ExpiredDeadline, HookOutputGuard, HookRun, KillAction,
     LiveSilence, ReadyPoll, ReadyProbeRun, Service, ServiceExitInfo, ServiceState, StopEscalation,

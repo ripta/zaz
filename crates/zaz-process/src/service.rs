@@ -4,6 +4,7 @@ use crate::executor::{CommandOutput, OutputLine, StreamingRun};
 use crate::pty::{ManagedChild, OutputPipes};
 use crate::{Executor, ProcessError, SignalHandler};
 use nix::sys::signal::Signal;
+use std::os::unix::process::ExitStatusExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -90,8 +91,10 @@ const READY_FAILURE_OUTPUT_LIMIT: usize = 400;
 pub struct ServiceExitInfo {
     /// How long the service was running before it exited.
     pub duration: Duration,
-    /// The exit code, if available.
+    /// The exit code. None for a death by signal, or for a status that was lost.
     pub exit_code: Option<i32>,
+    /// The signal that killed it. None for an exit, or for a status that was lost.
+    pub signal: Option<i32>,
 }
 
 /// State of a service process.
@@ -1039,7 +1042,10 @@ impl Service {
                 self.stop_deadline = Some(Instant::now() + self.stop_timeout());
                 self.stop_requested = true;
 
-                sent?;
+                // A group holding only the exited leader refuses the signal on macOS.
+                if !child.has_exited() {
+                    sent?;
+                }
             }
         }
         Ok(())
@@ -1061,7 +1067,9 @@ impl Service {
                 self.stop_deadline = Some(Instant::now() + self.stop_timeout());
                 self.stop_requested = true;
 
-                sent?;
+                if !child.has_exited() {
+                    sent?;
+                }
             }
         }
 
@@ -1275,12 +1283,28 @@ impl Service {
     }
 
     /// Check if the service is still running.
-    pub fn is_running(&mut self) -> bool {
-        let Some(child) = &mut self.child else {
-            return false;
-        };
-        // try_wait returns Ok(Some(_)) if exited, Ok(None) if still running
-        matches!(child.try_wait(), Ok(None))
+    ///
+    /// An exited process is not reaped here, so a caller may still signal its group.
+    pub fn is_running(&self) -> bool {
+        self.child.as_ref().is_some_and(|child| !child.has_exited())
+    }
+
+    /// Reap the process if it has exited, and say how it ended.
+    ///
+    /// It changes nothing else about the service, and returns the same answer on every call until
+    /// [`Service::check`] takes the exit.
+    pub fn reap(&mut self) -> Option<ServiceExitInfo> {
+        let ended = self.child.as_mut()?.reap()?;
+        let duration = self
+            .last_start
+            .map(|started| ended.at.saturating_duration_since(started))
+            .unwrap_or(Duration::ZERO);
+
+        Some(ServiceExitInfo {
+            duration,
+            exit_code: ended.status.and_then(|status| status.code()),
+            signal: ended.status.and_then(|status| status.signal()),
+        })
     }
 
     /// Whether this service has ever spawned a process, running now or not.
@@ -1294,53 +1318,39 @@ impl Service {
     /// Check if the service has exited and handle restart logic.
     ///
     /// Returns `Some(ServiceExitInfo)` if the service has exited, `None` if still running.
-    pub fn check(&mut self) -> Result<Option<ServiceExitInfo>, ProcessError> {
-        let Some(child) = &mut self.child else {
-            return Ok(None);
-        };
+    pub fn check(&mut self) -> Option<ServiceExitInfo> {
+        let exit = self.reap()?;
+        let ran_long = exit.duration > MAX_RESTART_DELAY;
 
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let duration = self
-                    .last_start
-                    .map(|t| t.elapsed())
-                    .unwrap_or(Duration::ZERO);
-                let ran_long = duration > MAX_RESTART_DELAY;
-
-                if ran_long || status.success() {
-                    // Reset backoff on long run or clean exit
-                    self.restart_delay = MIN_RESTART_DELAY;
-                } else if !self.stop_requested {
-                    // Increase backoff on quick failure
-                    self.restart_delay =
-                        std::cmp::min(self.restart_delay * BACKOFF_MULTIPLIER, MAX_RESTART_DELAY);
-                }
-
-                tracing::info!(
-                    name = %self.config.name(),
-                    status = ?status,
-                    next_delay = ?self.restart_delay,
-                    "service exited"
-                );
-
-                // Before the deadlines clear, since a hook still running takes its bound
-                // from them.
-                self.set_aside_running_hook();
-
-                self.child = None;
-                self.state = ServiceState::Stopped;
-                self.stop_deadline = None;
-                self.stop_requested = false;
-                self.kill_deadline = None;
-                self.ready = None;
-                Ok(Some(ServiceExitInfo {
-                    duration,
-                    exit_code: status.code(),
-                }))
-            }
-            Ok(None) => Ok(None), // Still running
-            Err(e) => Err(ProcessError::Spawn(e)),
+        if ran_long || exit.exit_code == Some(0) {
+            // Reset backoff on long run or clean exit
+            self.restart_delay = MIN_RESTART_DELAY;
+        } else if !self.stop_requested {
+            // Increase backoff on quick failure
+            self.restart_delay =
+                std::cmp::min(self.restart_delay * BACKOFF_MULTIPLIER, MAX_RESTART_DELAY);
         }
+
+        tracing::info!(
+            name = %self.config.name(),
+            exit_code = ?exit.exit_code,
+            signal = ?exit.signal,
+            next_delay = ?self.restart_delay,
+            "service exited"
+        );
+
+        // Before the deadlines clear, since a hook still running takes its bound
+        // from them.
+        self.set_aside_running_hook();
+
+        self.child = None;
+        self.state = ServiceState::Stopped;
+        self.stop_deadline = None;
+        self.stop_requested = false;
+        self.kill_deadline = None;
+        self.ready = None;
+
+        Some(exit)
     }
 
     /// Get the current restart delay.
@@ -1482,7 +1492,7 @@ mod tests {
     /// Poll `check` until the service reports its exit, or give up after a second.
     async fn wait_for_exit(service: &mut Service) -> Option<ServiceExitInfo> {
         for _ in 0..100 {
-            if let Some(info) = service.check().unwrap() {
+            if let Some(info) = service.check() {
                 return Some(info);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1883,6 +1893,7 @@ mod tests {
         drop(service);
 
         for _ in 0..100 {
+            crate::reap_abandoned();
             if !SignalHandler::group_is_alive(pgid) {
                 return;
             }
@@ -2605,5 +2616,103 @@ mod tests {
         let mut third = build(zaz_config::Silence::Stderr);
         third.adopt_silence(second.live_silence());
         assert_eq!(old_reader.get(), zaz_config::Silence::Stderr);
+    }
+
+    fn pty_service() -> KillOnDrop {
+        KillOnDrop(Service::new(
+            ServiceCommand::new("svc", "unused"),
+            Executor::new(Some("/bin/sh".to_string())),
+        ))
+    }
+
+    /// Catches the terminal library's stand-in status, which reads every failure as exit code 1.
+    #[tokio::test]
+    async fn a_pty_service_reports_the_code_it_exited_with() {
+        let mut service = pty_service();
+        service.start("exit 2").unwrap();
+
+        let exit = wait_for_exit(&mut service)
+            .await
+            .expect("the service never reported its exit");
+
+        assert_eq!(exit.exit_code, Some(2));
+    }
+
+    /// A signal death has no exit code. Catches it being reported as a plain failure.
+    #[tokio::test]
+    async fn a_pty_service_killed_by_a_signal_reports_no_exit_code() {
+        let mut service = pty_service();
+        service.start("kill -KILL $$").unwrap();
+
+        let exit = wait_for_exit(&mut service)
+            .await
+            .expect("the service never reported its exit");
+
+        assert_eq!(exit.exit_code, None);
+        assert_eq!(exit.signal, Some(libc::SIGKILL));
+    }
+
+    /// Catches a signal dropped on the way out of a service that runs on pipes.
+    #[tokio::test]
+    async fn a_piped_service_killed_by_a_signal_reports_it() {
+        let mut service = stubborn_service(None);
+        service.start("kill -KILL $$").unwrap();
+
+        let exit = wait_for_exit(&mut service)
+            .await
+            .expect("the service never reported its exit");
+
+        assert_eq!((exit.exit_code, exit.signal), (None, Some(libc::SIGKILL)));
+    }
+
+    /// Catches a signal withheld from the group of an exited leader, which would leave running
+    /// whatever the service left behind.
+    #[tokio::test]
+    async fn stopping_an_exited_service_still_signals_what_it_left_running() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let ready = temp_dir.path().join("trapping");
+        let signalled = temp_dir.path().join("signalled");
+
+        let mut service = stubborn_service(None);
+        service
+            .start(&format!(
+                "(trap \": > '{}'; exit\" TERM; : > '{}'; while true; do sleep 0.05; done) &",
+                signalled.display(),
+                ready.display()
+            ))
+            .unwrap();
+        let _group = KillGroup(service.pid().unwrap());
+        wait_until_trapping(&ready).await;
+        for _ in 0..500 {
+            if !service.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!service.is_running(), "the leader never exited");
+
+        service.stop().unwrap();
+
+        wait_until_trapping(&signalled).await;
+    }
+
+    /// Catches a stop that signals a pid its own liveness check already reaped. That pid is free
+    /// to name another process.
+    #[tokio::test]
+    async fn stopping_a_service_that_exited_unpolled_is_not_an_error() {
+        let mut service = pty_service();
+        service.start("exit 0").unwrap();
+
+        for _ in 0..500 {
+            if !service.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!service.is_running(), "the service never exited");
+
+        service
+            .stop()
+            .expect("a service that has already exited is stopped");
     }
 }

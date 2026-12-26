@@ -875,6 +875,10 @@ async fn stop_pass(
 
         for service in &mut group.services {
             let running = service.is_running();
+            if !running {
+                service.reap();
+            }
+
             let key = (group_name.clone(), service.name().to_string());
 
             if !running && stopping.remove(&key) {
@@ -3824,6 +3828,7 @@ impl Engine {
         // A dead group's ID can be handed to an unrelated process, so the ledger lets go of it
         // within a second of its death.
         if self.ledger_pruned_at.elapsed() >= LEDGER_PRUNE_CADENCE {
+            zaz_process::reap_abandoned();
             self.ledger.prune();
             self.ledger_pruned_at = Instant::now();
         }
@@ -3881,15 +3886,7 @@ impl Engine {
                 }
 
                 match service.check() {
-                    Err(e) => {
-                        tracing::error!(
-                            service = %service.name(),
-                            group = %group_name,
-                            error = %e,
-                            "failed to check a service"
-                        );
-                    }
-                    Ok(Some(exit_info)) => {
+                    Some(exit_info) => {
                         // The record and the pending start are written in the step that sees
                         // the exit, so a poll cancelled later cannot lose them.
                         let name = service.name().to_string();
@@ -3906,7 +3903,7 @@ impl Engine {
                             .send(LogLine::daemon(&name, log_msg).with_group(group_name.clone()))
                             .await;
                     }
-                    Ok(None) => {
+                    None => {
                         if let Some(escalation) = service.enforce_stop_deadline(now) {
                             handle_escalation(service, group_name, escalation, &expander, &log_tx)
                                 .await;
@@ -4153,9 +4150,10 @@ impl Engine {
         let left = loop {
             for group in self.groups.values_mut() {
                 for service in &mut group.services {
-                    let _ = service.is_running();
+                    service.reap();
                 }
             }
+            zaz_process::reap_abandoned();
 
             let live = self.ledger.live_groups();
             if live.is_empty() || tokio::time::Instant::now() >= settle_by {
@@ -5987,6 +5985,7 @@ mod hook_driver_gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::file_count::tests::Logged;
     use crate::time::testing::{ManualClock, SteppingClock};
     use crate::{ApiRequest, NumberedForm};
     use zaz_config::{Group, ServiceCommand, Silence, TaskCommand};
@@ -6136,7 +6135,7 @@ mod tests {
         group
     }
 
-    fn test_service_group(name: &str, command: &str) -> Group {
+    pub(super) fn test_service_group(name: &str, command: &str) -> Group {
         Group {
             name: name.to_string(),
             patterns: vec!["*.test".to_string()],
@@ -9759,6 +9758,7 @@ stop_timeout = "{timeout}"
         drop(engine);
 
         for _ in 0..100 {
+            zaz_process::reap_abandoned();
             if !zaz_process::SignalHandler::group_is_alive(pgid) {
                 return;
             }
@@ -9770,13 +9770,9 @@ stop_timeout = "{timeout}"
 
     /// An engine built from groups is guarded too, with no step for a test to forget. Catches a
     /// failed test leaving its services behind because it never reached its `shutdown`.
-    ///
-    /// The service has no PTY, so that tokio reaps it once the engine is gone. Nothing reaps a
-    /// dropped PTY child, and Linux reports the group of an unreaped one as alive.
     #[tokio::test]
     async fn test_an_engine_built_from_groups_kills_its_services_when_dropped() {
-        let mut group = test_service_group("s", "sleep 30");
-        group.services[0].no_pty = true;
+        let group = test_service_group("s", "sleep 30");
 
         let mut engine = create_test_engine(vec![group]);
         engine.startup().await.unwrap();
@@ -9791,6 +9787,7 @@ stop_timeout = "{timeout}"
         drop(engine);
 
         for _ in 0..100 {
+            zaz_process::reap_abandoned();
             if !zaz_process::SignalHandler::group_is_alive(pgid) {
                 return;
             }
@@ -12338,6 +12335,77 @@ command = "true"
         assert!(carried.last_finish_carried);
 
         engine.shutdown().await.unwrap();
+    }
+
+    /// An engine whose one PTY service has exited with no poll having seen it.
+    async fn crashed_and_unpolled() -> KillOnDrop {
+        let group: Group = test_service_group("svc", "exit 0");
+        let mut engine = create_test_engine(vec![group]);
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+
+        for _ in 0..500 {
+            if !engine.groups.get_mut("svc").unwrap().services[0].is_running() {
+                return engine;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        panic!("the service never exited");
+    }
+
+    #[tokio::test]
+    async fn a_reload_does_not_signal_a_crashed_service_it_already_reaped() {
+        let mut engine = crashed_and_unpolled().await;
+        let logged = Logged::capture();
+
+        let mut changed = test_service_group("svc", "sleep 31");
+        changed.patterns = vec!["*.rs".to_string()];
+        let evaluated = engine.evaluated.clone();
+        engine
+            .apply_prepared(Prepared {
+                config: test_config(vec![changed]),
+                evaluated,
+            })
+            .await;
+
+        assert_eq!(logged.count("failed to stop service during reload"), 0);
+        engine.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_does_not_signal_a_crashed_service_it_already_reaped() {
+        let mut engine = crashed_and_unpolled().await;
+        let logged = Logged::capture();
+
+        engine.shutdown().await.unwrap();
+
+        assert_eq!(logged.count("could not signal the service to stop"), 0);
+    }
+
+    /// Something else reaped the service's pid, so its status is gone. Catches that being treated
+    /// as a failed check on every poll, which never restarts the service.
+    #[tokio::test]
+    async fn a_service_whose_status_was_lost_is_still_restarted() {
+        let mut engine = create_test_engine(vec![test_service_group("svc", "sleep 30")]);
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+
+        let pid = engine.groups["svc"].state.services[0].pid.unwrap();
+        let pid = nix::unistd::Pid::from_raw(pid as i32);
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).unwrap();
+        nix::sys::wait::waitpid(pid, None).unwrap();
+
+        for _ in 0..100 {
+            engine.check_services().await.unwrap();
+            if engine.groups["svc"].pending_starts[0].is_some() {
+                engine.shutdown().await.unwrap();
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        panic!("no restart was scheduled");
     }
 
     /// An exit the service loop already recorded is the whole record. A reload that stops the

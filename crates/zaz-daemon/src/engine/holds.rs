@@ -2522,7 +2522,7 @@ mod tests {
         let group = engine.groups.get_mut(group).unwrap();
         kill(group.services[idx].pid());
 
-        while group.services[idx].check().unwrap().is_none() {
+        while group.services[idx].check().is_none() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 

@@ -907,17 +907,8 @@ impl Engine {
             return;
         };
 
-        let exit = match group.services[idx].check() {
-            Ok(Some(exit)) => exit,
-            Ok(None) => return,
-            Err(e) => {
-                tracing::error!(
-                    service = %group.services[idx].name(),
-                    error = %e,
-                    "failed to check a service"
-                );
-                return;
-            }
+        let Some(exit) = group.services[idx].check() else {
+            return;
         };
 
         let message = record_exit(group, idx, &exit, now, &clock, &mut self.next_start_id);
@@ -942,6 +933,10 @@ impl Engine {
         chain: Option<&mut StartChain>,
         now: Instant,
     ) {
+        // The process may have exited since the caller looked. A start planned over an exit nobody
+        // has recorded would find the service still marked running, and spawn nothing.
+        self.observe_exit(group_name, idx, now);
+
         let id = self.fresh_start_id();
         let mut fx = StartEffects::default();
         let mut live = HashSet::new();

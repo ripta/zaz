@@ -197,7 +197,7 @@ impl Engine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::engine::tests::KillOnDrop;
     use crate::evaluate::{self, Prepared};
@@ -314,7 +314,7 @@ mod tests {
     }
 
     /// The log lines written by this thread while it is held.
-    struct Logged {
+    pub(in crate::engine) struct Logged {
         lines: Arc<Mutex<Vec<u8>>>,
         _default: tracing::subscriber::DefaultGuard,
         _second: tracing::Dispatch,
@@ -335,7 +335,7 @@ mod tests {
     }
 
     impl Logged {
-        fn capture() -> Self {
+        pub(in crate::engine) fn capture() -> Self {
             let lines = Arc::new(Mutex::new(Vec::new()));
             let sink = Sink(Arc::clone(&lines));
             let subscriber = tracing_subscriber::fmt()
@@ -352,7 +352,7 @@ mod tests {
             }
         }
 
-        fn count(&self, text: &str) -> usize {
+        pub(in crate::engine) fn count(&self, text: &str) -> usize {
             String::from_utf8_lossy(&self.lines.lock().unwrap())
                 .matches(text)
                 .count()
