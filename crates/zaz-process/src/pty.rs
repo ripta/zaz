@@ -73,6 +73,14 @@ impl ManagedChild {
         cmd.arg(command);
 
         if let Some(dir) = working_dir {
+            // The library runs the command in the home directory when `dir` is missing.
+            if !std::path::Path::new(dir).is_dir() {
+                return Err(ProcessError::Spawn(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("working directory {dir} is not a directory"),
+                )));
+            }
+
             cmd.cwd(dir);
         }
 
@@ -254,5 +262,23 @@ mod tests {
 
         let result = ManagedChild::spawn_pty("/bin/sh", "pwd", Some("/tmp"));
         assert!(result.is_ok(), "Failed to spawn PTY: {:?}", result.err());
+    }
+
+    /// Catches the PTY library running the command in the home directory when the working
+    /// directory is missing.
+    #[test]
+    fn a_missing_working_dir_fails_the_spawn() {
+        if !pty_available() {
+            eprintln!("PTY not available in this environment, skipping test");
+            return;
+        }
+
+        let result = ManagedChild::spawn_pty("/bin/sh", "true", Some("/nonexistent-zaz-dir"));
+
+        let error = result.err().expect("the spawn went ahead");
+        assert!(
+            error.to_string().contains("/nonexistent-zaz-dir"),
+            "{error}"
+        );
     }
 }
