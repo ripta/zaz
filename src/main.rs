@@ -1209,8 +1209,8 @@ async fn run_daemon(
             host.record_run_at(run_record);
         }
         None => tracing::warn!(
-            "no state directory for the run record: set XDG_STATE_HOME or HOME to an absolute \
-             path. This run is not recorded"
+            "no state directory for the crash record: set XDG_STATE_HOME or HOME to an absolute \
+             path. This daemon keeps no crash record"
         ),
     }
 

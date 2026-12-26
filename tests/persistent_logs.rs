@@ -603,7 +603,7 @@ fn process_filter_against_persisted_logs() {
 }
 
 const NO_LOG_STATE_DIR: &str = "no state directory for the sqlite log backend";
-const NO_RUN_STATE_DIR: &str = "no state directory for the run record";
+const NO_RUN_STATE_DIR: &str = "no state directory for the crash record";
 
 /// A foreground daemon with `backend = "sqlite"`, run until it serves and then stopped.
 struct StateRun {

@@ -390,7 +390,7 @@ leaves nothing running removes the file. A daemon that is killed, or that
 crashes, leaves it behind. It is not one of the [run records](#run-records).
 
 The crash record needs an absolute path in `XDG_STATE_HOME` or `HOME`. With
-neither, the daemon logs `no state directory for the run record` once and
+neither, the daemon logs `no state directory for the crash record` once and
 keeps no crash record.
 
 The next daemon to start on that socket reads the crash record, logs what it finds,
