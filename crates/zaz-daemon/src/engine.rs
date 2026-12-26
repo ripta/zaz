@@ -32,12 +32,15 @@ use zaz_process::{
 use zaz_vars::Context;
 use zaz_watch::{FileEvent, PatternSet, Watcher, WatcherConfig};
 
+mod file_count;
 mod holds;
 mod limits;
 mod reruns;
 mod restarts;
 mod starts;
+mod walk_schedule;
 
+use file_count::{CountingRules, FileCount};
 use holds::Hold;
 use limits::{RunRecord, RunWatch, StopReason, WARN_AFTER};
 use restarts::{Failure, RestartState};
@@ -1319,6 +1322,9 @@ fn shutdown_budget(longest_service_stop: Duration) -> Duration {
     longest_service_stop.max(TERMINATE_GRACE) + KILL_GRACE + KILL_GRACE + HOOK_OUTPUT_CAP
 }
 
+#[cfg(test)]
+type PublishObserver = Box<dyn Fn(&DaemonState) + Send>;
+
 /// The core orchestration engine.
 pub struct Engine {
     /// Loaded configuration.
@@ -1336,6 +1342,9 @@ pub struct Engine {
     /// Pattern sets for each group.
     group_patterns: HashMap<String, PatternSet>,
 
+    /// The count of watched files, and when to take it again.
+    file_count: FileCount,
+
     /// Managed groups with their state (ordered by config file order).
     groups: IndexMap<String, ManagedGroup>,
 
@@ -1345,6 +1354,10 @@ pub struct Engine {
     /// The newest published copy of `state`. A host that hands the engine to an apply keeps a
     /// receiver, so status requests during the apply read what the apply last published.
     state_tx: watch::Sender<DaemonState>,
+
+    /// Sees every state published, where a subscriber keeps only the latest.
+    #[cfg(test)]
+    on_publish: Option<PublishObserver>,
 
     /// Topologically sorted group names for dependency ordering.
     execution_order: Vec<String>,
@@ -2012,7 +2025,6 @@ impl Engine {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.state.clone()))
                 .collect(),
-            watched_files: 0,
             last_change: None,
             daemon_started_at: Some(clock.now()),
             ..Default::default()
@@ -2085,6 +2097,8 @@ impl Engine {
         // Create mpsc channel for task completion signals
         let (task_completion_tx, task_completion_rx) = mpsc::channel(64);
 
+        watcher.set_patterns(group_patterns.values().cloned().collect());
+
         let (state_tx, _) = watch::channel(state.clone());
 
         Ok(Self {
@@ -2093,9 +2107,12 @@ impl Engine {
             evaluated,
             watcher,
             group_patterns,
+            file_count: FileCount::new(),
             groups,
             state,
             state_tx,
+            #[cfg(test)]
+            on_publish: None,
             execution_order,
             log_store,
             running_tasks: std::collections::HashSet::new(),
@@ -3626,10 +3643,11 @@ impl Engine {
         // Process any completed tasks first
         self.process_task_completions().await;
 
-        // Each group's own set decides, so one group's `ignore` never hides a file from another.
-        let batch = self
-            .watcher
-            .poll(|path| self.group_patterns.values().any(|p| p.matches(path)));
+        let batch = self.watcher.poll();
+
+        // This stays free of awaits, so that a tick the host cuts short loses no change.
+        let changes = self.watcher.take_changes();
+        self.follow_tree(changes, Instant::now());
 
         if let Some(events) = batch {
             self.route_changes(events).await?;
@@ -4240,7 +4258,7 @@ impl Engine {
             .to_path_buf();
         let var_context = Context::new()
             .with_variables(self.config.variables.clone())
-            .with_root(config_dir);
+            .with_root(config_dir.clone());
         let expander = zaz_vars::Expander::new(&var_context);
         let log_tx = self.log_store.sender();
 
@@ -4322,6 +4340,12 @@ impl Engine {
         self.reap_stopped(&stopping).await;
 
         // 3. Apply the new configuration. Nothing past this point can fail.
+        let new_sources = SourceIndex::build(&new_config, &config_dir);
+        if CountingRules::of(&self.config, self.sources.paths())
+            != CountingRules::of(&new_config, new_sources.paths())
+        {
+            self.count_rules_changed();
+        }
         self.config = new_config;
         self.evaluated = new_evaluated;
         self.execution_order = execution_order;
@@ -4336,6 +4360,7 @@ impl Engine {
         let (skip, message) = match &trigger {
             ApplyTrigger::Reload => {
                 self.resync_sources();
+                self.count_reloaded();
                 self.state.env_refresh_error = None;
 
                 // A group with a held batch is rebuilt once, by that batch, under the file-change
@@ -4614,6 +4639,8 @@ impl Engine {
             }
         }
 
+        self.watcher
+            .set_patterns(patterns.values().cloned().collect());
         self.group_patterns = patterns;
         self.groups = new_groups;
 
@@ -5418,6 +5445,12 @@ impl Engine {
             .collect();
         self.describe_owed_restarts(&mut groups);
         self.state.groups = groups;
+
+        #[cfg(test)]
+        if let Some(on_publish) = &self.on_publish {
+            on_publish(&self.state);
+        }
+
         self.state_tx.send_replace(self.state.clone());
     }
 }
@@ -8828,7 +8861,7 @@ stop_timeout = "{timeout}"
     /// A test that fails before its `shutdown` drops the engine with its services still
     /// running. One that ignores SIGTERM would then loop on after the test run is over.
     /// After a clean shutdown nothing is left to kill, and the drop does nothing.
-    pub(super) struct KillOnDrop(Engine);
+    pub(super) struct KillOnDrop(pub(super) Engine);
 
     impl std::ops::Deref for KillOnDrop {
         type Target = Engine;

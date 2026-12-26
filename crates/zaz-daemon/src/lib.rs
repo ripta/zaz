@@ -5,6 +5,7 @@
 mod api;
 mod daemon_lock;
 mod dependency;
+mod detached;
 mod engine;
 mod env;
 mod env_command;

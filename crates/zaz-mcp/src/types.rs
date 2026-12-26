@@ -615,7 +615,7 @@ impl StatusReport {
         Self {
             daemon_status: state.status.into(),
             now: rfc3339(now),
-            watched_files: state.watched_files,
+            watched_files: state.watched_files_for_older_clients,
             last_change_ms: state.last_change.map(EpochMillis::as_millis),
             last_change_at,
             last_change_age_ms,
@@ -1102,7 +1102,7 @@ mod tests {
         DaemonState {
             status: DaemonStatus::Running,
             groups,
-            watched_files: 17,
+            watched_files_for_older_clients: 17,
             last_change: Some(EpochMillis::from_millis(1_700_000_000_000)),
             daemon_started_at: Some(EpochMillis::from_millis(1_699_999_000_000)),
             ..Default::default()

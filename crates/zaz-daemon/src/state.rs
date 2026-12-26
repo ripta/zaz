@@ -13,8 +13,16 @@ pub struct DaemonState {
     /// Watch groups (ordered by config file order).
     pub groups: IndexMap<String, GroupState>,
 
-    /// Number of files being watched.
-    pub watched_files: usize,
+    /// The number of files the daemon watches. It is unknown before the first count, while no
+    /// config is loaded, and from a daemon that predates the field. Set it with
+    /// [`DaemonState::set_watched_file_count`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watched_file_count: Option<usize>,
+
+    /// The count as a client that predates `watched_file_count` reads it, where an unknown count
+    /// is 0. Read the other field.
+    #[serde(rename = "watched_files")]
+    pub watched_files_for_older_clients: usize,
 
     /// Last file change time, in milliseconds since the Unix epoch.
     pub last_change: Option<EpochMillis>,
@@ -58,6 +66,14 @@ pub struct DaemonState {
     /// supervisor. It lists every member, including one that failed to load or is unreachable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<MemberState>,
+}
+
+impl DaemonState {
+    /// Set the count of watched files, in both of the fields that carry it.
+    pub fn set_watched_file_count(&mut self, count: Option<usize>) {
+        self.watched_file_count = count;
+        self.watched_files_for_older_clients = count.unwrap_or(0);
+    }
 }
 
 /// A coded failure to load a config.
@@ -288,6 +304,42 @@ mod tests {
         assert_eq!(task.last_finished_at, None);
         assert!(!task.last_finish_carried);
         assert_eq!(task.exit_code, Some(0));
+    }
+
+    /// The reply as a client that predates `watched_file_count` reads it.
+    #[derive(Deserialize)]
+    struct OlderState {
+        watched_files: usize,
+    }
+
+    #[test]
+    fn an_older_client_reads_a_count_and_an_unknown_one_as_zero() {
+        let mut state = DaemonState::default();
+        let json = serde_json::to_value(&state).unwrap();
+        assert!(json.get("watched_file_count").is_none(), "{json}");
+        assert_eq!(json["watched_files"], 0);
+
+        state.set_watched_file_count(Some(12));
+        let json = serde_json::to_string(&state).unwrap();
+        let older: OlderState = serde_json::from_str(&json).unwrap();
+        assert_eq!(older.watched_files, 12);
+        let read: DaemonState = serde_json::from_str(&json).unwrap();
+        assert_eq!(read.watched_file_count, Some(12));
+
+        state.set_watched_file_count(None);
+        let older: OlderState =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(older.watched_files, 0);
+    }
+
+    /// Catches an older daemon's 0 read as a count.
+    #[test]
+    fn an_older_daemons_reply_has_an_unknown_count() {
+        let older = r#"{"status":"running","groups":{},"watched_files":0,"last_change":null}"#;
+
+        let state: DaemonState = serde_json::from_str(older).unwrap();
+
+        assert_eq!(state.watched_file_count, None);
     }
 
     #[test]

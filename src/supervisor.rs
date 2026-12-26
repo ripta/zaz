@@ -794,7 +794,7 @@ impl Supervisor {
 
             match reply {
                 Ok(ApiResponse::Status { state }) => {
-                    merged.watched_files += state.watched_files;
+                    merged.watched_files_for_older_clients += state.watched_files_for_older_clients;
                     merged.last_change = max_option(merged.last_change, state.last_change);
                     merged.members.push(MemberState {
                         member: member.token.clone(),

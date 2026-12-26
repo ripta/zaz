@@ -26,3 +26,19 @@ pub enum WatchError {
         source: notify::Error,
     },
 }
+
+/// Why a count of the watched files has no result.
+#[derive(Debug, Error)]
+pub enum WalkError {
+    /// The caller no longer wants the count.
+    #[error("the count was cancelled")]
+    Cancelled,
+
+    /// Part of a watched tree could not be read.
+    #[error("cannot read {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}

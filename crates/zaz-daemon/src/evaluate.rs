@@ -11,6 +11,7 @@
 //! tasks and services. Each runs in exactly the environment its output is applied to, so the
 //! command of a lower level sees everything applied above it.
 
+use crate::detached::{self, DetachedError};
 use crate::env::{self, EnvLayer, EnvMap, GroupEnv, Passthrough, ProcessRef, Start};
 use crate::env_command::{self, EnvCommandError, EnvCommandErrorKind};
 use crate::env_report::{
@@ -239,33 +240,14 @@ where
     W: FnOnce() -> Result<T, DaemonError> + Send + 'static,
     F: FnOnce(Result<T, DaemonError>) + Send + 'static,
 {
-    // A failed spawn drops the closure, and `done` with it. The slot keeps `done` reachable so the
-    // failure can still be delivered.
-    let slot = Arc::new(Mutex::new(Some(done)));
-    let worker_slot = Arc::clone(&slot);
-
-    let spawned = std::thread::Builder::new()
-        .name("zaz-evaluate".to_string())
-        .spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-                .unwrap_or(Err(DaemonError::EvaluationPanicked));
-
-            if let Some(done) = take_done(&worker_slot) {
-                done(result);
-            }
-        });
-
-    if let Err(e) = spawned {
-        tracing::error!(error = %e, "failed to start the evaluation thread");
-
-        if let Some(done) = take_done(&slot) {
+    detached::run("zaz-evaluate", work, |result| match result {
+        Ok(result) => done(result),
+        Err(DetachedError::Panicked) => done(Err(DaemonError::EvaluationPanicked)),
+        Err(DetachedError::Spawn(e)) => {
+            tracing::error!(error = %e, "failed to start the evaluation thread");
             done(Err(DaemonError::EvaluationThread(e)));
         }
-    }
-}
-
-fn take_done<F>(slot: &Mutex<Option<F>>) -> Option<F> {
-    slot.lock().ok().and_then(|mut slot| slot.take())
+    });
 }
 
 /// The environment layers every group of a config is built from.

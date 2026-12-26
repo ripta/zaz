@@ -1,13 +1,15 @@
 //! File system watcher implementation.
 
 use crate::paths::{normalize, normalize_cached};
-use crate::{EventBatch, WatchError};
-use notify::{RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher};
+use crate::rule::{Root, Rule};
+use crate::{EventBatch, PatternSet, WalkPlan, WatchError};
+use notify::event::ModifyKind;
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 /// Configuration for the file watcher.
@@ -76,15 +78,28 @@ pub enum FileEventKind {
 
 /// One watched source and the keys that name it.
 #[derive(Debug, Clone)]
-struct Source {
+pub(crate) struct Source {
     /// The source path in normal form. The last component is never resolved.
-    key: PathBuf,
+    pub(crate) key: PathBuf,
 
     /// The resolved target while the source is a symlink.
     ///
     /// notify reports an edit made through a link under the target's own entry, so the target
     /// is a second key for the same source.
-    target: Option<PathBuf>,
+    pub(crate) target: Option<PathBuf>,
+}
+
+/// What happened to the watched files since [`Watcher::take_changes`] was last called.
+///
+/// Each time is when the backend delivered the latest such event. A caller that reads late can
+/// still tell what it saw before from what it did not.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TreeChanges {
+    /// Something was created, deleted, or renamed, or the set of watched directories changed.
+    pub changed: Option<Instant>,
+
+    /// The backend said it dropped events.
+    pub lost_events: Option<Instant>,
 }
 
 /// A source that could not be watched, and why.
@@ -100,13 +115,16 @@ pub struct SourceIssue {
 /// File system watcher that monitors for changes.
 pub struct Watcher {
     watcher: RecommendedWatcher,
-    receiver: mpsc::Receiver<Result<notify::Event, notify::Error>>,
+    receiver: mpsc::Receiver<(Instant, Result<notify::Event, notify::Error>)>,
     sender: broadcast::Sender<Vec<FileEvent>>,
     config: WatcherConfig,
     batch: EventBatch,
 
-    /// Directories watched recursively, in normal form.
-    roots: Vec<PathBuf>,
+    /// The pattern sets, and the directories watched recursively.
+    rule: Rule,
+
+    /// What the next [`Watcher::take_changes`] reports.
+    changes: TreeChanges,
 
     /// Directories watched only for the sources that sit directly in them.
     source_dirs: HashSet<PathBuf>,
@@ -127,7 +145,13 @@ impl Watcher {
     pub fn new(config: WatcherConfig) -> Result<Self, WatchError> {
         let (tx, rx) = mpsc::channel();
 
-        let watcher = notify::recommended_watcher(tx)?;
+        // Access events are never used, and inotify sends one for every directory a walk opens.
+        // They are dropped here so that they never queue.
+        let watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+            if !matches!(&result, Ok(event) if event.kind.is_access()) {
+                let _ = tx.send((Instant::now(), result));
+            }
+        })?;
         let (broadcast_tx, _) = broadcast::channel(16);
 
         Ok(Self {
@@ -136,7 +160,8 @@ impl Watcher {
             sender: broadcast_tx,
             config,
             batch: EventBatch::new(),
-            roots: Vec::new(),
+            rule: Rule::default(),
+            changes: TreeChanges::default(),
             source_dirs: HashSet::new(),
             sources: HashMap::new(),
             by_target: HashMap::new(),
@@ -153,12 +178,31 @@ impl Watcher {
                 source: e,
             })?;
 
-        let root = crate::paths::resolve_dir(path);
-        if !self.roots.contains(&root) {
-            self.roots.push(root);
+        let root = Root::new(path);
+        if !self.rule.roots.contains(&root) {
+            self.rule.roots.push(root);
         }
 
         Ok(())
+    }
+
+    /// Replace the pattern sets that select files under the watched trees.
+    pub fn set_patterns(&mut self, sets: Vec<PatternSet>) {
+        self.rule.sets = sets.into();
+    }
+
+    /// Take what happened to the watched files, as of the events [`Watcher::poll`] has read.
+    pub fn take_changes(&mut self) -> TreeChanges {
+        std::mem::take(&mut self.changes)
+    }
+
+    /// What a count of the watched files needs, as of now.
+    pub fn walk_plan(&self) -> WalkPlan {
+        WalkPlan {
+            rule: self.rule.clone(),
+            sources: self.sources.values().cloned().collect(),
+            source_dirs: self.source_dirs.clone(),
+        }
     }
 
     /// Start watching the entries directly inside a directory.
@@ -229,7 +273,7 @@ impl Watcher {
             for key in std::iter::once(&source.key).chain(source.target.as_ref()) {
                 let Some(parent) = key.parent() else { continue };
 
-                if !self.under_a_root(parent) {
+                if !self.rule.under_a_root(parent) {
                     wanted.insert(parent.to_path_buf());
                 }
             }
@@ -239,6 +283,7 @@ impl Watcher {
         for dir in stale {
             let _ = self.unwatch(&dir);
             self.source_dirs.remove(&dir);
+            self.note_change(Instant::now());
         }
 
         let mut issues = Vec::new();
@@ -248,6 +293,10 @@ impl Watcher {
             match self.watch_dir(&dir) {
                 Ok(()) => {
                     self.source_dirs.insert(dir);
+
+                    // A source may have appeared before its directory was watched, and FSEvents
+                    // restarts its stream for a new watch.
+                    self.note_change(Instant::now());
                 }
                 Err(error) => issues.push(SourceIssue { dir, error }),
             }
@@ -256,8 +305,8 @@ impl Watcher {
         issues
     }
 
-    fn under_a_root(&self, path: &Path) -> bool {
-        self.roots.iter().any(|root| path.starts_with(root))
+    fn note_change(&mut self, at: Instant) {
+        self.changes.changed = self.changes.changed.max(Some(at));
     }
 
     /// The link key of the registered source that `path`, in normal form, names by either key.
@@ -275,27 +324,50 @@ impl Watcher {
 
     /// Process pending events and return batched events if ready.
     ///
-    /// An event passes when it names a registered source, or when `matches` accepts a path under a
-    /// recursively watched directory. A source is never subject to `matches`.
+    /// An event passes when it names a registered source, or when a pattern set selects a path under
+    /// a recursively watched directory. A source is never subject to the patterns.
     ///
-    /// The filter is a predicate so that a caller with several pattern sets can ask each of them.
-    /// Merging the sets into one would let the ignores of one set exclude what another includes.
-    pub fn poll(&mut self, matches: impl Fn(&Path) -> bool) -> Option<Vec<FileEvent>> {
+    /// What the events say about the set of watched files is kept for [`Watcher::take_changes`],
+    /// whether or not they pass.
+    pub fn poll(&mut self) -> Option<Vec<FileEvent>> {
         let mut resync = false;
         let mut parents: HashMap<PathBuf, PathBuf> = HashMap::new();
 
-        while let Ok(result) = self.receiver.try_recv() {
+        while let Ok((at, result)) = self.receiver.try_recv() {
             let Ok(event) = result else { continue };
 
+            if event.need_rescan() {
+                self.changes.lost_events = self.changes.lost_events.max(Some(at));
+                continue;
+            }
+
             let kind = match event.kind {
-                notify::EventKind::Create(_) => FileEventKind::Created,
-                notify::EventKind::Modify(_) => FileEventKind::Modified,
-                notify::EventKind::Remove(_) => FileEventKind::Deleted,
+                EventKind::Create(_) => FileEventKind::Created,
+                EventKind::Modify(_) => FileEventKind::Modified,
+                EventKind::Remove(_) => FileEventKind::Deleted,
                 _ => continue,
             };
+            let is_structural = matches!(
+                event.kind,
+                EventKind::Create(_)
+                    | EventKind::Remove(_)
+                    | EventKind::Modify(ModifyKind::Name(_))
+            );
 
             for path in event.paths {
-                let by_pattern = matches(&path);
+                // A renamed source directory is reported as itself on Linux.
+                if is_structural
+                    && (self
+                        .rule
+                        .roots
+                        .iter()
+                        .any(|root| path.starts_with(&root.reported))
+                        || self.source_dirs.contains(&path))
+                {
+                    self.note_change(at);
+                }
+
+                let by_pattern = self.rule.matches(&path);
                 let could_be_source = path
                     .file_name()
                     .is_some_and(|name| self.names.contains(name));
@@ -317,8 +389,11 @@ impl Watcher {
                     resync = true;
                 }
 
-                let by_pattern =
-                    by_pattern && (self.roots.is_empty() || self.under_a_root(&normal));
+                if is_structural && source.is_some() {
+                    self.note_change(at);
+                }
+
+                let by_pattern = by_pattern && self.rule.admits(&normal);
 
                 if source.is_some() || by_pattern {
                     self.batch.add(FileEvent { path, kind, source });
@@ -379,10 +454,12 @@ mod tests {
         patterns: &PatternSet,
         mut found: impl FnMut(&[FileEvent]) -> bool,
     ) {
+        watcher.set_patterns(vec![patterns.clone()]);
+
         let deadline = Instant::now() + Duration::from_secs(15);
 
         while Instant::now() < deadline {
-            if let Some(events) = watcher.poll(|path| patterns.matches(path)) {
+            if let Some(events) = watcher.poll() {
                 if found(&events) {
                     return;
                 }
@@ -395,10 +472,12 @@ mod tests {
     }
 
     fn drain(watcher: &mut Watcher, patterns: &PatternSet) {
+        watcher.set_patterns(vec![patterns.clone()]);
+
         let quiet_until = Instant::now() + Duration::from_millis(700);
 
         while Instant::now() < quiet_until {
-            watcher.poll(|path| patterns.matches(path));
+            watcher.poll();
             std::thread::sleep(Duration::from_millis(25));
         }
     }
@@ -494,5 +573,114 @@ mod tests {
         let issues = watcher.set_sources(&[missing]);
         assert_eq!(issues.len(), 1);
         assert!(watcher.source_dirs.is_empty());
+    }
+
+    /// Catches a notice stamped when it is read. A reader that was held up would then take an old
+    /// notice for a new one.
+    #[test]
+    fn a_lost_events_notice_keeps_its_arrival_time() {
+        let mut watcher = watcher();
+        let (tx, rx) = mpsc::channel();
+        watcher.receiver = rx;
+
+        let arrived = Instant::now() - Duration::from_secs(60);
+        let notice = notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        tx.send((arrived, Ok(notice))).unwrap();
+        assert!(watcher.poll().is_none());
+
+        let changes = watcher.take_changes();
+        assert_eq!(changes.lost_events, Some(arrived));
+        assert_eq!(changes.changed, None);
+        assert_eq!(watcher.take_changes(), TreeChanges::default());
+    }
+
+    /// The next real event for `path` that `wanted` accepts. Every other event is dropped.
+    fn next_event(
+        watcher: &mut Watcher,
+        path: &Path,
+        wanted: fn(&EventKind) -> bool,
+    ) -> (Instant, notify::Result<notify::Event>) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (at, result) = watcher
+                .receiver
+                .recv_timeout(left)
+                .expect("the expected event never arrived");
+
+            if let Ok(event) = &result {
+                if wanted(&event.kind) && event.paths.iter().any(|p| p == path) {
+                    return (at, result);
+                }
+            }
+        }
+    }
+
+    /// Whether `event`, polled by itself, marks the tree as changed.
+    fn marks_a_change(
+        watcher: &mut Watcher,
+        event: (Instant, notify::Result<notify::Event>),
+    ) -> bool {
+        let (tx, rx) = mpsc::channel();
+        tx.send(event).unwrap();
+
+        let real = std::mem::replace(&mut watcher.receiver, rx);
+        watcher.take_changes();
+        watcher.poll();
+        watcher.receiver = real;
+
+        watcher.take_changes().changed.is_some()
+    }
+
+    /// Only a change to which files exist marks the tree, whether or not a pattern matches it.
+    /// Outside the trees only a source does, so that the neighbors of a source cause no walk.
+    #[test]
+    fn a_structural_change_is_noted_whether_or_not_it_passes() {
+        let tree = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = tree.path().canonicalize().unwrap();
+        let outside = outside.path().canonicalize().unwrap();
+
+        let mut watcher = watcher();
+        watcher.watch(&root).unwrap();
+        assert!(watcher.set_sources(&[outside.join(".env")]).is_empty());
+
+        let created = |kind: &EventKind| matches!(kind, EventKind::Create(_));
+        let removed = |kind: &EventKind| matches!(kind, EventKind::Remove(_));
+
+        std::fs::write(root.join("new.txt"), "x").unwrap();
+        let event = next_event(&mut watcher, &root.join("new.txt"), created);
+        assert!(marks_a_change(&mut watcher, event));
+
+        std::fs::remove_file(root.join("new.txt")).unwrap();
+        let event = next_event(&mut watcher, &root.join("new.txt"), removed);
+        assert!(marks_a_change(&mut watcher, event));
+
+        std::fs::write(outside.join("neighbor"), "x").unwrap();
+        let event = next_event(&mut watcher, &outside.join("neighbor"), created);
+        assert!(!marks_a_change(&mut watcher, event));
+
+        std::fs::write(outside.join(".env"), "x").unwrap();
+        let event = next_event(&mut watcher, &outside.join(".env"), created);
+        assert!(marks_a_change(&mut watcher, event));
+    }
+
+    /// FSEvents restarts its stream for a new watch, and inotify says nothing about a source that
+    /// was there before its directory was watched.
+    #[test]
+    fn a_new_source_watch_is_noted_as_a_change() {
+        let tree = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+
+        let mut watcher = watcher();
+        watcher.watch(tree.path()).unwrap();
+        assert_eq!(watcher.take_changes().changed, None);
+
+        watcher.set_sources(&[outside.path().join(".env")]);
+        assert!(watcher.take_changes().changed.is_some());
+
+        watcher.set_sources(&[]);
+        assert!(watcher.take_changes().changed.is_some());
     }
 }
