@@ -201,6 +201,15 @@ or `zaz.json` of its own.
 `docs/mcp.md` defers to this section; the `--socket` and `--config` flags
 behave the same way for `zaz mcp`.
 
+### Who can connect
+
+A daemon answers only clients that run as the same user. Its socket has mode
+`0600`, and the daemon also checks the user of each connection. It refuses any
+other user with an error that names both uids, and it ignores the request. Root
+gets no exception, so `sudo zaz stop` does not stop your daemon. Changing the
+socket's mode does not let another user in. A workspace supervisor follows the
+same rule.
+
 ## Exit codes
 
 zaz follows the LSB / `systemctl` convention:
