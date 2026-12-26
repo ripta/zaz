@@ -666,6 +666,12 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(error, CaptureError::Spawn(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("working directory /definitely/not/here is not a directory"),
+            "{error}"
+        );
     }
 
     #[test]

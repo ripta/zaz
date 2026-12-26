@@ -76,9 +76,8 @@ impl ManagedChild {
         if let Some(dir) = working_dir {
             // The library runs the command in the home directory when `dir` is missing.
             if !std::path::Path::new(dir).is_dir() {
-                return Err(ProcessError::Spawn(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("working directory {dir} is not a directory"),
+                return Err(ProcessError::Spawn(shell::bad_working_dir(
+                    std::path::Path::new(dir),
                 )));
             }
 

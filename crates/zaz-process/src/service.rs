@@ -1710,6 +1710,26 @@ mod tests {
         );
     }
 
+    /// Catches a hook whose working directory is missing failing with an error that names no path.
+    #[tokio::test]
+    async fn a_hook_names_a_missing_working_dir() {
+        let executor = Executor::new(Some("/bin/sh".to_string()))
+            .with_working_dir("/nonexistent-zaz-dir".to_string());
+        let mut service = Service::new(service_with_cleanup("sleep 30", None), executor);
+
+        let error = service
+            .begin_cleanup("true")
+            .err()
+            .expect("the hook was spawned");
+
+        assert!(
+            error
+                .to_string()
+                .contains("working directory /nonexistent-zaz-dir is not a directory"),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn test_begin_cleanup_omits_variables_absent_from_the_service_env() {
         std::env::set_var("ZAZ_TEST_HOOK_ABSENT", "inherited");

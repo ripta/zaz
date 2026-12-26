@@ -9,7 +9,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 use nix::unistd::{access, AccessFlags};
@@ -37,7 +37,24 @@ pub(crate) fn spawn(
     let mut command = Command::new(shell);
     configure(&mut command);
 
-    spawn_command(&mut command)
+    spawn_command(&mut command).map_err(|e| name_bad_working_dir(e, command.get_current_dir()))
+}
+
+/// What a spawn says of a working directory that is missing or is not a directory.
+pub(crate) fn bad_working_dir(dir: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("working directory {} is not a directory", dir.display()),
+    )
+}
+
+/// A spawn into a bad working directory fails with the errno of a missing program, and names no
+/// path. Say that it is the directory, when it is.
+fn name_bad_working_dir(error: io::Error, dir: Option<&Path>) -> io::Error {
+    match (error.raw_os_error(), dir) {
+        (Some(libc::ENOENT | libc::ENOTDIR), Some(dir)) if !dir.is_dir() => bad_working_dir(dir),
+        _ => error,
+    }
 }
 
 /// The file a bare name runs. None for a path, and wherever the answer is left to `execvp`.
