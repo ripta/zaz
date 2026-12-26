@@ -88,6 +88,62 @@ on_change_only = true
     }
 }
 
+/// A group's `ignore` narrows that group's patterns and no other's. Catches a watcher that drops an
+/// event for every group because one of them ignores the file.
+#[test]
+fn a_file_one_group_ignores_still_triggers_another_group() {
+    let temp = TempDir::new().unwrap();
+    let config_path = temp.path().join("zaz.toml");
+    std::fs::write(
+        &config_path,
+        r#"
+[settings]
+debounce = "20ms"
+
+[[group]]
+name = "all"
+patterns = ["**/*.txt"]
+
+[[group.task]]
+name = "on-change"
+command = "echo ALL-FIRED ${zaz:files}"
+on_change_only = true
+
+[[group]]
+name = "narrow"
+patterns = ["**/*.txt"]
+ignore = ["**/other/**"]
+
+[[group.task]]
+name = "on-change"
+command = "echo NARROW-FIRED ${zaz:files}"
+on_change_only = true
+"#,
+    )
+    .unwrap();
+    let socket_path = temp.path().join("daemon.sock");
+    std::fs::create_dir(temp.path().join("other")).unwrap();
+
+    let _guard = StartedDaemon::launch(temp.path(), &config_path, &socket_path);
+    let fired =
+        |marker| await_log_lines(&socket_path, None, "*", marker, 1, Duration::from_secs(10));
+
+    std::fs::write(temp.path().join("other/out.txt"), "changed\n").unwrap();
+    fired("ALL-FIRED");
+
+    // The second save proves that `narrow` runs at all. Its first run would name the ignored file
+    // if the first save had reached it.
+    std::fs::write(temp.path().join("top.txt"), "changed\n").unwrap();
+    let lines = fired("NARROW-FIRED");
+
+    assert!(
+        lines
+            .iter()
+            .all(|l| l.content.contains("top.txt") && !l.content.contains("other/")),
+        "a group ran for a file it ignores: {lines:?}"
+    );
+}
+
 #[test]
 fn file_change_triggers_on_change_only_task() {
     let temp = TempDir::new().unwrap();

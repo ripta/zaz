@@ -127,6 +127,10 @@ automatically when a watcher fires:
 | `${zaz:root}` | Path of the directory containing the loaded config file. |
 | `${zaz:prefix}` | Deepest directory that is an ancestor of every changed file. |
 
+In a group's commands, the changed files are the ones that group's own
+`patterns` and `ignore` select. A file that only another group matches is left
+out, even when both were saved together.
+
 `${zaz:root}` errors at expansion time if the runtime context has not
 recorded a config root; in normal CLI use this is always set.
 
@@ -180,6 +184,8 @@ other relative path in the config. `go.mod` matches the `go.mod` beside
 glob is also tested against the file's absolute path, so an absolute pattern
 for a path under the config directory matches as well. zaz watches only the
 config directory, so a pattern for a file outside it never fires.
+A group's `ignore` narrows only its own `patterns`. Another group whose
+`patterns` match the file still runs.
 `working_dir` does not change what a pattern is relative to. `*` matches `/`, so `*.txt` matches a `.txt` file at
 any depth. Use `**/` to say so plainly.
 

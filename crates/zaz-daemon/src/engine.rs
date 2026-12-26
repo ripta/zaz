@@ -2325,6 +2325,19 @@ impl Engine {
         affected_groups
     }
 
+    /// The paths of a batch that the group's own patterns select.
+    fn files_for_group(&self, group_name: &str, events: &[FileEvent]) -> Vec<PathBuf> {
+        let Some(patterns) = self.group_patterns.get(group_name) else {
+            return Vec::new();
+        };
+
+        events
+            .iter()
+            .filter(|e| patterns.matches(&e.path))
+            .map(|e| e.path.clone())
+            .collect()
+    }
+
     /// Route one batch from the watcher.
     ///
     /// A batch with source paths asks the host for a partial evaluation. Groups whose environment
@@ -2391,8 +2404,6 @@ impl Engine {
         affected_groups: Vec<String>,
         chain: &mut StartChain,
     ) {
-        let changed_paths: Vec<PathBuf> = events.iter().map(|e| e.path.clone()).collect();
-
         self.state.last_change = Some(self.clock.now());
 
         if affected_groups.is_empty() {
@@ -2408,7 +2419,7 @@ impl Engine {
             .collect();
 
         tracing::info!(
-            files = changed_paths.len(),
+            files = events.len(),
             affected = ?targets,
             "processing file changes"
         );
@@ -2425,12 +2436,15 @@ impl Engine {
             .collect();
 
         for group_name in &waiting {
-            self.fold_change(group_name, &changed_paths);
+            let files = self.files_for_group(group_name, &events);
+            self.fold_change(group_name, &files);
         }
 
         for group_name in targets.iter().filter(|group| !waiting.contains(*group)) {
+            let files = self.files_for_group(group_name, &events);
+
             // A change that waited and has not been released yet joins this run.
-            let files = self.take_waiting_change(group_name, &changed_paths);
+            let files = self.take_waiting_change(group_name, &files);
             let trigger_ctx = self.file_change_context(files);
 
             if self.take_left_to_batch(group_name) {
@@ -3403,10 +3417,12 @@ impl Engine {
         // Process any completed tasks first
         self.process_task_completions().await;
 
-        // Create a combined pattern set for polling
-        let combined = self.combined_patterns()?;
+        // Each group's own set decides, so one group's `ignore` never hides a file from another.
+        let batch = self
+            .watcher
+            .poll(|path| self.group_patterns.values().any(|p| p.matches(path)));
 
-        if let Some(events) = self.watcher.poll(&combined) {
+        if let Some(events) = batch {
             self.route_changes(events).await?;
             Ok(true)
         } else {
@@ -4525,21 +4541,6 @@ impl Engine {
             self.state.status,
             self.state.env_refresh_error.clone(),
         )
-    }
-
-    /// Create a combined pattern set from all groups.
-    fn combined_patterns(&self) -> Result<PatternSet, DaemonError> {
-        let mut includes = Vec::new();
-        let mut ignores = Vec::new();
-
-        for group in &self.config.groups {
-            includes.extend(group.patterns.clone());
-            ignores.extend(group.ignore.clone());
-        }
-
-        let config_dir = self.config_path.parent().unwrap_or(Path::new("."));
-
-        PatternSet::new(&includes, &ignores, config_dir).map_err(DaemonError::Watch)
     }
 
     // =========================================================================
@@ -7061,6 +7062,76 @@ on_change_only = true
             lines[1].contains("b.txt") && lines[1].contains("c.txt") && !lines[1].contains("a.txt"),
             "the rerun expands with every save that queued it: {lines:?}"
         );
+    }
+
+    /// One batch hands each group only the files its own patterns select, whether the group runs at
+    /// once or waits for a dependency. Catches a group that is given the whole batch, where a task
+    /// such as `gofmt -w ${zaz:files}` would rewrite a file its group ignores.
+    #[tokio::test]
+    async fn test_each_group_expands_only_the_files_it_matches() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("zaz.toml");
+        let group = |name: &str, keys: &str| {
+            format!(
+                r#"[[group]]
+name = "{name}"
+patterns = ["*.txt"]
+{keys}
+
+[[group.task]]
+name = "t"
+command = "echo files=${{zaz:files}} >> '{out}'"
+on_change_only = true
+
+"#,
+                out = temp_dir.path().join(name).display()
+            )
+        };
+
+        std::fs::write(
+            &config_path,
+            [
+                group("all", ""),
+                group("narrow", r#"ignore = ["other/**"]"#),
+                group("waits", "ignore = [\"other/**\"]\ndepends_on = [\"all\"]"),
+            ]
+            .concat(),
+        )
+        .unwrap();
+
+        let mut engine = Engine::new(&config_path).unwrap();
+        engine.startup().await.unwrap();
+        engine.wait_for_tasks().await;
+
+        let save = |name: &str| FileEvent {
+            path: temp_dir.path().join(name),
+            kind: zaz_watch::FileEventKind::Modified,
+            source: None,
+        };
+
+        engine
+            .route_changes(vec![save("top.txt"), save("other/out.txt")])
+            .await
+            .unwrap();
+        engine.wait_for_tasks().await;
+
+        let ran = |name: &str| read_trace(&temp_dir.path().join(name));
+        let (all, narrow, waits) = (ran("all"), ran("narrow"), ran("waits"));
+        engine.shutdown().await.unwrap();
+
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert!(
+            all[0].contains("top.txt") && all[0].contains("other/out.txt"),
+            "{all:?}"
+        );
+
+        for lines in [narrow, waits] {
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].contains("top.txt") && !lines[0].contains("other/out.txt"),
+                "a group was given a file it ignores: {lines:?}"
+            );
+        }
     }
 
     #[tokio::test]
