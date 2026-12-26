@@ -17,6 +17,7 @@
 
 use nix::sys::signal::Signal;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::capture::leader_has_exited;
@@ -47,6 +48,20 @@ struct Tracked {
 
     /// The strongest signal a stop of this run alone has sent.
     stop: Option<Signal>,
+
+    /// Set when a stop of the whole registry reaches this run while its command is still going.
+    /// Shared with the run's handles, which outlive this entry.
+    stopped_by_registry: Arc<AtomicBool>,
+}
+
+impl Tracked {
+    /// Mark this run as stopped by the registry, unless its command had already ended on its own.
+    fn claim(&self) {
+        // A recorded leader is unreaped, so a failed check does not mean it is gone.
+        if !leader_has_exited(self.pgid).unwrap_or(false) {
+            self.stopped_by_registry.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 /// The stronger of two stops.
@@ -72,6 +87,7 @@ pub struct RunStop {
     state: Arc<Mutex<State>>,
     key: u64,
     pgid: u32,
+    stopped_by_registry: Arc<AtomicBool>,
 }
 
 /// Holds a place in the registry for a command that has not spawned yet. Released when dropped.
@@ -101,11 +117,17 @@ impl GroupRegistry {
         let mut state = lock(&self.state);
         state.last_key += 1;
         let key = state.last_key;
-        state.groups.insert(key, Tracked { pgid, stop: None });
+        let tracked = Tracked {
+            pgid,
+            stop: None,
+            stopped_by_registry: Arc::default(),
+        };
 
         if let Some(signal) = state.stop {
+            tracked.claim();
             let _ = SignalHandler::send_to_group(pgid as i32, signal);
         }
+        state.groups.insert(key, tracked);
 
         GroupGuard {
             state: Arc::clone(&self.state),
@@ -155,6 +177,7 @@ impl GroupRegistry {
         }
 
         for tracked in state.groups.values() {
+            tracked.claim();
             let _ = SignalHandler::send_to_group(tracked.pgid as i32, signal);
         }
     }
@@ -168,12 +191,14 @@ impl GroupGuard {
 
     /// A handle that stops this run alone. None once the group is no longer recorded.
     pub fn stopper(&self) -> Option<RunStop> {
-        let pgid = lock(&self.state).groups.get(&self.key)?.pgid;
+        let state = lock(&self.state);
+        let tracked = state.groups.get(&self.key)?;
 
         Some(RunStop {
             state: Arc::clone(&self.state),
             key: self.key,
-            pgid,
+            pgid: tracked.pgid,
+            stopped_by_registry: Arc::clone(&tracked.stopped_by_registry),
         })
     }
 
@@ -202,6 +227,12 @@ impl RunStop {
     /// The run's process group ID.
     pub fn pgid(&self) -> u32 {
         self.pgid
+    }
+
+    /// Whether [`GroupRegistry::terminate`] or [`GroupRegistry::kill`] reached this run before its
+    /// command ended. It stays readable after the run is over.
+    pub fn stopped_by_registry(&self) -> bool {
+        self.stopped_by_registry.load(Ordering::SeqCst)
     }
 
     /// Whether the run's command is still going: its group is recorded, its leader has not
@@ -307,6 +338,47 @@ mod tests {
         assert!(registry.is_empty());
 
         child.wait().unwrap();
+    }
+
+    /// A run that ended on its own must not read as stopped by zaz. Catches a claim made for a
+    /// leader that exited before the stop, and one missed for a run tracked after it.
+    #[test]
+    fn a_stop_of_the_registry_claims_only_the_runs_it_cut_short() {
+        let sleeper = || {
+            Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap()
+        };
+        let registry = GroupRegistry::new();
+
+        let mut running = sleeper();
+        let mut over = Command::new("true").process_group(0).spawn().unwrap();
+        while !leader_has_exited(over.id()).unwrap() {
+            std::thread::yield_now();
+        }
+
+        let running_guard = registry.track(running.id());
+        let over_guard = registry.track(over.id());
+        let running_stop = running_guard.stopper().unwrap();
+        let over_stop = over_guard.stopper().unwrap();
+        assert!(!running_stop.stopped_by_registry());
+
+        registry.terminate();
+
+        let mut late = sleeper();
+        let late_guard = registry.track(late.id());
+        let late_stop = late_guard.stopper().unwrap();
+        drop((running_guard, over_guard, late_guard));
+
+        assert!(running_stop.stopped_by_registry());
+        assert!(late_stop.stopped_by_registry());
+        assert!(!over_stop.stopped_by_registry());
+
+        for child in [&mut running, &mut over, &mut late] {
+            child.wait().unwrap();
+        }
     }
 
     /// Catches a waiter that sees an empty registry while a command is still on its way to spawn.

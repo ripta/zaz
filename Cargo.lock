@@ -3026,6 +3026,7 @@ dependencies = [
  "clap_complete",
  "clap_mangen",
  "portable-pty",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

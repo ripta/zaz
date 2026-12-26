@@ -23,6 +23,7 @@ use crate::engine::{answer_log_request, BusySnapshot, Engine};
 use crate::env_report::EnvReport;
 use crate::evaluate::{self, EvalCache, Prepared, Scope};
 use crate::log_store::SharedLogStore;
+use crate::records::Recorder;
 use crate::state::{DaemonState, DaemonStatus, LoadError};
 use crate::time::{system_clock, EpochMillis, SharedClock};
 use crate::DaemonError;
@@ -102,6 +103,9 @@ pub struct DaemonHost {
 
     /// Where the engine mirrors the record of the process groups it spawns.
     run_record: Option<PathBuf>,
+
+    /// Where the record of each run goes. The default keeps none.
+    recorder: Recorder,
 }
 
 impl DaemonHost {
@@ -145,6 +149,7 @@ impl DaemonHost {
             started_at: clock.now(),
             clock,
             run_record: None,
+            recorder: Recorder::default(),
         };
 
         Ok((host, outcomes_rx))
@@ -163,6 +168,12 @@ impl DaemonHost {
     /// at the next start says this run was killed, crashed, or left something behind.
     pub fn record_run_at(&mut self, path: PathBuf) {
         self.run_record = Some(path);
+    }
+
+    /// Keep a record of each run of the engines this host loads. The host writes out what is left
+    /// when it shuts down.
+    pub fn record_runs(&mut self, recorder: Recorder) {
+        self.recorder = recorder;
     }
 
     /// Start the first load. The first load is the first run, so a reload that arrives before it
@@ -345,6 +356,7 @@ impl DaemonHost {
         };
 
         self.wait_for_abandoned().await;
+        self.recorder.close().await;
 
         result
     }
@@ -467,7 +479,7 @@ impl DaemonHost {
             let _ = waiter.send(shutting_down_response());
         }
 
-        ApiResponse::shutting_down(engine_stop + ABANDONED_WAIT)
+        ApiResponse::shutting_down(engine_stop + ABANDONED_WAIT + self.recorder.flush_bound())
     }
 
     /// How long the engine in the slot may take to stop. Only an idle host may ask: an apply
@@ -658,6 +670,7 @@ impl DaemonHost {
         if let Some(path) = &self.run_record {
             engine.record_run_at(path.clone(), self.started_at);
         }
+        engine.set_recorder(self.recorder.clone());
 
         engine.mark_running();
         let snapshot = engine.busy_snapshot();
@@ -768,6 +781,7 @@ fn answer_unloaded(
 mod tests {
     use super::*;
     use crate::api::NumberedForm;
+    use crate::records::FLUSH_BOUND;
     use crate::state::ProcessStatus;
     use crate::time::testing::ManualClock;
     use std::time::Duration;
@@ -1520,6 +1534,31 @@ mod tests {
         );
 
         fixture.host.shutdown().await.unwrap();
+    }
+
+    /// Catches a budget that leaves no time for the records to be written, which would have `zaz
+    /// stop` give up on a daemon that is still flushing.
+    #[tokio::test]
+    async fn the_stop_budget_covers_the_flush_of_run_records() {
+        let mut budgets = Vec::new();
+        for records in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("zaz.toml"), CONFIG).unwrap();
+            std::fs::write(dir.path().join("slow.env"), "A=1\n").unwrap();
+            let path = dir.path().to_path_buf();
+            let mut fixture = Fixture::at(dir);
+            if records {
+                let recorder = Recorder::at(path.join("records.db"), &path.join("zaz.toml"));
+                fixture.host.record_runs(recorder);
+            }
+            fixture.host.begin_first_load();
+            fixture.next_outcome().await;
+
+            budgets.push(stop_budget(&fixture.request(ApiRequest::Shutdown).await));
+            fixture.host.shutdown().await.unwrap();
+        }
+
+        assert_eq!(budgets[1], budgets[0] + FLUSH_BOUND);
     }
 
     /// A shutdown while a service waits out its delay stops the engine at once and carries the

@@ -174,6 +174,34 @@ pub enum LogStorageError {
     Backlog { pending: usize, cause: String },
 }
 
+/// Why a run record store could not be opened, read, or written.
+#[derive(Debug, Error)]
+pub enum RecordsError {
+    #[error("cannot use {}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("run record store {}: {source}", path.display())]
+    Sqlite {
+        path: PathBuf,
+        #[source]
+        source: rusqlite::Error,
+    },
+
+    #[error("another zaz process holds the lock {}", path.display())]
+    Locked { path: PathBuf },
+
+    #[error(
+        "the run record store {} was written by a newer zaz (schema version {version}): \
+         delete it to record with this build",
+        path.display()
+    )]
+    Newer { path: PathBuf, version: i32 },
+}
+
 impl DaemonError {
     /// A stable code for the failure. A load failure reports the code of its first error.
     pub fn code(&self) -> &'static str {

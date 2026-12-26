@@ -14,11 +14,13 @@
 //! [`Engine::release_restarts`] does not await. It spawns tasks or queues a service action, so a
 //! tick cut short by a request loses nothing.
 
+use crate::records::Stopper;
 use zaz_config::TaskCommand;
 
 use super::starts::{checked_crash_pending, StartCause};
 use super::*;
 use crate::dependency::Activity;
+use crate::records::TriggerKind;
 
 /// What made a group fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -653,6 +655,8 @@ impl Engine {
 
         if !files.is_empty() {
             self.fold_change(group_name, files);
+            // The rerun had begun a run when it was queued.
+            self.cut_group_run(group_name, Stopper::FileChange);
         }
 
         true
@@ -867,6 +871,10 @@ impl Engine {
     /// `for_owed` names the dependency whose restart asked for it, when no change of the group's own
     /// did.
     fn queue_owed_action(&mut self, group_name: &str, for_owed: Option<String>) {
+        if self.group_has_services(group_name) {
+            self.await_group_run_if_none(group_name, TriggerKind::ServiceRestart);
+        }
+
         let Some(group) = self.groups.get(group_name) else {
             return;
         };

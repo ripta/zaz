@@ -1,0 +1,668 @@
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use rusqlite::Connection;
+use tempfile::TempDir;
+
+use super::retention::{self, used_bytes};
+use super::store::{lock_file, lock_path, Hold, Store, CURRENT_VERSION};
+use super::*;
+use crate::error::RecordsError;
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+struct Fixture {
+    dir: TempDir,
+    config: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let config = dir.path().join("zaz.toml");
+        std::fs::write(&config, "").unwrap();
+
+        Self { dir, config }
+    }
+
+    fn path(&self) -> PathBuf {
+        store_path(self.dir.path(), &self.config)
+    }
+
+    fn open(&self) -> Store {
+        Store::open(&self.path(), &self.config, &quick()).unwrap()
+    }
+
+    fn recorder(&self, limits: Limits) -> Recorder {
+        Recorder::open(self.path(), &self.config, WriterKind::Daemon, limits)
+    }
+
+    fn names(&self) -> Vec<String> {
+        names(&self.path())
+    }
+
+    fn raw(&self) -> Connection {
+        Connection::open(self.path()).unwrap()
+    }
+}
+
+/// Limits short enough that a test sees a retry and a give-up without waiting long.
+fn quick() -> Limits {
+    Limits {
+        backoff_min: Duration::from_millis(5),
+        backoff_max: Duration::from_millis(20),
+        lock_wait: Duration::from_millis(50),
+        busy_timeout: Duration::from_millis(20),
+        ..Limits::default()
+    }
+}
+
+fn run(group: &str, name: &str) -> Record {
+    Record {
+        kind: RecordKind::Task,
+        group: group.to_string(),
+        name: name.to_string(),
+        command: Some("make".to_string()),
+        started: EpochMillis::from_millis(1_000),
+        finished: EpochMillis::from_millis(3_000),
+        duration: Duration::from_millis(1_500),
+        end: RunEnd::Exited(0),
+        stopper: None,
+        trigger: None,
+        spawned: Vec::new(),
+    }
+}
+
+/// The names of the task records at `path`, oldest first.
+fn names(path: &Path) -> Vec<String> {
+    let mut records = read_records(path, &[RecordKind::Task]).unwrap_or_default();
+    records.reverse();
+    records.into_iter().map(|r| r.record.name).collect()
+}
+
+fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn trim(store: &Store, limits: &Limits) {
+    while retention::trim_step(&store.conn, limits).unwrap() {}
+}
+
+fn count(conn: &Connection, clause: &str) -> u64 {
+    conn.query_row(
+        &format!("SELECT COUNT(*) FROM records WHERE {clause}"),
+        (),
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// Catches a store whose name moves with the toolchain, which would orphan every history. The
+/// digest is `printf %s /nonexistent/zaz.toml | shasum -a 256`.
+#[test]
+fn the_store_is_named_by_the_sha256_of_the_config_path() {
+    assert_eq!(
+        store_path(Path::new("/state"), Path::new("/nonexistent/zaz.toml")),
+        Path::new("/state/zaz/records")
+            .join("1652248142d8d228ecedc28d75d04aaa227d7e0ecdcfffa6f0c43312efd13fbd.db")
+    );
+}
+
+#[test]
+fn records_survive_a_reopen_with_their_writer_and_version() {
+    let fixture = Fixture::new();
+    let mut full = run("g", "full");
+    full.kind = RecordKind::Group;
+    full.name = String::new();
+    full.command = None;
+    full.end = RunEnd::Cut;
+    full.stopper = Some(Stopper::FileChange);
+    full.trigger = Some(TriggerKind::Startup);
+    full.spawned = vec![SpawnedProcess {
+        kind: SpawnedKind::Service,
+        name: "web".to_string(),
+        command: "serve $PORT".to_string(),
+    }];
+
+    fixture
+        .open()
+        .insert([&run("g", "a"), &full].into_iter(), WriterKind::Daemon)
+        .unwrap();
+    fixture
+        .open()
+        .insert([&run("g", "b")].into_iter(), WriterKind::Task)
+        .unwrap();
+
+    let records = read_records(&fixture.path(), &[RecordKind::Task, RecordKind::Group]).unwrap();
+    let got: Vec<&Record> = records.iter().map(|r| &r.record).collect();
+    assert_eq!(got, [&run("g", "b"), &full, &run("g", "a")]);
+    assert!(records.windows(2).all(|pair| pair[0].id > pair[1].id));
+    assert_eq!(records[0].writer, WriterKind::Task);
+    assert_eq!(records[1].writer, WriterKind::Daemon);
+    assert_eq!(records[0].version, env!("CARGO_PKG_VERSION"));
+
+    let dir = fixture.path().parent().unwrap().to_path_buf();
+    let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
+}
+
+#[test]
+fn every_end_reads_back_as_it_was_written() {
+    let fixture = Fixture::new();
+    let ends = [
+        RunEnd::Exited(2),
+        RunEnd::Signaled(15),
+        RunEnd::NeverSpawned("no such shell".to_string()),
+        RunEnd::Unobserved("wait failed".to_string()),
+        RunEnd::Ready,
+        RunEnd::Failed,
+        RunEnd::Cut,
+    ];
+    let records: Vec<Record> = ends
+        .iter()
+        .map(|end| Record {
+            end: end.clone(),
+            ..run("g", "t")
+        })
+        .collect();
+    fixture
+        .open()
+        .insert(records.iter(), WriterKind::Daemon)
+        .unwrap();
+
+    let mut got = read_records(&fixture.path(), &[RecordKind::Task]).unwrap();
+    got.reverse();
+    let got: Vec<RunEnd> = got.into_iter().map(|r| r.record.end).collect();
+    assert_eq!(got, ends);
+}
+
+/// Catches an older zaz failing on what a newer one wrote, and a kind it does not know reaching a
+/// task's records.
+#[test]
+fn values_a_newer_build_wrote_read_as_unknown() {
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    fixture
+        .raw()
+        .execute_batch(
+            "ALTER TABLE records ADD COLUMN cpu_ms INTEGER;
+             INSERT INTO records (kind, group_name, name, end_kind, stop_reason, writer,
+                 trigger_kind, spawned, cpu_ms)
+             VALUES ('task', 'g', 'new', 'paused', 'quota', 'robot', 'timer',
+                 '[{\"kind\":\"hook\",\"name\":\"h\",\"command\":\"c\",\"extra\":1}]', 7);
+             INSERT INTO records (kind, group_name, name) VALUES ('probe', 'g', 'new');",
+        )
+        .unwrap();
+
+    // The older build also goes on writing to the store a newer one added a column to.
+    fixture
+        .open()
+        .insert([&run("g", "old")].into_iter(), WriterKind::Daemon)
+        .unwrap();
+
+    let records = read_records(&fixture.path(), &[RecordKind::Task]).unwrap();
+    assert_eq!(records.len(), 2);
+    let newer = &records[1];
+    assert_eq!(newer.record.end, RunEnd::Unknown);
+    assert_eq!(newer.record.stopper, Some(Stopper::Unknown));
+    assert_eq!(newer.record.trigger, Some(TriggerKind::Unknown));
+    assert_eq!(newer.record.spawned[0].kind, SpawnedKind::Unknown);
+    assert_eq!(newer.writer, WriterKind::Unknown);
+}
+
+#[test]
+fn a_raise_waits_for_every_holder_of_the_store_to_let_go() {
+    let fixture = Fixture::new();
+    let path = fixture.path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let holder = lock_file(&lock_path(&path), Hold::Shared, true, Duration::ZERO).unwrap();
+
+    let refused = Store::open(&path, &fixture.config, &quick());
+    assert!(matches!(refused, Err(RecordsError::Locked { .. })));
+    let version: i32 = fixture
+        .raw()
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 0);
+
+    drop(holder);
+    drop(fixture.open());
+    let version: i32 = fixture
+        .raw()
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, CURRENT_VERSION);
+}
+
+/// Catches an opener that waits for the raise lock behind the opener that raised the store, which
+/// keeps its own lock for as long as it lives, and gives up on a store that is already current.
+#[test]
+fn openers_that_raise_one_store_at_once_all_get_it() {
+    for _ in 0..10 {
+        let fixture = Fixture::new();
+        std::thread::scope(|scope| {
+            let openers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope
+                        .spawn(|| Store::open(&fixture.path(), &fixture.config, &Limits::default()))
+                })
+                .collect();
+            // Every store stays open until all of them are.
+            let stores: Vec<_> = openers
+                .into_iter()
+                .map(|opener| opener.join().unwrap())
+                .collect();
+            for store in stores {
+                store.unwrap();
+            }
+        });
+    }
+}
+
+/// Covers a failed open: it keeps no lock, it sweeps nothing, and the records wait for the open
+/// that succeeds.
+#[test]
+fn a_store_a_newer_build_raised_is_retried_without_holding_it() {
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    fixture
+        .raw()
+        .pragma_update(None, "user_version", CURRENT_VERSION + 1)
+        .unwrap();
+    let orphan = orphan_store(&fixture, "gone.toml", &[]);
+
+    let recorder = fixture.recorder(quick());
+    recorder.record(run("g", "a"));
+    eventually("the open to fail", || recorder.unavailable().is_some());
+    assert!(recorder.unavailable().unwrap().contains("newer zaz"));
+    eventually("the lock to be free between tries", || {
+        lock_file(
+            &lock_path(&fixture.path()),
+            Hold::Exclusive,
+            false,
+            Duration::ZERO,
+        )
+        .is_ok()
+    });
+    recorder.record(run("g", "b"));
+    assert_eq!(recorder.counts(), (2, 0));
+    assert!(orphan.exists());
+
+    fixture
+        .raw()
+        .pragma_update(None, "user_version", CURRENT_VERSION)
+        .unwrap();
+    eventually("the records to be written", || recorder.counts() == (0, 0));
+    assert_eq!(fixture.names(), ["a", "b"]);
+    assert_eq!(recorder.unavailable(), None);
+    eventually("the sweep", || !orphan.exists());
+}
+
+#[test]
+fn writes_that_fail_after_a_good_open_wait_and_keep_their_order() {
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    let saboteur = fixture.raw();
+    saboteur
+        .execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON records
+             BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END",
+        )
+        .unwrap();
+
+    let recorder = fixture.recorder(quick());
+    recorder.record(run("g", "a"));
+    recorder.record(run("g", "b"));
+    eventually("recording to be unavailable", || {
+        recorder.unavailable().is_some()
+    });
+    assert!(recorder.unavailable().unwrap().contains("disk is full"));
+    recorder.record(run("g", "c"));
+
+    saboteur.execute_batch("DROP TRIGGER full").unwrap();
+    eventually("the records to be written", || recorder.counts() == (0, 0));
+    assert_eq!(fixture.names(), ["a", "b", "c"]);
+    assert_eq!(recorder.unavailable(), None);
+}
+
+#[test]
+fn a_busy_store_is_written_once_it_is_free() {
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    let holder = fixture.raw();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let recorder = fixture.recorder(quick());
+    recorder.record(run("g", "a"));
+    eventually("recording to be unavailable", || {
+        recorder.unavailable().is_some()
+    });
+
+    holder.execute_batch("COMMIT").unwrap();
+    eventually("the record to be written", || recorder.counts() == (0, 0));
+    assert_eq!(fixture.names(), ["a"]);
+}
+
+#[test]
+fn a_read_only_state_directory_is_retried_until_it_can_be_written() {
+    let fixture = Fixture::new();
+    let locked = |mode| {
+        std::fs::set_permissions(fixture.dir.path(), std::fs::Permissions::from_mode(mode))
+            .unwrap();
+    };
+    locked(0o500);
+
+    let recorder = fixture.recorder(quick());
+    recorder.record(run("g", "a"));
+    eventually("the open to fail", || recorder.unavailable().is_some());
+
+    locked(0o700);
+    eventually("the record to be written", || recorder.counts() == (0, 0));
+    assert_eq!(fixture.names(), ["a"]);
+}
+
+#[test]
+fn a_store_deleted_while_open_is_made_again() {
+    let fixture = Fixture::new();
+    let recorder = fixture.recorder(quick());
+    recorder.record(run("g", "a"));
+    eventually("the first record", || recorder.counts() == (0, 0));
+
+    std::fs::remove_file(fixture.path()).unwrap();
+    recorder.record(run("g", "b"));
+    eventually("the second record", || recorder.counts() == (0, 0));
+    assert_eq!(fixture.names(), ["b"]);
+}
+
+#[test]
+fn only_what_overflows_the_backlog_is_dropped_and_counted() {
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    let holder = fixture.raw();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let recorder = fixture.recorder(Limits {
+        backlog_records: 2,
+        ..quick()
+    });
+    for name in ["a", "b", "c", "d"] {
+        recorder.record(run("g", name));
+    }
+    eventually("the overflow", || recorder.counts() == (2, 2));
+
+    holder.execute_batch("COMMIT").unwrap();
+    eventually("the records to be written", || recorder.counts() == (0, 2));
+    assert_eq!(fixture.names(), ["a", "b"]);
+}
+
+#[tokio::test]
+async fn closing_writes_what_is_waiting() {
+    let fixture = Fixture::new();
+    for _ in 0..3 {
+        orphan_store(&fixture, "gone.toml", &[]);
+    }
+    let recorder = fixture.recorder(Limits::default());
+    for name in ["a", "b"] {
+        recorder.record(run("g", name));
+    }
+
+    recorder.close().await;
+
+    assert_eq!(fixture.names(), ["a", "b"]);
+}
+
+/// The store never takes the record, so only the bound can end the wait.
+#[tokio::test]
+async fn closing_is_bounded_when_the_store_takes_nothing() {
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    let holder = fixture.raw();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let flush = Duration::from_millis(100);
+    let recorder = fixture.recorder(Limits { flush, ..quick() });
+    recorder.record(run("g", "a"));
+
+    let started = Instant::now();
+    recorder.close().await;
+
+    assert!(started.elapsed() >= flush);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(recorder.counts(), (1, 0));
+}
+
+#[test]
+fn the_count_bound_holds_per_kind_group_and_name_in_short_batches() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let limits = Limits {
+        records_per_process: 3,
+        delete_batch: 2,
+        ..Limits::default()
+    };
+    let mut group = run("g", "t");
+    group.kind = RecordKind::Group;
+    let records: Vec<Record> = vec![run("g", "t"); 8]
+        .into_iter()
+        .chain(vec![group; 2])
+        .chain(vec![run("other", "t"); 3])
+        .collect();
+    store.insert(records.iter(), WriterKind::Daemon).unwrap();
+    for _ in 0..5 {
+        store
+            .conn
+            .execute(
+                "INSERT INTO records (kind, group_name, name) VALUES ('probe', 'g', 't')",
+                (),
+            )
+            .unwrap();
+    }
+
+    let mut before = count(&store.conn, "1");
+    while retention::trim_step(&store.conn, &limits).unwrap() {
+        let after = count(&store.conn, "1");
+        assert!(before - after <= 2, "a batch deleted {}", before - after);
+        before = after;
+    }
+
+    assert_eq!(count(&store.conn, "kind = 'task' AND group_name = 'g'"), 3);
+    assert_eq!(count(&store.conn, "kind = 'group'"), 2);
+    assert_eq!(count(&store.conn, "group_name = 'other'"), 3);
+    assert_eq!(count(&store.conn, "kind = 'probe'"), 5);
+    let kept: i64 = store
+        .conn
+        .query_row(
+            "SELECT MIN(id) FROM records WHERE kind = 'task' AND group_name = 'g'",
+            (),
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 6, "the oldest go first");
+}
+
+/// Catches eviction by age alone, which would take a rarely run task's history first.
+#[test]
+fn the_size_cap_takes_from_the_process_with_the_most_bytes() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let long = |name: &str| Record {
+        command: Some("x".repeat(400)),
+        ..run("g", name)
+    };
+    let records: Vec<Record> = vec![long("rare"); 5]
+        .into_iter()
+        .chain(vec![long("busy"); 2_000])
+        .collect();
+    store.insert(records.iter(), WriterKind::Daemon).unwrap();
+    let limits = Limits {
+        max_bytes: 256 * 1024,
+        ..Limits::default()
+    };
+    assert!(used_bytes(&store.conn).unwrap() > limits.max_bytes);
+
+    trim(&store, &limits);
+
+    assert!(used_bytes(&store.conn).unwrap() <= limits.max_bytes);
+    assert_eq!(count(&store.conn, "name = 'rare'"), 5);
+    let busy = count(&store.conn, "name = 'busy'");
+    assert!(busy > 100, "evicted far past the cap, {busy} left");
+    let newest: i64 = store
+        .conn
+        .query_row("SELECT MAX(id) FROM records", (), |row| row.get(0))
+        .unwrap();
+    assert_eq!(newest, 2_005);
+}
+
+#[test]
+fn no_record_is_deleted_for_its_age() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let ancient = Record {
+        started: EpochMillis::from_millis(1),
+        finished: EpochMillis::from_millis(2),
+        ..run("g", "monthly")
+    };
+    store
+        .insert([&ancient].into_iter(), WriterKind::Daemon)
+        .unwrap();
+
+    trim(&store, &Limits::default());
+
+    assert_eq!(count(&store.conn, "1"), 1);
+}
+
+#[test]
+fn retention_runs_while_the_store_stays_open() {
+    let fixture = Fixture::new();
+    let recorder = fixture.recorder(Limits {
+        records_per_process: 2,
+        trim_every: Duration::from_millis(20),
+        ..quick()
+    });
+    recorder.record(run("g", "t"));
+    eventually("the first write", || recorder.counts() == (0, 0));
+
+    for _ in 0..5 {
+        recorder.record(run("g", "t"));
+    }
+
+    eventually("the trim", || {
+        recorder.counts() == (0, 0) && fixture.names().len() == 2
+    });
+}
+
+/// A store beside the fixture's own, for a config that does not exist.
+fn orphan_store(fixture: &Fixture, config: &str, finished: &[u64]) -> PathBuf {
+    let config = fixture.dir.path().join(config);
+    let path = store_path(fixture.dir.path(), &config);
+    let store = Store::open(&path, &config, &quick()).unwrap();
+    let records: Vec<Record> = finished
+        .iter()
+        .map(|at| Record {
+            finished: EpochMillis::from_millis(*at),
+            ..run("g", "t")
+        })
+        .collect();
+    store.insert(records.iter(), WriterKind::Daemon).unwrap();
+
+    path
+}
+
+#[test]
+fn a_sweep_deletes_a_store_only_when_its_config_is_gone_and_it_is_old() {
+    let fixture = Fixture::new();
+    let now = EpochMillis::from_millis(u64::try_from((400 * DAY).as_millis()).unwrap());
+    let at = |days: u32| u64::try_from((days * DAY).as_millis()).unwrap();
+    let sweep = |path: &Path| retention::sweep(path, now, 90 * DAY);
+
+    let old = orphan_store(&fixture, "old.toml", &[at(1), at(2)]);
+    let empty = orphan_store(&fixture, "empty.toml", &[]);
+    let recent = orphan_store(&fixture, "recent.toml", &[at(1), at(399)]);
+    let future = orphan_store(&fixture, "future.toml", &[at(500)]);
+    let held = orphan_store(&fixture, "held.toml", &[at(1)]);
+    let newer = orphan_store(&fixture, "newer.toml", &[at(1)]);
+    Connection::open(&newer)
+        .unwrap()
+        .pragma_update(None, "user_version", CURRENT_VERSION + 1)
+        .unwrap();
+    // A path under a file fails with ENOTDIR, which does not say that the config is gone.
+    let unsure = orphan_store(&fixture, "zaz.toml/under", &[at(1)]);
+    drop(fixture.open());
+    let garbage = old.with_file_name("garbage.db");
+    std::fs::write(
+        &garbage,
+        "not a database, and long enough to be read as one",
+    )
+    .unwrap();
+    std::fs::write(lock_path(&garbage), "").unwrap();
+    let holder = lock_file(&lock_path(&held), Hold::Shared, false, Duration::ZERO).unwrap();
+
+    let mut siblings = retention::siblings(&fixture.path());
+    siblings.sort();
+    assert_eq!(siblings.len(), 8, "a store's own is not its sibling");
+    for sibling in &siblings {
+        sweep(sibling);
+    }
+    drop(holder);
+
+    for path in [&old, &empty] {
+        assert!(!path.exists(), "{}", path.display());
+        assert!(!lock_path(path).exists());
+        for suffix in ["db-wal", "db-shm"] {
+            assert!(!path.with_extension(suffix).exists());
+        }
+    }
+    for path in [&recent, &future, &held, &newer, &unsure, &garbage] {
+        assert!(path.exists(), "{}", path.display());
+    }
+    assert!(fixture.path().exists());
+}
+
+/// Catches a sweep that waits on a sibling some other program holds, which would keep a queued
+/// record waiting past the exit flush.
+#[test]
+fn a_sweep_does_not_wait_on_a_database_another_program_holds() {
+    let fixture = Fixture::new();
+    let held = orphan_store(&fixture, "held.toml", &[1]);
+    let holder = Connection::open(&held).unwrap();
+    holder
+        .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT")
+        .unwrap();
+
+    let began = std::time::Instant::now();
+    retention::sweep(&held, EpochMillis::now(), Duration::ZERO);
+
+    assert!(held.exists());
+    assert!(
+        began.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        began.elapsed()
+    );
+}
+
+/// Catches a lock taken on a file a sweep removed, which would guard nothing.
+#[test]
+fn a_lock_on_a_removed_file_is_taken_again() {
+    let fixture = Fixture::new();
+    let path = fixture.dir.path().join("x.lock");
+    let holder = lock_file(&path, Hold::Exclusive, true, Duration::ZERO).unwrap();
+
+    std::thread::scope(|scope| {
+        let waiter =
+            scope.spawn(|| lock_file(&path, Hold::Shared, true, Duration::from_secs(10)).unwrap());
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::remove_file(&path).unwrap();
+        drop(holder);
+        let lock = waiter.join().unwrap();
+
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            lock.metadata().unwrap().ino(),
+            std::fs::metadata(&path).unwrap().ino()
+        );
+    });
+}

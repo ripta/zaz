@@ -1,0 +1,444 @@
+//! The SQLite store of one config's records, and the lock file that guards it.
+
+use std::fs::{DirBuilder, File, Metadata, OpenOptions};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use nix::errno::Errno;
+use nix::fcntl::{Flock, FlockArg};
+use rusqlite::{params, params_from_iter, Connection, OpenFlags};
+use sha2::{Digest, Sha256};
+
+use super::{Limits, Record, RecordKind, RunEnd, Stopper, StoredRecord, TriggerKind, WriterKind};
+use crate::error::RecordsError;
+use crate::sqlite;
+use crate::time::EpochMillis;
+
+/// Raised only by a change an older build must not write through. A nullable column that older
+/// builds can leave out is added by detection instead.
+pub(super) const CURRENT_VERSION: i32 = 1;
+
+const CONFIG_PATH_KEY: &str = "config_path";
+
+/// The store of the config at `config_path`, under the state directory `state_base`.
+///
+/// The name is a digest of the canonical path's bytes, so it does not change with the toolchain
+/// that built zaz.
+pub fn store_path(state_base: &Path, config_path: &Path) -> PathBuf {
+    let digest = Sha256::digest(canonical(config_path).as_os_str().as_bytes());
+    let name: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+
+    state_base
+        .join("zaz")
+        .join("records")
+        .join(format!("{name}.db"))
+}
+
+fn canonical(config_path: &Path) -> PathBuf {
+    config_path
+        .canonicalize()
+        .unwrap_or_else(|_| config_path.to_path_buf())
+}
+
+pub(super) fn lock_path(db: &Path) -> PathBuf {
+    db.with_extension("lock")
+}
+
+fn file_id(metadata: &Metadata) -> (u64, u64) {
+    (metadata.dev(), metadata.ino())
+}
+
+fn path_id(path: &Path) -> Option<(u64, u64)> {
+    std::fs::metadata(path).ok().map(|m| file_id(&m))
+}
+
+fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> RecordsError + '_ {
+    move |source| RecordsError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+pub(super) fn sql_error(path: &Path) -> impl FnOnce(rusqlite::Error) -> RecordsError + '_ {
+    move |source| RecordsError::Sqlite {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Hold {
+    Shared,
+    Exclusive,
+}
+
+/// How long to pause before the next try for a lock. The random part keeps two processes that
+/// want the same lock from trying in step.
+fn lock_pause(tries: u32) -> Duration {
+    let step = 2u64 << tries.min(5);
+    let mut random = [0u8; 1];
+    let jitter = match getrandom::fill(&mut random) {
+        Ok(()) => u64::from(random[0]),
+        Err(_) => u64::from(std::process::id()),
+    };
+
+    Duration::from_millis(step + jitter % step)
+}
+
+/// Take the lock on the file at `path`, waiting up to `wait`.
+///
+/// A sweep removes a lock file while holding it. A lock taken on the removed file guards nothing, so
+/// the file at `path` is compared with the locked one, and the lock is taken again when they differ.
+pub(super) fn lock_file(
+    path: &Path,
+    hold: Hold,
+    create: bool,
+    wait: Duration,
+) -> Result<Flock<File>, RecordsError> {
+    let deadline = Instant::now() + wait;
+    let mut tries = 0;
+
+    loop {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .map_err(io_error(path))?;
+        let arg = match hold {
+            Hold::Shared => FlockArg::LockSharedNonblock,
+            Hold::Exclusive => FlockArg::LockExclusiveNonblock,
+        };
+
+        match Flock::lock(file, arg) {
+            Ok(lock) => {
+                let locked = lock.metadata().map_err(io_error(path))?;
+                if path_id(path) == Some(file_id(&locked)) {
+                    return Ok(lock);
+                }
+            }
+            Err((_, Errno::EWOULDBLOCK)) => {}
+            Err((_, errno)) => return Err(io_error(path)(errno.into())),
+        }
+
+        if Instant::now() >= deadline {
+            return Err(RecordsError::Locked {
+                path: path.to_path_buf(),
+            });
+        }
+
+        std::thread::sleep(lock_pause(tries));
+        tries += 1;
+    }
+}
+
+fn open_db(path: &Path, flags: OpenFlags, limits: &Limits) -> Result<Connection, RecordsError> {
+    let conn = Connection::open_with_flags(path, flags).map_err(sql_error(path))?;
+    conn.busy_timeout(limits.busy_timeout)
+        .map_err(sql_error(path))?;
+    sqlite::switch_to_wal(&conn, limits.busy_timeout).map_err(sql_error(path))?;
+    conn.pragma_update(None, "synchronous", "NORMAL")
+        .map_err(sql_error(path))?;
+
+    Ok(conn)
+}
+
+fn check_version(path: &Path, conn: &Connection) -> Result<i32, RecordsError> {
+    let version = sqlite::read_user_version(conn).map_err(sql_error(path))?;
+    if version > CURRENT_VERSION {
+        return Err(RecordsError::Newer {
+            path: path.to_path_buf(),
+            version,
+        });
+    }
+
+    Ok(version)
+}
+
+/// Bring the store up to [`CURRENT_VERSION`].
+///
+/// Every holder of a store keeps its lock shared, so the exclusive lock means that no process is
+/// writing in the old format.
+fn raise(path: &Path, config_path: &Path, limits: &Limits) -> Result<(), RecordsError> {
+    let _lock = lock_file(&lock_path(path), Hold::Exclusive, true, limits.lock_wait)?;
+    let conn = open_db(path, OpenFlags::default(), limits)?;
+    let tx = sqlite::begin_immediate(&conn).map_err(sql_error(path))?;
+
+    if check_version(path, &tx)? < CURRENT_VERSION {
+        tx.execute_batch(
+            "CREATE TABLE records (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 kind TEXT NOT NULL,
+                 group_name TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 command TEXT,
+                 started_ms INTEGER,
+                 finished_ms INTEGER,
+                 duration_ms INTEGER,
+                 end_kind TEXT,
+                 exit_code INTEGER,
+                 signal INTEGER,
+                 end_text TEXT,
+                 stop_reason TEXT,
+                 writer TEXT,
+                 version TEXT,
+                 trigger_kind TEXT,
+                 spawned TEXT
+             );
+             CREATE INDEX records_process ON records (kind, group_name, name, id);
+             CREATE TABLE store (key TEXT PRIMARY KEY, value BLOB);",
+        )
+        .map_err(sql_error(path))?;
+        tx.execute(
+            "INSERT INTO store (key, value) VALUES (?1, ?2)",
+            params![
+                CONFIG_PATH_KEY,
+                canonical(config_path).into_os_string().into_vec()
+            ],
+        )
+        .map_err(sql_error(path))?;
+        tx.pragma_update(None, "user_version", CURRENT_VERSION)
+            .map_err(sql_error(path))?;
+    }
+
+    tx.commit().map_err(sql_error(path))
+}
+
+/// The config a store belongs to, when it says.
+pub(super) fn config_path_of(conn: &Connection) -> Option<PathBuf> {
+    conn.query_row(
+        "SELECT value FROM store WHERE key = ?1",
+        [CONFIG_PATH_KEY],
+        |row| row.get::<_, Vec<u8>>(0),
+    )
+    .ok()
+    .map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+}
+
+/// An open store. The lock is held for as long as the connection is, and the connection closes
+/// first.
+pub(super) struct Store {
+    pub(super) conn: Connection,
+    lock: Flock<File>,
+    pub(super) path: PathBuf,
+    db_id: Option<(u64, u64)>,
+}
+
+impl Store {
+    pub(super) fn open(
+        path: &Path,
+        config_path: &Path,
+        limits: &Limits,
+    ) -> Result<Self, RecordsError> {
+        if let Some(dir) = path.parent() {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(io_error(dir))?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(io_error(dir))?;
+        }
+
+        // A second pass opens what the raise left, or what another process raised while this one
+        // waited for the exclusive lock. That process keeps its own lock shared for as long as it
+        // has the store open, so the wait then runs out.
+        let mut refused = None;
+
+        for _ in 0..2 {
+            let lock = lock_file(&lock_path(path), Hold::Shared, true, limits.lock_wait)?;
+            let conn = open_db(path, OpenFlags::default(), limits)?;
+
+            if check_version(path, &conn)? == CURRENT_VERSION {
+                return Ok(Self {
+                    conn,
+                    lock,
+                    path: path.to_path_buf(),
+                    db_id: path_id(path),
+                });
+            }
+
+            if let Some(error) = refused.take() {
+                return Err(error);
+            }
+
+            // A lock cannot change from shared to exclusive without a gap, so nothing is kept
+            // across the change. The next pass rereads all of it.
+            drop(conn);
+            drop(lock);
+            match raise(path, config_path, limits) {
+                Ok(()) => {}
+                Err(e @ RecordsError::Locked { .. }) => refused = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+
+        Err(RecordsError::Locked {
+            path: lock_path(path),
+        })
+    }
+
+    /// Whether the files this store has open are still the ones at its paths. A user who deletes a
+    /// store would otherwise have every later record written to a file that is gone.
+    pub(super) fn still_current(&self) -> bool {
+        let locked = self.lock.metadata().ok().map(|m| file_id(&m));
+
+        path_id(&self.path) == self.db_id && path_id(&lock_path(&self.path)) == locked
+    }
+
+    /// Insert `records` in one transaction, in order.
+    pub(super) fn insert<'a>(
+        &self,
+        records: impl Iterator<Item = &'a Record>,
+        writer: WriterKind,
+    ) -> Result<(), RecordsError> {
+        let path = &self.path;
+        let tx = sqlite::begin_immediate(&self.conn).map_err(sql_error(path))?;
+
+        {
+            let mut insert = tx
+                .prepare_cached(
+                    "INSERT INTO records (kind, group_name, name, command, started_ms,
+                         finished_ms, duration_ms, end_kind, exit_code, signal, end_text,
+                         stop_reason, writer, version, trigger_kind, spawned)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                         ?16)",
+                )
+                .map_err(sql_error(path))?;
+
+            for record in records {
+                let (end_kind, exit_code, signal, end_text) = end_columns(&record.end);
+                let spawned = (!record.spawned.is_empty())
+                    .then(|| serde_json::to_string(&record.spawned).unwrap_or_default());
+
+                insert
+                    .execute(params![
+                        record.kind.as_str(),
+                        record.group,
+                        record.name,
+                        record.command,
+                        signed(record.started.as_millis()),
+                        signed(record.finished.as_millis()),
+                        signed(u64::try_from(record.duration.as_millis()).unwrap_or(u64::MAX)),
+                        end_kind,
+                        exit_code,
+                        signal,
+                        end_text,
+                        record.stopper.map(Stopper::as_str),
+                        writer.as_str(),
+                        env!("CARGO_PKG_VERSION"),
+                        record.trigger.map(TriggerKind::as_str),
+                        spawned,
+                    ])
+                    .map_err(sql_error(path))?;
+            }
+        }
+
+        tx.commit().map_err(sql_error(path))
+    }
+}
+
+fn signed(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+type EndColumns<'a> = (&'static str, Option<i32>, Option<i32>, Option<&'a str>);
+
+fn end_columns(end: &RunEnd) -> EndColumns<'_> {
+    match end {
+        RunEnd::Exited(code) => ("exit", Some(*code), None, None),
+        RunEnd::Signaled(signal) => ("signal", None, Some(*signal), None),
+        RunEnd::NeverSpawned(why) => ("never_spawned", None, None, Some(why)),
+        RunEnd::Unobserved(why) => ("unobserved", None, None, Some(why)),
+        RunEnd::Ready => ("ready", None, None, None),
+        RunEnd::Failed => ("failed", None, None, None),
+        RunEnd::Cut => ("cut", None, None, None),
+        RunEnd::Unknown => ("unknown", None, None, None),
+    }
+}
+
+fn parse_end(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunEnd> {
+    let kind: Option<String> = row.get("end_kind")?;
+    let exit_code: Option<i32> = row.get("exit_code")?;
+    let signal: Option<i32> = row.get("signal")?;
+    let text = || -> rusqlite::Result<String> {
+        Ok(row
+            .get::<_, Option<String>>("end_text")?
+            .unwrap_or_default())
+    };
+
+    Ok(match (kind.as_deref(), exit_code, signal) {
+        (Some("exit"), Some(code), _) => RunEnd::Exited(code),
+        (Some("signal"), _, Some(signal)) => RunEnd::Signaled(signal),
+        (Some("never_spawned"), _, _) => RunEnd::NeverSpawned(text()?),
+        (Some("unobserved"), _, _) => RunEnd::Unobserved(text()?),
+        (Some("ready"), _, _) => RunEnd::Ready,
+        (Some("failed"), _, _) => RunEnd::Failed,
+        (Some("cut"), _, _) => RunEnd::Cut,
+        _ => RunEnd::Unknown,
+    })
+}
+
+fn parse_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRecord> {
+    let unsigned = |column: &str| -> rusqlite::Result<u64> {
+        let value: Option<i64> = row.get(column)?;
+        Ok(value.and_then(|v| u64::try_from(v).ok()).unwrap_or(0))
+    };
+    let text = |column: &str| -> rusqlite::Result<Option<String>> { row.get(column) };
+    let spawned = text("spawned")?
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+
+    Ok(StoredRecord {
+        id: row.get("id")?,
+        record: Record {
+            kind: RecordKind::parse(&text("kind")?.unwrap_or_default()),
+            group: text("group_name")?.unwrap_or_default(),
+            name: text("name")?.unwrap_or_default(),
+            command: text("command")?,
+            started: EpochMillis::from_millis(unsigned("started_ms")?),
+            finished: EpochMillis::from_millis(unsigned("finished_ms")?),
+            duration: Duration::from_millis(unsigned("duration_ms")?),
+            end: parse_end(row)?,
+            stopper: text("stop_reason")?.map(|reason| Stopper::parse(&reason)),
+            trigger: text("trigger_kind")?.map(|kind| TriggerKind::parse(&kind)),
+            spawned,
+        },
+        writer: WriterKind::parse(&text("writer")?.unwrap_or_default()),
+        version: text("version")?.unwrap_or_default(),
+    })
+}
+
+/// The records of `kinds` in the store at `path`, newest first.
+pub fn read_records(path: &Path, kinds: &[RecordKind]) -> Result<Vec<StoredRecord>, RecordsError> {
+    let limits = Limits::default();
+    let _lock = lock_file(&lock_path(path), Hold::Shared, false, limits.lock_wait)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = open_db(path, flags, &limits)?;
+
+    if check_version(path, &conn)? < CURRENT_VERSION {
+        return Ok(Vec::new());
+    }
+
+    let wanted: Vec<&str> = kinds
+        .iter()
+        .filter(|kind| **kind != RecordKind::Unknown)
+        .map(|kind| kind.as_str())
+        .collect();
+    let marks = vec!["?"; wanted.len()].join(", ");
+    let mut select = conn
+        .prepare(&format!(
+            "SELECT * FROM records WHERE kind IN ({marks}) ORDER BY id DESC"
+        ))
+        .map_err(sql_error(path))?;
+    let rows = select
+        .query_map(params_from_iter(wanted), parse_row)
+        .map_err(sql_error(path))?;
+
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error(path))
+}
