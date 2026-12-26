@@ -29,8 +29,9 @@ pub(super) struct Hold {
     /// The owed restart restarts the groups behind this one too.
     pub(super) cascade: bool,
 
-    /// A task run that is in progress took the place of a restart this hold withheld. A spawn of
-    /// the service ends it.
+    /// A task run that is in progress took the place of a restart this hold withheld. It lasts
+    /// until that run ends or a newer plan of the group's own takes over. A spawn of the service
+    /// leaves it, since the run's pass restarts the service again.
     pub(super) replaced: bool,
 
     /// A passing run gave `save` back, and no plan has met it since. The next plan logs as if no
@@ -1122,10 +1123,15 @@ mod tests {
             assert_eq!(start.cause, super::super::starts::StartCause::Crash);
             assert_eq!(group_status(&engine, "a"), expected, "began={began}");
 
-            // The respawn gets a window of its own, and a timeout there fails the group.
+            // The run still has the held restart's place, so a timeout of the respawn fails nothing.
             until_respawned(&mut engine, "a", old).await;
             expire_service(&mut engine, "a").await;
-            until_group(&mut engine, "a", GroupStatus::Failed).await;
+            tick(&mut engine, 3).await;
+            assert_ne!(
+                group_status(&engine, "a"),
+                GroupStatus::Failed,
+                "began={began}"
+            );
 
             touch(&go);
             assert!(engine.wait_for_tasks().await);
@@ -1490,6 +1496,82 @@ mod tests {
             until_respawned(&mut engine, "c", booting).await;
             until_respawned(&mut engine, "d", behind).await;
             settle(&mut engine, &["a", "c", "d"]).await;
+
+            engine.shutdown().await.unwrap();
+        }
+    }
+
+    /// A direct restart or an exit respawns the service while the run that took a held restart's
+    /// place is still in progress. A timeout of that respawn skips no dependent, since the run's
+    /// pass restarts the service again. The run's failure fails the group. Catches a spawn that
+    /// ends the run's place, so the timeout fails the group under a build that is about to replace
+    /// the boot.
+    #[tokio::test]
+    async fn a_respawn_during_the_replacing_run_does_not_fail_the_group_on_a_timeout() {
+        for (during, passes) in [
+            (During::DirectRestart, true),
+            (During::Crash, true),
+            (During::DirectRestart, false),
+            (During::Crash, false),
+        ] {
+            let case = format!("{during:?} passes={passes}");
+            let dir = TempDir::new().unwrap();
+            let [gate, go, fail, trace] =
+                ["gate", "go", "fail", "trace"].map(|n| dir.path().join(n));
+            touch(&go);
+            touch(&gate);
+            let mut group = held_group("a", &[], &gate);
+            group.tasks = vec![TaskCommand::new("build", held_open(&trace, &go, &fail))];
+            let mut engine = create_test_engine(vec![group, service_group("d", &["a"])]);
+            spawned(&mut engine, &["a"]).await;
+            settle(&mut engine, &["a", "d"]).await;
+
+            remove(&gate);
+            engine.restart_process("a", "a").await.unwrap();
+            until_status(&mut engine, "a", ProcessStatus::Starting).await;
+
+            let old = pid(&engine, "a");
+            save(&mut engine, "x.a").await;
+            assert!(engine.wait_for_tasks().await, "{case}");
+            tick(&mut engine, 3).await;
+            assert_untouched(&engine, "a", old);
+
+            remove(&go);
+            save(&mut engine, "x.a").await;
+            until_running(&mut engine, "a:build").await;
+            assert!(engine.groups["a"].holds[0].replaced, "{case}");
+
+            match during {
+                During::DirectRestart => {
+                    touch(&gate);
+                    until_status(&mut engine, "a", ProcessStatus::Running).await;
+                    remove(&gate);
+                    engine.restart_process("a", "a").await.unwrap();
+                }
+                During::Crash => kill(old),
+            }
+            let booting = until_respawned(&mut engine, "a", old).await;
+
+            expire_service(&mut engine, "a").await;
+            tick(&mut engine, 3).await;
+            assert!(engine.running_tasks.contains("a:build"), "{case}");
+            assert_ne!(group_status(&engine, "a"), GroupStatus::Failed, "{case}");
+            assert_ne!(group_status(&engine, "d"), GroupStatus::Skipped, "{case}");
+
+            if !passes {
+                touch(&fail);
+            }
+            touch(&go);
+            assert_eq!(engine.wait_for_tasks().await, passes, "{case}");
+
+            if passes {
+                until_respawned(&mut engine, "a", booting).await;
+                touch(&gate);
+                settle(&mut engine, &["a", "d"]).await;
+            } else {
+                until_group(&mut engine, "a", GroupStatus::Failed).await;
+                assert_untouched(&engine, "a", booting);
+            }
 
             engine.shutdown().await.unwrap();
         }
