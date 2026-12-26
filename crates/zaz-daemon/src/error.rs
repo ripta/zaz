@@ -8,9 +8,27 @@ use thiserror::Error;
 /// Errors that can occur in the daemon.
 #[derive(Debug, Error)]
 pub enum DaemonError {
-    /// Failed to bind to socket.
+    /// The daemon could not set up its socket or the lock beside it.
     #[error("failed to bind to socket: {0}")]
-    Bind(#[from] std::io::Error),
+    Bind(#[source] std::io::Error),
+
+    /// A client could not reach the daemon's socket.
+    #[error("failed to connect to {}: {source}", socket.display())]
+    Connect {
+        socket: PathBuf,
+        source: std::io::Error,
+    },
+
+    /// Reading or writing an open connection failed, on either end of it.
+    #[error("socket connection failed: {0}")]
+    Connection(#[source] std::io::Error),
+
+    /// A directory zaz keeps its files in could not be made or looked at.
+    #[error("failed to use the directory {}: {source}", dir.display())]
+    Directory {
+        dir: PathBuf,
+        source: std::io::Error,
+    },
 
     /// zaz will not use the `/tmp` fallback. The advice is part of the message, since some
     /// clients pass the message on and drop any hint.

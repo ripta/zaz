@@ -186,9 +186,9 @@ pub fn discover_config(explicit: Option<&Path>, cwd: &Path) -> Result<(PathBuf, 
 async fn open_client(socket_path: &Path) -> Result<Client, McpError> {
     match Client::connect(socket_path).await {
         Ok(client) => Ok(client),
-        Err(zaz_daemon::DaemonError::Bind(io_err))
+        Err(zaz_daemon::DaemonError::Connect { source, .. })
             if matches!(
-                io_err.kind(),
+                source.kind(),
                 ErrorKind::NotFound | ErrorKind::ConnectionRefused
             ) =>
         {
@@ -220,6 +220,19 @@ mod tests {
             }
             other => panic!("expected DaemonNotRunning, got: {:?}", other),
         }
+    }
+
+    /// A socket file whose daemon is gone refuses the connect. That is no daemon, however the
+    /// connect error is worded.
+    #[tokio::test]
+    async fn fetch_status_returns_daemon_not_running_for_a_dead_socket() {
+        let tmp = TempDir::new().unwrap();
+        let socket = missing_socket(tmp.path());
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+
+        let err = fetch_status(&socket).await.unwrap_err();
+
+        assert!(matches!(err, McpError::DaemonNotRunning { .. }), "{err:?}");
     }
 
     #[tokio::test]

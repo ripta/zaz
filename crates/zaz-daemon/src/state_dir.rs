@@ -282,17 +282,22 @@ fn secure_private_dir(dir: &Path, uid: u32, create: bool) -> Result<(), DaemonEr
         _ => refuse(RefusalReason::Unchecked(e)),
     };
 
+    let unusable = |source| DaemonError::Directory {
+        dir: dir.to_path_buf(),
+        source,
+    };
+
     if create {
         match DirBuilder::new().mode(0o700).create(dir) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(unusable(e)),
         }
     }
 
     // A missing directory is an error for a caller that does not create it. Passing it would
     // let another user create the directory, and a socket in it, before the caller connects.
-    let found = std::fs::symlink_metadata(dir)?;
+    let found = std::fs::symlink_metadata(dir).map_err(unusable)?;
     if found.uid() != uid {
         return Err(refuse(RefusalReason::OtherOwner));
     }
@@ -418,7 +423,10 @@ mod tests {
         let error = secure_private_dir(&dir, own_uid(), false).unwrap_err();
 
         assert!(
-            matches!(&error, DaemonError::Bind(e) if e.kind() == io::ErrorKind::NotFound),
+            matches!(
+                &error,
+                DaemonError::Directory { source, .. } if source.kind() == io::ErrorKind::NotFound
+            ),
             "{error:?}"
         );
         assert!(!dir.exists());
@@ -491,6 +499,20 @@ mod tests {
         secure_fallback(temp.path(), true).unwrap();
 
         assert_eq!(mode_of(temp.path()), 0o755);
+    }
+
+    /// Catches a directory that cannot be made reading as a socket that cannot be bound.
+    #[test]
+    fn a_fallback_that_cannot_be_made_is_named() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path().join("missing/zaz-u");
+
+        let message = secure_private_dir(&dir, own_uid(), true)
+            .unwrap_err()
+            .to_string();
+
+        let expected = format!("failed to use the directory {}: ", dir.display());
+        assert!(message.starts_with(&expected), "{message}");
     }
 
     fn guarding(dir: PathBuf) -> Fallback {

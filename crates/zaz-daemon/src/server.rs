@@ -235,20 +235,21 @@ impl Server {
         crate::state_dir::secure_fallback(path, true)?;
 
         if path.exists() {
-            std::fs::remove_file(path)?;
+            std::fs::remove_file(path).map_err(DaemonError::Bind)?;
         }
 
         // Ensure parent directory exists
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            std::fs::create_dir_all(parent).map_err(DaemonError::Bind)?;
         }
 
         // The socket file starts with the mode the umask gives it. A socket that does not listen
         // refuses every connect, so nobody gets in before the mode is narrowed.
-        let socket = UnixSocket::new_stream()?;
-        socket.bind(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        let listener = socket.listen(LISTEN_BACKLOG)?;
+        let socket = UnixSocket::new_stream().map_err(DaemonError::Bind)?;
+        socket.bind(path).map_err(DaemonError::Bind)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(DaemonError::Bind)?;
+        let listener = socket.listen(LISTEN_BACKLOG).map_err(DaemonError::Bind)?;
 
         tracing::info!(path = %path.display(), "API server listening");
         Ok(Self {
@@ -343,7 +344,12 @@ async fn handle_connection(
     let mut reader = BufReader::new(reader);
     let mut line = String::new();
 
-    while reader.read_line(&mut line).await? > 0 {
+    while reader
+        .read_line(&mut line)
+        .await
+        .map_err(DaemonError::Connection)?
+        > 0
+    {
         let mut is_shutdown = false;
         let response = match serde_json::from_str::<ApiRequest>(&line) {
             Ok(request) => {
@@ -382,7 +388,7 @@ async fn handle_connection(
             // shutdown request is still honored when the client has gone away.
             let _ = shutdown_tx.send(()).await;
         }
-        write_result?;
+        write_result.map_err(DaemonError::Connection)?;
 
         line.clear();
     }
@@ -400,9 +406,20 @@ impl Client {
     /// Connect to the daemon at the given socket path.
     pub async fn connect(path: impl AsRef<Path>) -> Result<Self, DaemonError> {
         // A socket in the shared fallback is trusted only when the directory is this user's.
-        crate::state_dir::secure_fallback(path.as_ref(), false)?;
+        let unreached = |source| DaemonError::Connect {
+            socket: path.as_ref().to_path_buf(),
+            source,
+        };
 
-        let stream = UnixStream::connect(path.as_ref()).await?;
+        crate::state_dir::secure_fallback(path.as_ref(), false).map_err(|e| match e {
+            // A missing fallback is a socket that cannot be reached, as any missing directory is.
+            DaemonError::Directory { source, .. } => unreached(source),
+            other => other,
+        })?;
+
+        let stream = UnixStream::connect(path.as_ref())
+            .await
+            .map_err(unreached)?;
         let (reader, writer) = stream.into_split();
         Ok(Self {
             reader: BufReader::new(reader),
@@ -413,11 +430,20 @@ impl Client {
     /// Send a request and receive a response.
     pub async fn request(&mut self, request: &ApiRequest) -> Result<ApiResponse, DaemonError> {
         let request_json = serde_json::to_string(request)?;
-        self.writer.write_all(request_json.as_bytes()).await?;
-        self.writer.write_all(b"\n").await?;
+        self.writer
+            .write_all(request_json.as_bytes())
+            .await
+            .map_err(DaemonError::Connection)?;
+        self.writer
+            .write_all(b"\n")
+            .await
+            .map_err(DaemonError::Connection)?;
 
         let mut line = String::new();
-        self.reader.read_line(&mut line).await?;
+        self.reader
+            .read_line(&mut line)
+            .await
+            .map_err(DaemonError::Connection)?;
 
         let response: ApiResponse = serde_json::from_str(&line)?;
         Ok(response)
@@ -429,6 +455,34 @@ mod tests {
     use super::*;
     use crate::ApiRequest;
     use tempfile::TempDir;
+
+    /// Catches a client failure worded as the daemon's own failure to bind.
+    #[tokio::test]
+    async fn a_client_failure_says_it_is_the_connection_that_failed() {
+        let temp = TempDir::new().unwrap();
+        let socket = temp.path().join("x.sock");
+
+        let Err(error) = Client::connect(&socket).await else {
+            panic!("nothing listens there");
+        };
+        let message = error.to_string();
+        let expected = format!("failed to connect to {}: ", socket.display());
+        assert!(message.starts_with(&expected), "{message}");
+
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let mut client = Client::connect(&socket).await.unwrap();
+        drop(listener.accept().unwrap());
+
+        let message = client
+            .request(&ApiRequest::Status)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.starts_with("socket connection failed: "),
+            "{message}"
+        );
+    }
 
     #[tokio::test]
     #[ignore = "requires Unix socket permissions"]

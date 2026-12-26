@@ -283,6 +283,23 @@ fn a_launch_refused_while_it_waits_for_the_first_reply_exits_1() {
     }
 }
 
+/// The log directory is made before anything connects, so its failure is the launch's error.
+#[test]
+fn a_fallback_that_cannot_be_made_is_not_worded_as_a_bind() {
+    let fixture = Fixture::new();
+
+    let output = fixture
+        .command(&["start"])
+        .env("ZAZ_TEST_TMP_DIR", fixture.path("missing"))
+        .output()
+        .expect("run zaz");
+    let stderr = stderr_string(&output);
+
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("failed to use the directory"), "{stderr}");
+    assert!(!stderr.contains("bind"), "{stderr}");
+}
+
 /// Two configs under one workspace socket outside the fallback. With no `HOME`, the members'
 /// sockets are in it.
 struct Workspace {
