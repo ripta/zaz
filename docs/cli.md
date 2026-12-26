@@ -28,7 +28,7 @@ The subcommands fall into three exit-policy categories:
 - **Idempotent-mutating** — `start`, `stop`. Ensure a postcondition; `0`
   even when the daemon is already in the desired state.
 
-The categories are spelled out in `src/main.rs` above the `Commands` enum.
+The categories are spelled out in `src/cli.rs` above the `Commands` enum.
 
 ## Generated surfaces
 
@@ -658,7 +658,8 @@ A process that is owed a restart ends its line with `restart owed:` and what the
 
 A restart is owed when [`restart_hold`](configuration.md#holding-a-restart-during-a-boot) holds it,
 or when it waits for a [dependency](configuration.md#dependency-order). Services carry the clause.
-In a group without services, each startup task carries it. The clause stays until the respawn, or
+In a group without services, each startup task carries it. So does an `on_change_only` task that is
+owed a [rerun](configuration.md#restarting-a-running-task). The clause stays until the respawn, or
 until the run of a group without services begins. It also goes when a task run takes the place of a
 save's restart. A dependency's restart stays marked through a respawn while that dependency is
 restarting or has failed.
@@ -750,6 +751,12 @@ A restart by name skips
 [`restart_hold`](configuration.md#which-restarts-skip-the-hold) for the group
 it names, and `zaz restart` with no group names every group. The restart of a
 group behind a named group can still be held.
+
+A running task in the named group, or in any group when none is named, is stopped and rerun. It gets
+SIGTERM, and SIGKILL two seconds later if anything remains. That includes a running `on_change_only`
+task, while an idle one still does not run. The task's log reads `stopped for a restart`. A file
+change, by contrast, queues a rerun behind the run. See
+[Restarting a running task](configuration.md#restarting-a-running-task).
 
 Exits `1` when no daemon is running on the resolved socket, when the named
 group does not exist, or when the daemon API returns an error.

@@ -219,6 +219,9 @@ the TUI shows previously cleared lines again. The cutoff is a line number, so
 a cleared view stays cleared when the daemon drops old lines or a burst
 restarts the view, and it shows every line that arrives after the clear.
 
+`r` and `R` stop each running task that they cover, and rerun it. See
+[Restarting a running task](configuration.md#restarting-a-running-task).
+
 ### Search and filter
 
 Filter and search both accept Rust regular expressions over rendered log

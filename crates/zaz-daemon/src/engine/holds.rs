@@ -310,6 +310,9 @@ impl Engine {
 
     /// Close the account of a group's task runs, once none is left.
     ///
+    /// A rerun that a restart owes keeps the account open. A run the restart stopped neither passed
+    /// nor failed.
+    ///
     /// No run has the place of a held restart any more. After a failure the services keep the code
     /// they have, and a restart that a dependency caused is still owed.
     ///
@@ -318,7 +321,12 @@ impl Engine {
     /// which can fail at any time before the signal. A save's restart does not wait for it, so it
     /// needs a record of its own.
     pub(super) fn end_runs(&mut self, group_name: &str) {
-        if self.has_unfinished_tasks(group_name) {
+        let owes_rerun = self
+            .groups
+            .get(group_name)
+            .is_some_and(|group| !group.restart.reruns.is_empty());
+
+        if owes_rerun || self.has_unfinished_tasks(group_name) {
             return;
         }
 
@@ -383,7 +391,9 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::super::restarts::tests::*;
-    use super::super::tests::{create_test_engine, group_status, pump_until, test_config};
+    use super::super::tests::{
+        create_test_engine, group_status, pump_until, read_trace, test_config,
+    };
     use super::super::*;
     use std::path::Path;
     use tempfile::TempDir;
@@ -2367,8 +2377,9 @@ mod tests {
         AfterAFailedRun,
     }
 
-    /// A manual restart of the group during a file change's run is immediate, even when that run
-    /// fails and a queued rerun follows. Catches a later run that forgets the request.
+    /// A manual restart of the group during a file change's run is immediate. So is one that finds
+    /// the run already failed, with the rerun still to come. Catches a later run that forgets the
+    /// request.
     #[tokio::test]
     async fn a_manual_group_restart_during_a_run_is_immediate() {
         for case in [ByName::DuringARun, ByName::AfterAFailedRun] {
@@ -2392,6 +2403,19 @@ mod tests {
             remove(&go);
             save(&mut engine, "x.a").await;
             until_running(&mut engine, "a:build").await;
+            let started = pump_until(&mut engine, |_| read_trace(&trace).len() == 2).await;
+            assert!(started, "{case:?}");
+
+            // The run ends, and nothing drains it before the restart.
+            if case == ByName::AfterAFailedRun {
+                touch(&go);
+                let over = tokio::time::timeout(Duration::from_secs(5), async {
+                    while !engine.task_groups.is_empty() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                });
+                over.await.expect("the failed run never ended");
+            }
             engine.restart_group("a").await.unwrap();
 
             assert_untouched(&engine, "a", old);

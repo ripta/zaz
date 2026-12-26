@@ -234,11 +234,15 @@ reaches a group that `zaz restart` with no group skipped while its services
 still run. A group that was skipped at startup stays skipped.
 
 A restarted group runs its startup tasks and then restarts its services. It
-does not run its `on_change_only` tasks. A group whose services have started
-and whose last task run failed is different. Its services respawn on what is on
-disk, no task reruns, and the group still reads `Failed`. Any other group
-reruns its startup tasks, even after a failed run. A group whose own task run
-fails restarts nothing behind it.
+does not run an idle `on_change_only` task. It does run one that is owed a
+rerun, as [Restarting a running task](#restarting-a-running-task) describes. A
+group that restarts because a dependency did is different when its services
+have started and its last task run failed. Its services respawn on what is on
+disk, no task reruns, and the group still reads `Failed`. A rerun that a manual
+restart owes the group changes that. The startup tasks then run beside it, and
+the services restart if they all pass. Any other group reruns its startup
+tasks, even after a failed run. A group whose own task run fails restarts
+nothing behind it.
 
 Old services keep running during the wait. The log says what the restart waits
 for. Each service of the waiting group logs a line such as
@@ -286,7 +290,9 @@ groups behind it, and saves to them. So does a service with a `ready_check`
 that keeps crashing before its restart has passed the check. A
 [`restart_hold`](#holding-a-restart-during-a-boot) in a dependency adds to that
 wait. A hung task is stopped at its [`run_timeout`](#time-limits). The stop
-fails its group, and the rules above for a failed dependency then apply.
+fails its group, and the rules above for a failed dependency then apply. A
+[manual restart](#restarting-a-running-task) of its group stops it sooner, and
+reruns it.
 
 ## Tasks (`[[group.task]]`)
 
@@ -296,7 +302,7 @@ Tasks run to completion. Each task lives inside a group.
 |-------|------|---------|-------|
 | `name` | string | derived | Display name. Derived from `command` when unset; see below. Unique among the group's tasks and services. |
 | `command` | string | required | Shell command to run; non-empty. |
-| `on_change_only` | bool | `false` | When `true`, the task does not run on initial startup, only on file changes. |
+| `on_change_only` | bool | `false` | When `true`, the task does not run on initial startup or on a group restart. A file change runs it, and so does a restart of the task itself. A [manual restart](#restarting-a-running-task) that stops a running one reruns it. |
 | `run_timeout` | string or duration | inherits | Time limit of a run. Takes `"auto"` or a duration. Unset takes the `[settings]` value. See [Time limits](#time-limits). |
 | `silence` | enum | `none` | Which output streams to hide from displays. Hidden lines stay in the log store, and the API returns them. `zaz task` prints them if the task fails. See [`Silence`](#silence). |
 | `working_dir` | string | inherits | Overrides the group's `working_dir` for this task. A relative path resolves against the config directory. |
@@ -384,9 +390,14 @@ failed: stopped after passing its run_timeout of 15m
 A limit that came from `"auto"` reads
 `failed: stopped after passing its run_timeout of 4h ("auto")`.
 
+A [manual restart](#restarting-a-running-task) that reaches the run during the
+stop is the exception. The run is still `Failed`, but the group waits for the
+restart's rerun instead of failing.
+
 A file change never cuts a run short. It queues one rerun, which starts when
-the run ends or is stopped at its limit. Run time counts only while the machine
-is awake.
+the run ends or is stopped at its limit. A
+[manual restart](#restarting-a-running-task) does stop a run. Run time counts
+only while the machine is awake.
 
 [`zaz task`](cli.md#zaz-task) applies the same limits.
 
@@ -411,6 +422,9 @@ exceptions. A rerun that a save had already queued still starts. A group
 rebuilt while [a file change to it was waiting](#lifecycle-hooks) runs that
 change, `on_change_only` tasks included.
 
+A [manual restart](#restarting-a-running-task) that reaches the run during its
+stop reruns it, whether or not it is an `on_change_only` task.
+
 A run whose task the reload removes or renames keeps the limit it started with.
 
 #### Use `run_timeout`, not a `timeout` wrapper
@@ -421,6 +435,47 @@ That happens to one in a pipe. Under some shells, such as macOS `/bin/sh`, it
 also happens to one after `&&` or `;`. zaz's stop then misses the command, at a
 limit and at shutdown. The run is recorded as ended while the command keeps
 going, and a rerun can start beside it.
+
+### Restarting a running task
+
+A manual restart stops each task run it covers, and reruns that task. A file
+change stops nothing. It queues one rerun behind the run.
+
+| Restart | Task runs it stops |
+|---------|--------------------|
+| `zaz restart <group>`, `zaz_restart_group`, or `r` on the group in the TUI's Full style | Every run in that group. |
+| `zaz restart`, `zaz_restart_all`, or `R` | Every run. |
+| `zaz_restart_process`, or `r` on the task in the TUI | That task's run. |
+
+That includes a running `on_change_only` task. An idle one still does not run
+on a restart of its group or of every group. The groups behind a restarted
+group restart through [`depends_on`](#dependency-order), and no task run in
+them is stopped. A restart of one service stops no task run. A group restart or
+a restart of every group also stops a run whose task a reload removed, and
+nothing reruns it.
+
+zaz stops the run as it does [at its limit](#when-a-run-passes-its-limit). It
+sends SIGTERM to the task's process group, and SIGKILL two seconds later to
+whatever remains. The task's log reads `stopped for a restart`, in place of the
+line that says how the process ended.
+
+The stopped run leaves no result, even if the command then exits `0`, and it
+sends no notification. Once the stopped run ends, and until the rerun starts,
+the task reads `Pending`, with the stopped run's finish time and no exit code or
+duration. The group does not settle on the stopped run. It settles when the rerun completes, and its
+services start or restart after that. The rerun's `${zaz:files}` names the
+files of the stopped run, and of any rerun that was queued behind it.
+
+`zaz restart` with no group, `zaz_restart_all`, and `R` stop every run at once.
+A group with a `depends_on` then waits for its dependencies, and reruns its
+stopped tasks when it is released. When the group is skipped instead, such a
+task stays `Pending` until it runs again. A reload that keeps the task keeps
+its rerun.
+
+A run that zaz is already stopping for its limit keeps that result. It reads
+`Failed` and sends its failure notification, and it gets no second signal. A
+run that had just ended keeps its result too. In both cases the group does not
+settle until the rerun completes.
 
 ## Services (`[[group.service]]`)
 
@@ -812,7 +867,8 @@ ask for by name.
 | One service | none | `zaz_restart_process` | `r` on the service |
 
 The CLI has no command for one service. A group restart runs the group's startup
-tasks first. The service restarts once they pass, without a hold.
+tasks first, with any [rerun it owes](#restarting-a-running-task). The service
+restarts once they pass, without a hold.
 
 These are held: a restart from a file change, a restart that a dependency
 caused, and the service restart that follows a restart of one task. Restarting a
