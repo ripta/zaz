@@ -175,6 +175,10 @@ fn mcp_without_autostart_surfaces_daemon_not_running() {
         serialized.contains(&socket_str),
         "expected socket path in response, got: {serialized}"
     );
+    assert!(
+        serialized.contains("start it with `zaz` or `zaz start`"),
+        "expected how to start a daemon in response, got: {serialized}"
+    );
 
     await_child_exit(child, "zaz mcp (no --autostart)");
 }

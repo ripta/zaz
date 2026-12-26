@@ -16,9 +16,10 @@ zaz mcp --config ./zaz.toml      # explicit config override (derives the socket)
 ```
 
 The daemon must already be running, or `--autostart` must be passed; otherwise
-tool calls return an actionable error telling the user to start one. The
-global `--debug`, `--log-file`, `--socket`, and `--config` flags work the same
-way as on every other `zaz` subcommand.
+tool calls return an actionable error telling the user to start one. It names the
+socket, and says to run `zaz` or `zaz start` with any `--socket` or `--config`
+that `zaz mcp` was given. The global `--debug`, `--log-file`, `--socket`, and
+`--config` flags work the same way as on every other `zaz` subcommand.
 
 The MCP server uses stdout as its JSON-RPC channel, so logs are always
 written to stderr or to `--log-file`. Never redirect stdout when invoking
