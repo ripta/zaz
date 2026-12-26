@@ -396,7 +396,7 @@ mod tests {
     use zaz_process::{CancelHandle, SignalHandler};
 
     use crate::engine::restarts::tests::save;
-    use crate::engine::tests::{pump_until, reload_from_disk, stubborn_engine, KillOnDrop};
+    use crate::engine::tests::{guarded_engine, pump_until, reload_from_disk, KillOnDrop};
     use crate::state::{ProcessState, ProcessStatus};
 
     /// A config of one group, rewritten for each reload, in a directory its tasks write to.
@@ -447,7 +447,7 @@ mod tests {
         }
 
         async fn start(&self, warn_after: Duration) -> KillOnDrop {
-            let mut engine = stubborn_engine(&self.config_path());
+            let mut engine = guarded_engine(&self.config_path());
             engine.set_warn_after(warn_after);
             engine.startup().await.unwrap();
 

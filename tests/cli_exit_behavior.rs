@@ -1345,33 +1345,54 @@ fn a_passing_silenced_task_prints_nothing() {
 
 /// Two groups hold a task named alike, and each prints only its own lines under its own header.
 /// Catches buffers keyed by the task's name alone.
+///
+/// The daemon's own log lines land between the headers, and one of them quotes the command of a
+/// task as it starts. The held order puts the line for `second` after the header of `first` every
+/// time, so the check has to read the tasks' output lines alone.
 #[test]
 fn two_failing_tasks_of_one_name_in_two_groups_print_their_own_lines() {
-    let temp = TempDir::new().unwrap();
-    let config = write_silenced_config(
-        &temp,
-        &[
-            ("first", "build", "echo from-first; exit 1"),
-            ("second", "build", "echo from-second; exit 1"),
-        ],
-    );
-    let mut run = spawn_task_run_config(&temp, "memory", &config);
+    for held in [false, true] {
+        let temp = TempDir::new().unwrap();
+        let config = write_silenced_config(
+            &temp,
+            &[
+                ("first", "build", "echo from-first; exit 1"),
+                ("second", "build", "echo from-second; exit 1"),
+                (
+                    "gate",
+                    "wait",
+                    "until grep -q '^.build. from-first' task.out; do sleep 0.02; done",
+                ),
+            ],
+        );
+        if held {
+            let text = std::fs::read_to_string(&config).unwrap();
+            let name = "name = \"second\"\n";
+            assert!(text.contains(name));
+            std::fs::write(
+                &config,
+                text.replace(name, &format!("{name}depends_on = [\"gate\"]\n")),
+            )
+            .unwrap();
+        }
+        let mut run = spawn_task_run_config(&temp, "memory", &config);
 
-    let (code, output) = finish_task_run(&mut run, "two groups");
+        let (code, output) = finish_task_run(&mut run, "two groups");
 
-    assert_eq!(code, Some(1), "{output}");
-    let blocks: Vec<&str> = output.split("--- task ").skip(1).collect();
-    assert_eq!(blocks.len(), 2, "{output}");
-    for (group, own, other) in [
-        ("first", "from-first", "from-second"),
-        ("second", "from-second", "from-first"),
-    ] {
-        let block = blocks
-            .iter()
-            .find(|b| b.contains(&format!("in group '{group}'")))
-            .unwrap_or_else(|| panic!("no block for {group}: {output}"));
-        assert!(block.contains(own), "{group}: {output}");
-        assert!(!block.contains(other), "{group}: {output}");
+        assert_eq!(code, Some(1), "held={held}: {output}");
+        let blocks: Vec<&str> = output.split("--- task ").skip(1).collect();
+        assert_eq!(blocks.len(), 2, "held={held}: {output}");
+        for (group, own) in [
+            ("first", "[build] from-first"),
+            ("second", "[build] from-second"),
+        ] {
+            let block = blocks
+                .iter()
+                .find(|b| b.contains(&format!("in group '{group}'")))
+                .unwrap_or_else(|| panic!("held={held}: no block for {group}: {output}"));
+            let printed: Vec<&str> = block.lines().filter(|l| l.starts_with("[build]")).collect();
+            assert_eq!(printed, [own], "held={held}: {group}: {output}");
+        }
     }
 }
 

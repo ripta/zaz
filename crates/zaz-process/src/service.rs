@@ -1391,6 +1391,7 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::tests::KillGroup;
     use std::path::Path;
 
     fn service_with_cleanup(command: &str, cleanup: Option<&str>) -> ServiceCommand {
@@ -1404,6 +1405,8 @@ mod tests {
     /// A `Service` leaves its child running when dropped. A test that ends with a
     /// SIGTERM-ignoring service still up, by design or by a failed assertion, would
     /// otherwise leave that shell looping after the test run is over.
+    ///
+    /// Hooks and readiness probes run in process groups of their own, so each is killed too.
     struct KillOnDrop(Service);
 
     impl std::ops::Deref for KillOnDrop {
@@ -1423,6 +1426,9 @@ mod tests {
     impl Drop for KillOnDrop {
         fn drop(&mut self) {
             self.0.force_kill();
+            self.0.kill_running_hook(ExpiredDeadline::Stop);
+            self.0.kill_running_probe();
+            self.0.kill_cleanup();
         }
     }
 
@@ -1535,10 +1541,10 @@ mod tests {
     /// alone. Catches a kill that signals a group id the system may have handed to something else.
     #[tokio::test]
     async fn test_kill_cleanup_ends_a_running_hook_and_ignores_a_finished_one() {
-        let mut service = Service::new(
+        let mut service = KillOnDrop(Service::new(
             service_with_cleanup("sleep 30", Some("sleep 30")),
             Executor::new(Some("/bin/sh".to_string())),
-        );
+        ));
 
         let (tx, _rx) = mpsc::unbounded_channel();
         let run = service.begin_cleanup("sleep 30").unwrap();
@@ -1820,6 +1826,8 @@ mod tests {
         let mut service = stubborn_service(None);
 
         let hook = service.begin_hook("sleep 30").unwrap();
+        // Dropping the driver marks the hook finished, so the service's guard would skip it.
+        let _group = KillGroup(hook.run.pgid().expect("a started hook has a group"));
         assert!(service.has_running_hook());
 
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -1882,6 +1890,32 @@ mod tests {
         }
 
         panic!("service group {pgid} outlived the test that started it");
+    }
+
+    /// The same guard ends a hook or a probe that the test left running. Each has a process group
+    /// of its own, so killing the service does not reach it.
+    #[tokio::test]
+    async fn test_a_hook_or_probe_still_running_when_its_test_ends_is_killed() {
+        let mut hooked = stubborn_service(None);
+        let hook = hooked.begin_hook("sleep 30").unwrap();
+        let hook_group = hook.run.pgid().expect("a started hook has a group");
+
+        let mut probed = ready_service(Some("sleep 30"), None, None);
+        probed.arm_readiness();
+        let probe = probed.begin_ready_probe("sleep 30").unwrap();
+        let probe_group = probe.run.pgid().expect("a started probe has a group");
+
+        let _groups = [KillGroup(hook_group), KillGroup(probe_group)];
+        drop(hooked);
+        drop(probed);
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let limit = Duration::from_secs(2);
+        let hook_ended = tokio::time::timeout(limit, hook.stream(tx)).await.is_ok();
+        let probe_ended = tokio::time::timeout(limit, probe.run()).await.is_ok();
+
+        assert!(hook_ended, "the hook outlived the test that started it");
+        assert!(probe_ended, "the probe outlived the test that started it");
     }
 
     #[tokio::test]
@@ -2304,7 +2338,11 @@ mod tests {
         let mut service = ready_service(Some("sleep 30"), Some(1), None);
         service.arm_readiness();
 
-        let _running = service.begin_ready_probe("sleep 30").unwrap();
+        let running = service.begin_ready_probe("sleep 30").unwrap();
+
+        // The run drops before the service, which marks the probe finished, so the service's
+        // guard would skip it.
+        let _group = KillGroup(running.run.pgid().expect("a started probe has a group"));
 
         assert_eq!(
             service.poll_readiness(Instant::now() + Duration::from_secs(1)),

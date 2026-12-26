@@ -179,7 +179,7 @@ mod tests {
         expire, gated, pid, remove, save, service_group, settle, tick, touch,
     };
     use super::super::tests::{
-        create_test_engine, group_status, guarded, pump_until, read_trace, test_config, KillOnDrop,
+        create_test_engine, group_status, pump_until, read_trace, test_config, KillOnDrop,
     };
     use super::super::*;
 
@@ -277,7 +277,7 @@ mod tests {
     }
 
     async fn started_engine(groups: Vec<Group>) -> KillOnDrop {
-        let mut engine = guarded(create_test_engine(groups));
+        let mut engine = create_test_engine(groups);
         engine.startup().await.unwrap();
         engine
     }
@@ -1129,7 +1129,7 @@ mod tests {
     #[tokio::test]
     async fn a_restart_finds_a_failed_expansion_already_on_its_way() {
         let b = group_with("b", &[], vec![TaskCommand::new("build", "echo ${later}")]);
-        let mut engine = guarded(create_test_engine(vec![b, service_group("d", &["b"])]));
+        let mut engine = create_test_engine(vec![b, service_group("d", &["b"])]);
         engine.startup().await.unwrap();
 
         engine
@@ -1158,7 +1158,7 @@ mod tests {
         let probes = Probes::new();
         let mut task = TaskCommand::new("build", "true");
         task.working_dir = Some(probes.dir.path().join("missing").display().to_string());
-        let mut engine = guarded(create_test_engine(vec![group_with("b", &[], vec![task])]));
+        let mut engine = create_test_engine(vec![group_with("b", &[], vec![task])]);
 
         // Neither call yields, so the first run's worker has not run when the second arrives.
         engine.restart_process("b", "build").await.unwrap();

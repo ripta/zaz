@@ -668,7 +668,9 @@ restarting or has failed.
 |------|-----------------------|
 | `waits until the service is ready` | The hold to end. Under a duration it adds `, for at most 5s`. |
 | `waits for 'db'` | A dependency to be `Ready`. Several names are joined with `and`. |
-| `waits for 'db', which failed` | A failed or skipped dependency to recover. |
+| `waits for 'db', which failed` | A failed dependency to recover. |
+| `waits for 'api', which was skipped because 'db' failed` | A skipped dependency to be `Ready`. The group to fix is `db`. |
+| `waits for 'api', which was skipped` | A skipped dependency to be `Ready`. No group behind it is failed now, so restart `api`. |
 | `waits for the group's task run` | A task of the group that is running or queued. |
 | `waits for the run to start` | The run of a group without services, which has not begun yet. |
 | `waits for the old process to exit` | The process that was told to stop. |
