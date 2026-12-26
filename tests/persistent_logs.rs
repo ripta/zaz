@@ -16,10 +16,10 @@ use serde_json::{json, Value};
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-use support::{await_log_lines, get_logs, zaz_bin, StartedDaemon};
+use support::{await_log_lines, get_logs, zaz_command, StartedDaemon};
 use tempfile::TempDir;
 use zaz_mcp::LogsReport;
 
@@ -186,7 +186,7 @@ fn restart_daemon(guard: StartedDaemon, xdg: &XdgDirs, new_config_body: &str) ->
 }
 
 fn spawn_mcp(socket: &Path, cwd: &Path, xdg: &XdgDirs) -> Child {
-    Command::new(zaz_bin())
+    zaz_command()
         .args([
             OsStr::new("--socket"),
             socket.as_os_str(),
@@ -634,7 +634,7 @@ impl StateRun {
         );
 
         let log_file = std::fs::File::create(&log_path).expect("create daemon log");
-        let mut command = Command::new(zaz_bin());
+        let mut command = zaz_command();
         command
             .arg("--config")
             .arg(&config)

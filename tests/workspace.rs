@@ -20,7 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use support::{
     assert_subscribe_requests_are_rejected, await_log_lines, get_logs_by_number_response,
-    get_logs_response, zaz_bin,
+    get_logs_response, zaz_command,
 };
 use tempfile::TempDir;
 use zaz_daemon::{socket_path_for_config, ApiResponse, NumberedForm};
@@ -80,7 +80,7 @@ impl Workspace {
     /// Run `zaz` with `dir` as the working directory, so socket resolution walks
     /// up from a member directory rather than the workspace root.
     fn run_in(&self, dir: &Path, args: &[&OsStr]) -> Output {
-        Command::new(zaz_bin())
+        zaz_command()
             .args(args)
             .current_dir(dir)
             .env("HOME", &self.home)
@@ -207,7 +207,7 @@ impl Drop for Workspace {
         sockets.extend(self.sockets.borrow().iter().cloned());
 
         for socket in sockets {
-            let _ = Command::new(zaz_bin())
+            let _ = zaz_command()
                 .arg("--socket")
                 .arg(&socket)
                 .arg("stop")
@@ -1297,7 +1297,7 @@ fn workspace_adopted_member_that_loses_its_token_recovers_after_a_rename_and_rel
     let adopted_sock = ws.member_socket(&adopted);
 
     // A daemon the user started, with a config that does not parse. The supervisor adopts it.
-    let mut daemon = Command::new(zaz_bin())
+    let mut daemon = zaz_command()
         .arg("-c")
         .arg(&adopted)
         .arg("--socket")
@@ -1366,7 +1366,7 @@ fn workspace_start_waits_on_a_slow_member_and_follows_the_start_rule() {
     let pipe = slow.parent().unwrap().join("slow.env");
     make_fifo(&pipe);
 
-    let mut start = Command::new(zaz_bin());
+    let mut start = zaz_command();
     for member in [&fast, &slow] {
         start.arg("-c").arg(member);
     }

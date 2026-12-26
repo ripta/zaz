@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-use support::{run_zaz, stderr_string, stdout_string, wait_for_socket_gone, zaz_bin};
+use support::{run_zaz, stderr_string, stdout_string, wait_for_socket_gone, zaz_command};
 use tempfile::TempDir;
 
 const CONFIG: &str = r#"
@@ -82,7 +82,7 @@ impl Project {
 
     /// `zaz` with this project's config, socket, and log file, ready for a subcommand.
     fn zaz(&self, subcommand: &[&str]) -> Command {
-        let mut cmd = Command::new(zaz_bin());
+        let mut cmd = zaz_command();
         cmd.arg("--config")
             .arg(self.config())
             .arg("--socket")
@@ -647,7 +647,7 @@ fn start_keeps_its_output_log_out_of_the_working_directory() {
     .unwrap();
 
     let zaz = |subcommand: &str| {
-        Command::new(zaz_bin())
+        zaz_command()
             .arg(subcommand)
             .current_dir(&project)
             .env("HOME", temp.path())

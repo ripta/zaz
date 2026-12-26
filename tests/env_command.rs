@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-use support::{run_zaz_with_envs, stderr_string, zaz_bin};
+use support::{run_zaz_with_envs, stderr_string, zaz_command};
 use tempfile::TempDir;
 
 struct Project {
@@ -58,7 +58,7 @@ impl Project {
     }
 
     fn spawn_task(&self) -> Child {
-        Command::new(zaz_bin())
+        zaz_command()
             .arg("task")
             .current_dir(self.path())
             .env("PATH", self.search_path())
@@ -479,7 +479,7 @@ fn assert_shutdown_kills_the_command(stub_body: impl Fn(&Path) -> String) {
     let log = project.path().join("zaz.log");
 
     let zaz = |sub: &str| {
-        let mut cmd = Command::new(zaz_bin());
+        let mut cmd = zaz_command();
         cmd.arg("--config")
             .arg(project.path().join("zaz.toml"))
             .arg("--socket")

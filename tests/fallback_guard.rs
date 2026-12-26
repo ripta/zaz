@@ -11,7 +11,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use support::{own_uid, reap_daemons, run_bounded, stderr_string, stdout_string, zaz_bin};
+use support::{own_uid, reap_daemons, run_bounded, stderr_string, stdout_string, zaz_command};
 use tempfile::TempDir;
 
 const REFUSED: &str = "can be written by other users";
@@ -57,7 +57,7 @@ impl Fixture {
 
     /// A `zaz` command in the project, with no `HOME` unless the caller sets one.
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(zaz_bin());
+        let mut command = zaz_command();
         command
             .args(args)
             .current_dir(self.path("p"))

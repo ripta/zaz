@@ -10,9 +10,9 @@ mod support;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
-use support::zaz_bin;
+use support::zaz_command;
 use tempfile::TempDir;
 
 const INITIALIZE_REQUEST: &str = concat!(
@@ -34,7 +34,7 @@ const TOOLS_CALL_STATUS_REQUEST: &str = concat!(
 );
 
 fn spawn_mcp(args: &[&str], cwd: &Path) -> Child {
-    Command::new(zaz_bin())
+    zaz_command()
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::piped())
@@ -82,7 +82,7 @@ fn await_child_exit(mut child: Child, label: &str) {
 }
 
 fn shutdown_daemon(socket_path: &Path) {
-    let _ = Command::new(zaz_bin())
+    let _ = zaz_command()
         .args(["--socket"])
         .arg(socket_path)
         .arg("stop")

@@ -19,6 +19,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+use tempfile::TempDir;
 use zaz_daemon::{
     is_unknown_request_error, ApiRequest, ApiResponse, DaemonLock, LockHolder, LogLine,
     NumberedForm, NumberedLine,
@@ -26,6 +27,33 @@ use zaz_daemon::{
 
 pub fn zaz_bin() -> &'static str {
     env!("CARGO_BIN_EXE_zaz")
+}
+
+/// A command that runs the `zaz` binary with the calling test's own state directory.
+///
+/// Every test spawns zaz through this, so none writes into the state directory of whoever runs the
+/// suite. A test that sets or removes `XDG_STATE_HOME` afterwards wins over it.
+pub fn zaz_command() -> Command {
+    let mut command = Command::new(zaz_bin());
+    command.env("XDG_STATE_HOME", test_state_home());
+    command
+}
+
+/// The state directory of the calling test, which is removed when the test ends. It sits under
+/// Cargo's directory for test files, which no daemon of a test watches.
+///
+/// It belongs to the calling thread. The harness gives each test a thread of its own and waits for
+/// that thread to end. A test that spawns zaz from a second thread gets a second directory, which
+/// goes when that thread ends.
+pub fn test_state_home() -> PathBuf {
+    thread_local! {
+        static STATE: TempDir = tempfile::Builder::new()
+            .prefix("state-")
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .expect("make a state directory");
+    }
+
+    STATE.with(|dir| dir.path().to_path_buf())
 }
 
 pub fn run_zaz(current_dir: &Path, args: &[&str]) -> Output {
@@ -40,7 +68,7 @@ where
     K: AsRef<OsStr>,
     V: AsRef<OsStr>,
 {
-    let mut cmd = Command::new(zaz_bin());
+    let mut cmd = zaz_command();
     cmd.args(args).current_dir(current_dir);
     for (key, value) in envs {
         cmd.env(key, value);

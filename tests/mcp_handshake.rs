@@ -2,9 +2,9 @@ mod support;
 
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
-use support::zaz_bin;
+use support::zaz_command;
 
 const INITIALIZE_REQUEST: &str = concat!(
     r#"{"jsonrpc":"2.0","id":1,"method":"initialize","#,
@@ -25,7 +25,7 @@ const TOOLS_LIST_REQUEST: &str = concat!(
 
 #[test]
 fn mcp_initialize_handshake_completes() {
-    let mut child = Command::new(zaz_bin())
+    let mut child = zaz_command()
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -86,7 +86,7 @@ fn mcp_initialize_handshake_completes() {
 
 #[test]
 fn mcp_tools_list_advertises_all_tools() {
-    let mut child = Command::new(zaz_bin())
+    let mut child = zaz_command()
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
