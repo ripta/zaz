@@ -9515,9 +9515,15 @@ stop_timeout = "{timeout}"
 
     /// An engine built from groups is guarded too, with no step for a test to forget. Catches a
     /// failed test leaving its services behind because it never reached its `shutdown`.
+    ///
+    /// The service has no PTY, so that tokio reaps it once the engine is gone. Nothing reaps a
+    /// dropped PTY child, and Linux reports the group of an unreaped one as alive.
     #[tokio::test]
     async fn test_an_engine_built_from_groups_kills_its_services_when_dropped() {
-        let mut engine = create_test_engine(vec![test_service_group("s", "sleep 30")]);
+        let mut group = test_service_group("s", "sleep 30");
+        group.services[0].no_pty = true;
+
+        let mut engine = create_test_engine(vec![group]);
         engine.startup().await.unwrap();
 
         let started = pump_until(&mut engine, |e| {
