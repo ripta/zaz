@@ -1013,7 +1013,7 @@ client configuration snippets. Socket and config resolution match the
 
 `--autostart` spawns a background daemon at MCP startup if one is not
 already running. Without this flag, MCP tools that require a running daemon
-return an `McpError::DaemonRefused` to the client when the daemon is absent.
+return an error that says the daemon is not running.
 
 <!-- BEGIN: zaz mcp -->
 **Flags**
