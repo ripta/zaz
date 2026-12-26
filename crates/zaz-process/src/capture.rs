@@ -20,7 +20,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::SignalHandler;
+use crate::{shell, SignalHandler};
 
 /// How long a group has to exit after SIGTERM before it is sent SIGKILL.
 pub const TERMINATE_GRACE: Duration = Duration::from_secs(2);
@@ -167,25 +167,18 @@ pub fn capture(spec: &CaptureSpec<'_>, cancel: &CancelHandle) -> Result<Captured
     let started = Instant::now();
     let deadline = started + spec.timeout;
 
-    let mut command = Command::new(spec.shell);
-    command
-        .arg("-c")
-        .arg(spec.command)
-        .current_dir(spec.working_dir)
-        .env_clear()
-        .envs(spec.env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    // SAFETY: the closure runs in the forked child before exec and calls only `setpgid`, which is
-    // async-signal-safe. It allocates nothing and takes no locks.
-    unsafe {
-        command.pre_exec(|| {
-            nix::unistd::setpgid(nix::unistd::Pid::from_raw(0), nix::unistd::Pid::from_raw(0))
-                .map_err(io::Error::other)
-        });
-    }
+    let configure = |command: &mut Command| {
+        command
+            .arg("-c")
+            .arg(spec.command)
+            .current_dir(spec.working_dir)
+            .env_clear()
+            .envs(spec.env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+    };
 
     let mut running = {
         let mut state = cancel.lock();
@@ -194,7 +187,7 @@ pub fn capture(spec: &CaptureSpec<'_>, cancel: &CancelHandle) -> Result<Captured
             return Err(CaptureError::Cancelled);
         }
 
-        let child = command.spawn().map_err(CaptureError::Spawn)?;
+        let child = shell::spawn(spec.shell, spec.env, configure).map_err(CaptureError::Spawn)?;
         state.pgid = Some(child.id() as i32);
 
         Running::new(child, Arc::clone(&cancel.state))

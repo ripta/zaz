@@ -159,17 +159,16 @@ impl Executor {
 
     /// Spawn a command with its output on pipes.
     fn spawn_piped(&self, command: &str) -> Result<ManagedChild, ProcessError> {
-        let mut cmd = std::process::Command::new(&self.shell);
-        cmd.arg("-c").arg(command);
+        let child = ManagedChild::spawn_piped(&self.shell, &self.env, |cmd| {
+            cmd.arg("-c").arg(command);
 
-        if let Some(dir) = &self.working_dir {
-            cmd.current_dir(dir);
-        }
+            if let Some(dir) = &self.working_dir {
+                cmd.current_dir(dir);
+            }
 
-        cmd.env_clear();
-        cmd.envs(&self.env);
-
-        let child = ManagedChild::spawn_piped(cmd)?;
+            cmd.env_clear();
+            cmd.envs(&self.env);
+        })?;
 
         self.note_spawn(child.id(), command);
 

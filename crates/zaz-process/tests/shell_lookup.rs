@@ -161,6 +161,23 @@ async fn a_shell_that_is_a_script_without_an_interpreter_line_still_runs() {
     }
 }
 
+/// Catches a lookup that passes over the file and reports the name as not found.
+#[tokio::test]
+async fn a_name_found_only_as_a_file_that_cannot_be_run_is_refused() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("myshell"), "echo no\n").unwrap();
+
+    let said = run(
+        "myshell",
+        dir.path(),
+        &dir.path().display().to_string(),
+        "true",
+    )
+    .await;
+
+    assert_eq!(said, Err(ErrorKind::PermissionDenied));
+}
+
 #[tokio::test]
 async fn a_name_found_nowhere_is_not_found() {
     let dir = TempDir::new().unwrap();

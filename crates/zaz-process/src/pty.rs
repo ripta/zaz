@@ -111,18 +111,26 @@ impl ManagedChild {
         })
     }
 
-    /// Spawn `command` with its output on pipes, no stdin, and a process group of its own.
+    /// Spawn `shell`, as `configure` sets it up, with its output on pipes, no stdin, and a process
+    /// group of its own.
     ///
     /// It has to run inside a tokio runtime, which drives the pipes.
-    pub(crate) fn spawn_piped(mut command: std::process::Command) -> Result<Self, ProcessError> {
+    pub(crate) fn spawn_piped(
+        shell: &str,
+        env: &HashMap<OsString, OsString>,
+        configure: impl Fn(&mut std::process::Command),
+    ) -> Result<Self, ProcessError> {
         use std::os::unix::process::CommandExt;
 
-        command
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = shell::spawn(&mut command).map_err(ProcessError::Spawn)?;
+        let mut child = shell::spawn(shell, env, |command| {
+            configure(command);
+            command
+                .process_group(0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+        })
+        .map_err(ProcessError::Spawn)?;
 
         let pid = child.id();
         let leader = Leader::new(pid);
