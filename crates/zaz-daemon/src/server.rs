@@ -484,19 +484,31 @@ mod tests {
     /// Catches a bind that accepts clients before the socket is closed to other users. The watcher
     /// connects before it reads the mode, and the mode only ever narrows. So a loose mode after a
     /// connect proves the connect came first. A miss proves nothing, hence the many rounds.
+    ///
+    /// Each round has a socket path of its own. On a shared path, the watcher could connect to one
+    /// server and then read the mode of the next one's socket, which nobody has connected to.
     #[tokio::test]
     async fn no_client_connects_before_the_socket_is_closed_to_others() {
         let temp = TempDir::new().unwrap();
-        let socket_path = temp.path().join("z.sock");
-        let lock = DaemonLock::acquire(&socket_path).unwrap();
+        let path_of = {
+            let dir = temp.path().to_path_buf();
+            move |round: usize| dir.join(format!("{round}.sock"))
+        };
 
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        const ROUNDS: usize = 2000;
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let watcher = std::thread::spawn({
-            let socket_path = socket_path.clone();
-            let done = done.clone();
+            let path_of = path_of.clone();
+            let current = current.clone();
 
             move || {
-                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                loop {
+                    let round = current.load(std::sync::atomic::Ordering::Relaxed);
+                    if round == ROUNDS {
+                        break;
+                    }
+
+                    let socket_path = path_of(round);
                     if std::os::unix::net::UnixStream::connect(&socket_path).is_err() {
                         continue;
                     }
@@ -513,10 +525,14 @@ mod tests {
             }
         });
 
-        for _ in 0..2000 {
+        for round in 0..ROUNDS {
             if watcher.is_finished() {
                 break;
             }
+
+            let socket_path = path_of(round);
+            let lock = DaemonLock::acquire(&socket_path).unwrap();
+            current.store(round, std::sync::atomic::Ordering::Relaxed);
 
             let (command_tx, _command_rx) = mpsc::channel::<EngineCommand>(1);
             let (shutdown_tx, _shutdown_rx) = mpsc::channel::<()>(1);
@@ -526,7 +542,7 @@ mod tests {
             drop(server);
         }
 
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        current.store(ROUNDS, std::sync::atomic::Ordering::Relaxed);
         let loose = watcher.join().unwrap();
         assert_eq!(
             loose.map(|mode| format!("{mode:o}")),
