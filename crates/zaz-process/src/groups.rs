@@ -263,6 +263,20 @@ impl RunStop {
         self.signal(&mut lock(&self.state), Signal::SIGKILL);
     }
 
+    /// Send `signal` to the run's group while it is recorded, without stopping the run. The run's
+    /// drain bound is left as it is.
+    ///
+    /// None once the group is no longer recorded. The run removes it before it reaps the leader,
+    /// and the check and the signal share one lock, so the group ID is still the run's.
+    pub(crate) fn signal_group(&self, signal: Signal) -> Option<Result<(), nix::Error>> {
+        let state = lock(&self.state);
+
+        state
+            .groups
+            .contains_key(&self.key)
+            .then(|| SignalHandler::send_to_group(self.pgid as i32, signal))
+    }
+
     fn running(&self, state: &State) -> bool {
         state.stop.is_none()
             && state.groups.contains_key(&self.key)
@@ -313,6 +327,27 @@ mod tests {
 
         drop(guard);
         assert!(registry.is_empty());
+    }
+
+    /// A hook is killed through its group without its run counting as stopped, which would move the
+    /// run's drain bound. Catches that, and a signal sent once the group is no longer recorded.
+    #[test]
+    fn signalling_a_group_is_no_stop_and_ends_with_its_release() {
+        let registry = GroupRegistry::new();
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let guard = registry.track(child.id());
+        let run = guard.stopper().unwrap();
+
+        assert_eq!(run.signal_group(Signal::SIGKILL), Some(Ok(())));
+        assert_eq!(guard.stop(), None);
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+
+        drop(guard);
+        assert_eq!(run.signal_group(Signal::SIGKILL), None);
     }
 
     /// A run decides whether to send the last signal from what `release` returns. Catches a
