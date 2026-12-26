@@ -204,15 +204,15 @@ pub(super) mod tests {
     use std::path::Path;
 
     use tempfile::TempDir;
-    use zaz_config::TaskCommand;
+    use zaz_config::{Group, ServiceCommand, TaskCommand};
 
     use super::*;
     use crate::engine::restarts::tests::{gated, save, saved, service_group, settle, task_group};
     use crate::engine::tests::{
-        create_test_engine, guarded_engine, pump_until, reload_from_disk, test_group_with_command,
-        KillOnDrop,
+        create_test_engine, create_test_task_only_engine, guarded_engine, pump_until,
+        reload_from_disk, test_group_with_command, KillOnDrop,
     };
-    use crate::records::{read_records, Recorder, StoredRecord};
+    use crate::records::{read_records, Definition, RecordTarget, Recorder, RunKind, StoredRecord};
     use crate::GroupStatus;
 
     /// An engine that records into a store of the test's own.
@@ -266,6 +266,58 @@ pub(super) mod tests {
     /// A shell command that waits for the file at `gate`.
     fn wait_for(gate: &Path) -> String {
         format!("while [ ! -f '{}' ]; do sleep 0.01; done", gate.display())
+    }
+
+    /// Task `build`, `on_change_only` task `lint`, and service `web`, watching `*.a`.
+    fn one_of_each() -> Group {
+        let mut group = service_group("a", &[]);
+        group.tasks = vec![
+            TaskCommand::new("build", "true"),
+            TaskCommand::new("lint", "true "),
+        ];
+        group.tasks[1].on_change_only = true;
+        group.services[0] = ServiceCommand::new("web", "sleep 30");
+        group
+    }
+
+    /// Check what a real run spawned against the set a read expects of its kind of run.
+    fn assert_spawned_as_defined(engine: &Engine, record: &Record, kind: RunKind) {
+        let Definition::Group { sets } =
+            Definition::of(engine.config(), RecordTarget::Group, "a", None)
+        else {
+            panic!("the group is defined");
+        };
+        let expected = &sets.iter().find(|(of, _)| *of == kind).unwrap().1;
+
+        let mut actual = record.spawned.clone();
+        actual.sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
+        assert_eq!(record.end, RunEnd::Ready, "{kind:?}");
+        assert_eq!(&actual, expected, "{kind:?}");
+    }
+
+    /// A read computes what each kind of run spawns from the config alone. Catches it drifting
+    /// from what the engine spawns.
+    #[tokio::test]
+    async fn each_kind_of_run_spawns_what_a_read_expects_of_it() {
+        let mut run = Recorded::new(create_test_engine(vec![one_of_each()]));
+        run.engine.startup().await.unwrap();
+        settle(&mut run.engine, &["a"]).await;
+        save(&mut run.engine, "x.a").await;
+        settle(&mut run.engine, &["a"]).await;
+
+        let groups = run.records(RecordKind::Group).await;
+        let triggers: Vec<_> = groups.iter().map(|g| g.trigger.unwrap()).collect();
+        assert_eq!(triggers, [TriggerKind::Startup, TriggerKind::FileChange]);
+        assert_spawned_as_defined(&run.engine, &groups[0], RunKind::Daemon);
+        assert_spawned_as_defined(&run.engine, &groups[1], RunKind::FileChange);
+
+        let mut run = Recorded::new(create_test_task_only_engine(vec![one_of_each()]));
+        run.engine.startup().await.unwrap();
+        assert!(run.engine.wait_for_tasks().await);
+
+        let groups = run.records(RecordKind::Group).await;
+        assert_eq!(groups.len(), 1);
+        assert_spawned_as_defined(&run.engine, &groups[0], RunKind::ZazTask);
     }
 
     fn ready_after(trigger: TriggerKind) -> (RunEnd, Option<Stopper>, TriggerKind) {

@@ -4,6 +4,9 @@
 //! cannot hold up the run that is being recorded. The store's file name and the protocol of the
 //! lock file beside it are shared between builds, since several of them can write to one store.
 
+mod figures;
+mod query;
+mod report;
 mod retention;
 mod store;
 mod writer;
@@ -20,8 +23,27 @@ use zaz_config::RecordsSetting;
 use crate::state_dir::state_dir_base;
 use crate::time::EpochMillis;
 
+pub(crate) use figures::Definition;
+pub(crate) use query::{answer, RecordsQuery};
+pub use report::{
+    DefinitionState, EndKind, Figures, LeftOut, Outcomes, RecordTarget, RecordingReport,
+    RecordingState, RecordsReport, RunKind, RunReport, StoreRead,
+};
 pub use store::{read_records, store_path};
 pub use writer::Recorder;
+pub(crate) use writer::RecordsReader;
+
+/// Hold the lock of the store at `path` as a newer zaz's raise would, so that no read gets it.
+#[cfg(test)]
+pub(crate) fn hold_lock(path: &Path) -> impl Drop {
+    store::lock_file(
+        &store::lock_path(path),
+        store::Hold::Exclusive,
+        false,
+        Duration::from_secs(20),
+    )
+    .expect("the writer lets the lock go")
+}
 
 /// What a record is of. A reader names the kinds it wants, so a kind added later never reaches it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +96,8 @@ pub enum RunEnd {
 }
 
 /// Why zaz decided to stop a run, when it did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Stopper {
     Limit,
     Shutdown,
@@ -85,6 +108,7 @@ pub enum Stopper {
     /// A dependency restarted.
     DependencyCascade,
     /// A reason a newer build wrote. The run was still stopped by zaz.
+    #[serde(other)]
     Unknown,
 }
 
@@ -117,7 +141,8 @@ impl Stopper {
 }
 
 /// What started a group run or a service's process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TriggerKind {
     Startup,
     FileChange,
@@ -128,6 +153,7 @@ pub enum TriggerKind {
     /// A service that exited by itself was started again.
     CrashRestart,
     /// Written by a newer build.
+    #[serde(other)]
     Unknown,
 }
 
@@ -160,11 +186,13 @@ impl TriggerKind {
 }
 
 /// Which kind of process wrote a record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WriterKind {
     Daemon,
     /// A `zaz task` run with no daemon.
     Task,
+    #[serde(other)]
     Unknown,
 }
 
@@ -186,7 +214,7 @@ impl WriterKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SpawnedKind {
     Task,
@@ -286,13 +314,21 @@ impl Recorder {
     pub fn start(config_path: &Path, writer: WriterKind) -> Self {
         match zaz_config::read_records_setting() {
             RecordsSetting::Enabled => {}
-            RecordsSetting::Disabled => return Self::default(),
+            RecordsSetting::Disabled => {
+                return Self::off(
+                    RecordingState::Off,
+                    "`enabled = false` under `[records]` in the user config",
+                )
+            }
             RecordsSetting::Unreadable(problem) => {
                 tracing::warn!(
                     %problem,
                     "cannot tell whether run records are enabled, so none are kept"
                 );
-                return Self::default();
+                return Self::off(
+                    RecordingState::Unavailable,
+                    format!("cannot tell whether run records are enabled: {problem}"),
+                );
             }
         }
 
@@ -300,7 +336,10 @@ impl Recorder {
             tracing::warn!(
                 "no state directory: set XDG_STATE_HOME or HOME to an absolute path to keep run records"
             );
-            return Self::default();
+            return Self::off(
+                RecordingState::Unavailable,
+                "no state directory: set XDG_STATE_HOME or HOME to an absolute path",
+            );
         };
 
         Self::open(

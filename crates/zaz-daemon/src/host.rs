@@ -19,11 +19,12 @@
 //! run, if there is one, starts.
 
 use crate::api::{ApiRequest, ApiResponse, EngineCommand};
+use crate::detached;
 use crate::engine::{answer_log_request, BusySnapshot, Engine};
 use crate::env_report::EnvReport;
 use crate::evaluate::{self, EvalCache, Prepared, Scope};
 use crate::log_store::SharedLogStore;
-use crate::records::Recorder;
+use crate::records::{self, Definition, Recorder, RecordsQuery};
 use crate::state::{DaemonState, DaemonStatus, LoadError};
 use crate::time::{system_clock, EpochMillis, SharedClock};
 use crate::DaemonError;
@@ -32,6 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
+use zaz_config::Config;
 use zaz_process::{CancelHandle, TERMINATE_GRACE};
 
 type Waiter = oneshot::Sender<ApiResponse>;
@@ -203,7 +205,8 @@ impl DaemonHost {
 
     /// Answer one API request.
     ///
-    /// A reload is answered when its run finishes, and everything else at once.
+    /// A reload is answered when its run finishes, and a read of run records when its query does.
+    /// Everything else is answered at once.
     pub async fn handle_command(&mut self, command: EngineCommand) {
         let EngineCommand {
             request,
@@ -216,11 +219,62 @@ impl DaemonHost {
                 let response = self.begin_shutdown(self.engine_stop_budget());
                 let _ = response_tx.send(response);
             }
+            request @ ApiRequest::GetRecords { .. } => {
+                let config = match &self.slot {
+                    Slot::Loaded(engine) => Some(engine.config()),
+                    Slot::Unloaded { .. } => None,
+                };
+                self.begin_records(request, config, response_tx);
+            }
             other => {
                 let response = self.answer(other).await;
                 let _ = response_tx.send(response);
             }
         }
+    }
+
+    /// Read run records on a thread of their own, and answer from there.
+    ///
+    /// The host answers this and never the engine, so it works with no config loaded, and while
+    /// the engine is busy. `config` is what the daemon runs, when it has loaded one.
+    fn begin_records(&self, request: ApiRequest, config: Option<&Config>, response_tx: Waiter) {
+        let ApiRequest::GetRecords {
+            kind,
+            group,
+            name,
+            project: _,
+            limit,
+            before,
+            outcomes,
+        } = request
+        else {
+            return;
+        };
+
+        let query = match RecordsQuery::new(kind, group, name, limit, before, outcomes) {
+            Ok(query) => query,
+            Err(message) => {
+                let _ = response_tx.send(ApiResponse::error(message));
+                return;
+            }
+        };
+        let definition = config.map_or(Definition::NotLoaded, |config| {
+            Definition::of(config, query.target, &query.group, query.name.as_deref())
+        });
+        let reader = self.recorder.reader();
+
+        detached::run(
+            "zaz-records-read",
+            move || records::answer(&query, reader, &definition),
+            move |result| {
+                let response = result.unwrap_or_else(|e| {
+                    ApiResponse::error(format!(
+                        "cannot read the run records [records_unreadable]: the query failed: {e:?}"
+                    ))
+                });
+                let _ = response_tx.send(response);
+            },
+        );
     }
 
     /// Apply the outcome of a run, then start the pending run if there is one.
@@ -624,6 +678,9 @@ impl DaemonHost {
             ApiRequest::GetEnv { .. } => ApiResponse::Env {
                 report: snapshot.env.clone(),
             },
+            request @ ApiRequest::GetRecords { .. } => {
+                return self.begin_records(request, Some(&snapshot.config), response_tx)
+            }
             request @ (ApiRequest::GetLogs { .. } | ApiRequest::GetLogsByNumber { .. }) => {
                 if let Err(e) = logs.drain() {
                     tracing::error!(error = %e, "log drain error");
@@ -771,7 +828,7 @@ fn answer_unloaded(
                 "daemon starting [daemon_starting]: the daemon is still loading its configuration",
             ),
         },
-        ApiRequest::ReloadConfig | ApiRequest::Shutdown => {
+        ApiRequest::ReloadConfig | ApiRequest::Shutdown | ApiRequest::GetRecords { .. } => {
             ApiResponse::error("request is handled by the daemon host")
         }
     }
@@ -781,9 +838,12 @@ fn answer_unloaded(
 mod tests {
     use super::*;
     use crate::api::NumberedForm;
-    use crate::records::FLUSH_BOUND;
+    use crate::records::{
+        DefinitionState, Record, RecordKind, RecordTarget, RecordsReport, RunEnd, FLUSH_BOUND,
+    };
     use crate::state::ProcessStatus;
     use crate::time::testing::ManualClock;
+    use std::path::PathBuf;
     use std::time::Duration;
 
     const CONFIG: &str = "[[group]]\nname = \"app\"\nenv_file = \"slow.env\"\n\n\
@@ -2128,6 +2188,112 @@ mod tests {
         fixture.host.shutdown().await.unwrap();
 
         seen
+    }
+
+    fn task_records_request() -> ApiRequest {
+        ApiRequest::GetRecords {
+            kind: RecordTarget::Task,
+            group: "app".to_string(),
+            name: Some("noop".to_string()),
+            project: None,
+            limit: None,
+            before: None,
+            outcomes: None,
+        }
+    }
+
+    fn report(response: ApiResponse) -> RecordsReport {
+        match response {
+            ApiResponse::Records { report } => report,
+            other => panic!("expected records, got {other:?}"),
+        }
+    }
+
+    /// A store in `dir` that holds one run of `app`'s task, and a recorder over it.
+    async fn seeded_recorder(dir: &std::path::Path) -> (PathBuf, Recorder) {
+        let (store, config) = (dir.join("records.db"), dir.join("zaz.toml"));
+        let writer = Recorder::at(store.clone(), &config);
+        writer.record(Record {
+            kind: RecordKind::Task,
+            group: "app".to_string(),
+            name: "noop".to_string(),
+            command: Some("true".to_string()),
+            started: EpochMillis::from_millis(1),
+            finished: EpochMillis::from_millis(2),
+            duration: Duration::from_millis(1),
+            ready: None,
+            end: RunEnd::Exited(0),
+            stopper: None,
+            trigger: None,
+            spawned: Vec::new(),
+        });
+        writer.close().await;
+
+        (store.clone(), Recorder::at(store, &config))
+    }
+
+    #[tokio::test]
+    async fn run_records_are_read_while_the_daemon_is_starting_and_in_load_error() {
+        let mut fixture = Fixture::with_fifo();
+        let (_, recorder) = seeded_recorder(fixture.dir.path()).await;
+        fixture.host.record_runs(recorder);
+        fixture.host.begin_first_load();
+
+        let starting = report(fixture.request(task_records_request()).await);
+
+        fixture.feed("not an env file line\n");
+        fixture.next_outcome().await;
+        assert!(!fixture.host.is_loaded());
+        let load_error = report(fixture.request(task_records_request()).await);
+
+        for report in [starting, load_error] {
+            assert_eq!(report.records.len(), 1);
+            assert_eq!(report.definition, DefinitionState::NotLoaded);
+            assert_eq!(report.figures[0].matched, 1);
+        }
+        fixture.host.shutdown().await.unwrap();
+    }
+
+    /// The store's lock is held, so the query waits on it. Catches the wait holding the host's
+    /// loop, where every other request would wait behind it.
+    #[tokio::test]
+    async fn a_query_that_waits_on_the_store_holds_no_other_request() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("zaz.toml"), CONFIG).unwrap();
+        let mut fixture = Fixture::at(dir);
+        let (store, recorder) = seeded_recorder(fixture.dir.path()).await;
+        fixture.host.record_runs(recorder);
+        let lock = crate::records::hold_lock(&store);
+
+        let (response_tx, mut records) = oneshot::channel();
+        fixture
+            .host
+            .handle_command(EngineCommand {
+                request: task_records_request(),
+                response_tx,
+            })
+            .await;
+
+        let status = fixture.request(ApiRequest::Status).await;
+        assert!(matches!(status, ApiResponse::Status { .. }));
+        assert!(records.try_recv().is_err(), "the query answered already");
+
+        drop(lock);
+        assert_eq!(report(records.await.unwrap()).records.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn run_records_are_read_while_a_reload_waits_for_a_stop() {
+        let seen = answered_in_full_during_a_stop_wait(task_records_request, |reply| {
+            matches!(reply, ApiResponse::Records { report }
+                if report.definition == DefinitionState::Current)
+        })
+        .await;
+
+        assert!(
+            seen,
+            "records should be read, against the running config, during the stop wait"
+        );
     }
 
     #[tokio::test]

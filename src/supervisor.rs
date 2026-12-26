@@ -40,6 +40,12 @@ use crate::startup::{
 /// How long the aggregate waits for one member's `Status`. Control verbs are not bounded.
 const MEMBER_STATUS_BOUND: Duration = Duration::from_millis(2500);
 
+/// The longest a relayed read of run records waits for its member.
+///
+/// A client that gives up is not seen until the relay answers it, so without a bound a member that
+/// never answers keeps one task and one socket for every retry.
+const MEMBER_RECORDS_BOUND: Duration = Duration::from_secs(10);
+
 /// A member of the working set. `handle` is `Some` only for children the
 /// supervisor spawned; an adopted member's daemon predates the supervisor and is
 /// left running on teardown.
@@ -220,6 +226,9 @@ pub(crate) struct Supervisor {
 
     /// Whether the boot attach is still running. The aggregate reports `Starting` until it ends.
     booting: bool,
+
+    /// [`MEMBER_RECORDS_BOUND`], which a test shortens.
+    records_bound: Duration,
 }
 
 impl Supervisor {
@@ -229,6 +238,7 @@ impl Supervisor {
             debug,
             members: Vec::new(),
             booting: false,
+            records_bound: MEMBER_RECORDS_BOUND,
         }
     }
 
@@ -705,11 +715,102 @@ impl Supervisor {
                 false,
             ),
             ApiRequest::GetEnv { project } => (self.route_env(project).await, false),
+            ApiRequest::GetRecords { .. } => (
+                ApiResponse::error("run records are relayed by the supervisor loop"),
+                false,
+            ),
             ApiRequest::Identify | ApiRequest::GetLogsByNumber { .. } => (
                 ApiResponse::error("not supported in workspace mode yet"),
                 false,
             ),
         }
+    }
+
+    /// Pick the member a read of run records goes to, and the group to ask it for.
+    ///
+    /// Like a log query, it is scoped to one member. With a `project` the group is taken as
+    /// written, so a group name that holds a `/` can be read.
+    fn route_records(
+        &self,
+        project: Option<String>,
+        group: String,
+    ) -> Result<(String, PathBuf, String), String> {
+        let tokens: Vec<&str> = self
+            .members
+            .iter()
+            .filter(|m| m.is_routed())
+            .map(|m| m.token.as_str())
+            .collect();
+        let mut projects = if tokens.is_empty() {
+            "no project is attached".to_string()
+        } else {
+            format!("projects: {}", tokens.join(", "))
+        };
+        if self.booting {
+            projects.push_str("; the workspace is still starting");
+        }
+
+        let (project, group) = resolve_target(project, group).map_err(|_| {
+            format!(
+                "workspace run record query requires a project (set `project`, or use \
+                 'project/group' as the group); {projects}"
+            )
+        })?;
+        let member = self
+            .member_by_token(&project)
+            .ok_or_else(|| format!("unknown project '{project}'; {projects}"))?;
+
+        Ok((project, member.socket_path.clone(), group))
+    }
+
+    /// Answer one command that is not a reload, and say whether to shut down.
+    ///
+    /// A read of run records is relayed off the supervisor loop, since a member can take as long
+    /// as its disk does, and every other request would wait behind it.
+    async fn answer_command(&self, command: EngineCommand) -> bool {
+        let EngineCommand {
+            request,
+            response_tx,
+        } = command;
+
+        let ApiRequest::GetRecords {
+            kind,
+            group,
+            name,
+            project,
+            limit,
+            before,
+            outcomes,
+        } = request
+        else {
+            let (response, is_shutdown) = self.handle_request(request).await;
+            let _ = response_tx.send(response);
+            return is_shutdown;
+        };
+
+        match self.route_records(project, group) {
+            Ok((project, socket, group)) => {
+                let forwarded = ApiRequest::GetRecords {
+                    kind,
+                    group,
+                    name,
+                    project: None,
+                    limit,
+                    before,
+                    outcomes,
+                };
+                let bound = self.records_bound;
+                tokio::spawn(async move {
+                    let response = relay_records(&socket, project, &forwarded, bound).await;
+                    let _ = response_tx.send(response);
+                });
+            }
+            Err(message) => {
+                let _ = response_tx.send(ApiResponse::error(message));
+            }
+        }
+
+        false
     }
 
     /// Fan `Status` out across the working set and merge each reachable member's
@@ -1198,6 +1299,34 @@ fn unreachable_member(reason: String) -> LoadError {
     LoadError::new("member_unreachable", reason)
 }
 
+/// Ask the member on `socket` for its run records, and name its project in the answer.
+async fn relay_records(
+    socket: &Path,
+    project: String,
+    request: &ApiRequest,
+    bound: Duration,
+) -> ApiResponse {
+    let reply = match tokio::time::timeout(bound, forward(socket, request)).await {
+        Ok(reply) => reply,
+        Err(_) => Err(unreachable_member(format!(
+            "member daemon did not answer within {}s",
+            bound.as_secs_f32()
+        ))),
+    };
+
+    match reply {
+        Ok(ApiResponse::Records { mut report }) => {
+            report.project = Some(project);
+            ApiResponse::Records { report }
+        }
+        Ok(ApiResponse::Error { message }) => {
+            ApiResponse::error(format!("project '{}': {}", project, message))
+        }
+        Ok(other) => other,
+        Err(e) => ApiResponse::error(format!("project '{}': {}", project, e.message)),
+    }
+}
+
 /// Adopt the live daemon on a member's socket, if it serves the member's own config.
 ///
 /// A daemon serving anything else means the socket is bound elsewhere, and adopting it would
@@ -1282,18 +1411,14 @@ async fn answer_queued_requests(
     command_rx: &mut mpsc::Receiver<EngineCommand>,
 ) -> bool {
     while let Ok(command) = command_rx.try_recv() {
-        let (response, is_shutdown) = match command.request {
-            ApiRequest::ReloadConfig => (
-                ApiResponse::error(
-                    "workspace is still starting [daemon_starting]: retry the reload shortly",
-                ),
-                false,
-            ),
-            request => supervisor.handle_request(request).await,
-        };
-        let _ = command.response_tx.send(response);
+        if matches!(command.request, ApiRequest::ReloadConfig) {
+            let _ = command.response_tx.send(ApiResponse::error(
+                "workspace is still starting [daemon_starting]: retry the reload shortly",
+            ));
+            continue;
+        }
 
-        if is_shutdown {
+        if supervisor.answer_command(command).await {
             return true;
         }
     }
@@ -1408,8 +1533,8 @@ pub(crate) async fn run_supervisor(
                 match cmd.request {
                     ApiRequest::ReloadConfig => supervisor.begin_reload(cmd.response_tx, &reload_tx),
                     request => {
-                        let (response, _is_shutdown) = supervisor.handle_request(request).await;
-                        let _ = cmd.response_tx.send(response);
+                        let command = EngineCommand { request, response_tx: cmd.response_tx };
+                        supervisor.answer_command(command).await;
                     }
                 }
             }
@@ -1461,7 +1586,7 @@ fn record_refresh_error(merged: &mut DaemonState, member: &str, error: LoadError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zaz_daemon::{EpochMillis, ProcessState, ProcessStatus};
+    use zaz_daemon::{EpochMillis, Outcomes, ProcessState, ProcessStatus, RecordTarget};
 
     fn test_supervisor() -> Supervisor {
         Supervisor::new(PathBuf::from("/tmp/zaz-ws/.zaz/daemon.sock"), false)
@@ -2358,5 +2483,225 @@ mod tests {
             [("api", "env_command_failed"), ("web", "env_file_missing")]
         );
         assert!(merged.groups.is_empty());
+    }
+
+    fn records_request(project: Option<&str>, group: &str) -> ApiRequest {
+        ApiRequest::GetRecords {
+            kind: RecordTarget::Group,
+            group: group.to_string(),
+            name: None,
+            project: project.map(str::to_string),
+            limit: None,
+            before: None,
+            outcomes: None,
+        }
+    }
+
+    /// Ask `sup` for records, and return the channel its answer arrives on.
+    async fn ask_records(sup: &Supervisor, project: &str) -> oneshot::Receiver<ApiResponse> {
+        let (response_tx, response) = oneshot::channel();
+        let command = EngineCommand {
+            request: records_request(Some(project), "g"),
+            response_tx,
+        };
+        assert!(!sup.answer_command(command).await);
+
+        response
+    }
+
+    #[test]
+    fn a_records_read_is_routed_by_its_project_or_says_which_it_could_name() {
+        let mut sup = test_supervisor();
+        let route = |sup: &Supervisor, project: Option<&str>, group: &str| {
+            sup.route_records(project.map(str::to_string), group.to_string())
+        };
+        let routed = |project: &str, group: &str| {
+            Ok((
+                project.to_string(),
+                PathBuf::from(format!("/tmp/{project}.sock")),
+                group.to_string(),
+            ))
+        };
+
+        assert_eq!(
+            route(&sup, Some("api"), "g"),
+            Err("unknown project 'api'; no project is attached".to_string())
+        );
+
+        sup.members.push(member("api", "/repo/api/zaz.toml"));
+        sup.members.push(member("web", "/repo/web/zaz.toml"));
+        assert_eq!(route(&sup, Some("web"), "g"), routed("web", "g"));
+        assert_eq!(route(&sup, None, "api/g"), routed("api", "g"));
+        // With a project, the group is taken as written.
+        assert_eq!(route(&sup, Some("api"), "a/b"), routed("api", "a/b"));
+
+        for (project, group) in [(None, "g"), (None, "/g"), (Some("db"), "g")] {
+            let message = route(&sup, project, group).unwrap_err();
+            assert!(message.contains("projects: api, web"), "{message}");
+        }
+        assert!(route(&sup, None, "g")
+            .unwrap_err()
+            .contains("requires a project"));
+
+        sup.booting = true;
+        assert!(route(&sup, Some("db"), "g")
+            .unwrap_err()
+            .contains("still starting"));
+    }
+
+    /// The member accepts and never replies. Catches the relay being awaited on the supervisor's
+    /// loop, where every other request would wait behind it.
+    #[tokio::test]
+    async fn a_member_that_never_answers_a_records_read_holds_no_other_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("stuck.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let _held = tokio::spawn(async move {
+            let mut streams = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                streams.push(stream);
+            }
+        });
+        let mut sup = test_supervisor();
+        let mut stuck = member("stuck", "/repo/stuck/zaz.toml");
+        stuck.socket_path = socket;
+        sup.members.push(stuck);
+
+        let mut response = tokio::time::timeout(Duration::from_secs(5), ask_records(&sup, "stuck"))
+            .await
+            .expect("the loop should not wait for the member");
+
+        assert!(response.try_recv().is_err());
+    }
+
+    /// Catches a relay that waits for good, keeping its task and its socket.
+    #[tokio::test]
+    async fn a_relay_to_a_silent_member_gives_up_and_closes_its_connection() {
+        use tokio::io::AsyncReadExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("silent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let member_side = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            // Returns once the supervisor hangs up.
+            stream.read_to_end(&mut received).await.unwrap();
+        });
+        let mut sup = test_supervisor();
+        sup.records_bound = Duration::from_millis(100);
+        let mut silent = member("silent", "/repo/silent/zaz.toml");
+        silent.socket_path = socket;
+        sup.members.push(silent);
+
+        let response =
+            tokio::time::timeout(Duration::from_secs(5), ask_records(&sup, "silent").await)
+                .await
+                .expect("the relay should give up")
+                .unwrap();
+
+        let ApiResponse::Error { message } = response else {
+            panic!("expected an error");
+        };
+        assert!(message.starts_with("project 'silent': "), "{message}");
+        assert!(message.contains("did not answer"), "{message}");
+        tokio::time::timeout(Duration::from_secs(5), member_side)
+            .await
+            .expect("the connection should be closed")
+            .unwrap();
+    }
+
+    /// Catches a relay that drops part of what was asked for.
+    #[tokio::test]
+    async fn a_relayed_records_read_forwards_what_was_asked_for() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("member.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let received = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).await.unwrap();
+            serde_json::from_str::<ApiRequest>(&line).unwrap()
+        });
+        let mut sup = test_supervisor();
+        let mut recording = member("api", "/repo/api/zaz.toml");
+        recording.socket_path = socket;
+        sup.members.push(recording);
+
+        let (response_tx, _response) = oneshot::channel();
+        let request = ApiRequest::GetRecords {
+            kind: RecordTarget::Task,
+            group: "api/g".to_string(),
+            name: Some("t".to_string()),
+            project: None,
+            limit: Some(3),
+            before: Some(42),
+            outcomes: Some(Outcomes::All),
+        };
+        sup.answer_command(EngineCommand {
+            request,
+            response_tx,
+        })
+        .await;
+
+        let forwarded = tokio::time::timeout(Duration::from_secs(5), received)
+            .await
+            .expect("the member should be asked")
+            .unwrap();
+        let ApiRequest::GetRecords {
+            group,
+            name,
+            project,
+            limit,
+            before,
+            outcomes,
+            ..
+        } = forwarded
+        else {
+            panic!("expected a records request, got {forwarded:?}");
+        };
+        assert_eq!((group.as_str(), name.as_deref()), ("g", Some("t")));
+        assert_eq!(project, None);
+        assert_eq!(
+            (limit, before, outcomes),
+            (Some(3), Some(42), Some(Outcomes::All))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_relayed_records_read_names_the_project_that_answered_or_failed() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut sup = test_supervisor();
+        let records = concat!(
+            r#"{"type":"records","report":{"kind":"group","group":"g","dropped":0,"#,
+            r#""waiting":0,"records":[],"figures":[]}}"#,
+        );
+        let older = concat!(
+            r#"{"type":"error","message":"#,
+            r#""invalid request: unknown variant `get_records`, expected `status`"}"#,
+        );
+        let mut tasks = Vec::new();
+        for (token, reply) in [("new", records), ("old", older)] {
+            let (answering, task) = answering_member(temp.path(), token, reply.to_string());
+            sup.members.push(answering);
+            tasks.push(task);
+        }
+
+        match ask_records(&sup, "new").await.await.unwrap() {
+            ApiResponse::Records { report } => assert_eq!(report.project.as_deref(), Some("new")),
+            other => panic!("expected records, got {other:?}"),
+        }
+        match ask_records(&sup, "old").await.await.unwrap() {
+            ApiResponse::Error { message } => {
+                assert!(message.starts_with("project 'old': "), "{message}");
+                assert!(
+                    zaz_daemon::is_unknown_request_error(&message, "get_records"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected an error, got {other:?}"),
+        }
     }
 }

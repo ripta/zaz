@@ -1,4 +1,4 @@
-//! Integration tests for the nine MCP tools against a running zaz daemon.
+//! Integration tests for the ten MCP tools against a running zaz daemon.
 //!
 //! Each test brings up a real daemon via `zaz start`, spawns `zaz mcp`,
 //! drives the JSON-RPC handshake and a single `tools/call`, then asserts on
@@ -13,11 +13,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-use support::{reap_daemons, zaz_command, StartedDaemon};
+use support::{reap_daemons, send_raw_lines, zaz_command, StartedDaemon};
 use tempfile::TempDir;
+use zaz_daemon::{ApiResponse, EpochMillis};
 use zaz_mcp::{
     ConfigReport, EnvSourceKindReport, EnvStartReport, EnvToolReport, GroupsReport, LogsReport,
-    MutationReport, StatusReport,
+    MutationReport, RecordsOutcomes, RecordsToolReport, StatusReport,
 };
 
 const INITIALIZE_REQUEST: &str = concat!(
@@ -1027,4 +1028,98 @@ fn mcp_workspace_env_without_project_errors() {
         "a workspace env query without a project should error, got: {serialized}"
     );
     assert!(serialized.contains("requires a project"), "{serialized}");
+}
+
+#[test]
+fn records_returns_what_the_daemon_answers_on_its_socket() {
+    let temp = TempDir::new().unwrap();
+    let config = write_test_config(&temp);
+    let socket = unique_socket_path(&temp, "records");
+    let _daemon = StartedDaemon::launch(temp.path(), &config, &socket);
+
+    let request = r#"{"type":"get_records","kind":"task","group":"backend","name":"noop"}"#;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let from_socket = loop {
+        let ApiResponse::Records { report } = send_raw_lines(&socket, &[request]).remove(0) else {
+            panic!("expected records");
+        };
+        if !report.records.is_empty() && report.waiting == 0 {
+            break report;
+        }
+        assert!(Instant::now() < deadline, "the run was never recorded");
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    let response = call_tool(
+        &socket,
+        temp.path(),
+        "zaz_records",
+        json!({"kind": "task", "group": "backend", "name": "noop"}),
+    );
+    assert_not_error(&response);
+    let tool: RecordsToolReport = parse_structured(&response);
+
+    let expected = RecordsToolReport::from_daemon(&from_socket, EpochMillis::now());
+    let comparable = |report: &RecordsToolReport| {
+        let mut value = serde_json::to_value(report).unwrap();
+        value.as_object_mut().unwrap().remove("now");
+        value["recording"]
+            .as_object_mut()
+            .unwrap()
+            .remove("since_age_ms");
+        value
+    };
+    assert_eq!(comparable(&tool), comparable(&expected));
+    assert_eq!(tool.figures[0].matched, 1);
+}
+
+/// Three runs, so that a lost limit, cursor, or outcomes each shows in the answer.
+#[test]
+fn records_passes_on_the_outcomes_limit_and_cursor() {
+    let temp = TempDir::new().unwrap();
+    let config = write_test_config(&temp);
+    let socket = unique_socket_path(&temp, "records-page");
+    let _daemon = StartedDaemon::launch(temp.path(), &config, &socket);
+
+    let records = r#"{"type":"get_records","kind":"task","group":"backend","name":"noop"}"#;
+    let recorded = |count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let ApiResponse::Records { report } = send_raw_lines(&socket, &[records]).remove(0)
+            else {
+                panic!("expected records");
+            };
+            if report.records.len() >= count && report.waiting == 0 {
+                break report.records;
+            }
+            assert!(Instant::now() < deadline, "run {count} was never recorded");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    for count in 1..3 {
+        recorded(count);
+        let restarted = send_raw_lines(&socket, &[r#"{"type":"restart_group","name":"backend"}"#]);
+        assert!(
+            matches!(restarted[0], ApiResponse::Ok { .. }),
+            "{restarted:?}"
+        );
+    }
+    let ids: Vec<i64> = recorded(3).iter().map(|run| run.id).collect();
+
+    let response = call_tool(
+        &socket,
+        temp.path(),
+        "zaz_records",
+        json!({
+            "kind": "task", "group": "backend", "name": "noop",
+            "outcomes": "all", "limit": 1, "before": ids[0],
+        }),
+    );
+    assert_not_error(&response);
+    let tool: RecordsToolReport = parse_structured(&response);
+
+    let page: Vec<i64> = tool.records.iter().map(|run| run.id).collect();
+    assert_eq!(page, [ids[1]]);
+    assert_eq!(tool.next_before, Some(ids[1]));
+    assert_eq!(tool.figures[0].outcomes, RecordsOutcomes::All);
 }

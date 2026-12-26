@@ -8,9 +8,14 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use support::{run_zaz_with_envs, stderr_string, stdout_string, zaz_command, StartedDaemon};
+use support::{
+    run_zaz_with_envs, send_raw_lines, stderr_string, stdout_string, zaz_command, StartedDaemon,
+};
 use tempfile::TempDir;
-use zaz_daemon::{read_records, store_path, Record, RecordKind, RunEnd, Stopper, WriterKind};
+use zaz_daemon::{
+    read_records, store_path, ApiRequest, ApiResponse, DefinitionState, Record, RecordKind,
+    RecordTarget, RecordsReport, RunEnd, RunKind, Stopper, WriterKind,
+};
 
 /// A config, a state directory, and a user config of one test's own.
 struct Fixture {
@@ -533,6 +538,85 @@ fn a_setting_that_turns_records_off_or_cannot_be_read_writes_nothing() {
             None => assert!(warnings(&output).is_empty(), "{text}"),
         }
     }
+}
+
+/// What the daemon on `fixture`'s socket answers for the task `name` of group `g`, or for the
+/// group itself.
+fn read_back(fixture: &Fixture, name: Option<&str>) -> RecordsReport {
+    let request = ApiRequest::GetRecords {
+        kind: if name.is_some() {
+            RecordTarget::Task
+        } else {
+            RecordTarget::Group
+        },
+        group: "g".to_string(),
+        name: name.map(str::to_string),
+        project: None,
+        limit: None,
+        before: None,
+        outcomes: None,
+    };
+    let line = serde_json::to_string(&request).unwrap();
+
+    match send_raw_lines(&fixture.path("d.sock"), &[&line]).remove(0) {
+        ApiResponse::Records { report } => report,
+        other => panic!("expected records, got {other:?}"),
+    }
+}
+
+/// Catches a name that left the config taking its records with it, and `zaz status` growing a
+/// history of runs.
+#[test]
+fn a_task_renamed_by_a_reload_keeps_its_records_readable() {
+    let fixture = Fixture::new(&config(&[("old", "true")]));
+    let _daemon = fixture.start();
+    fixture.wait_for_tasks(1);
+    let before = read_back(&fixture, Some("old"));
+    assert_eq!(before.definition, DefinitionState::Current);
+
+    std::fs::write(fixture.config(), config(&[("new", "true")])).unwrap();
+    let reloaded = fixture.zaz(&["reload"]);
+    assert!(reloaded.status.success(), "{}", stderr_string(&reloaded));
+
+    let report = read_back(&fixture, Some("old"));
+    assert_eq!(report.definition, DefinitionState::Absent);
+    assert_eq!(report.records, before.records);
+    assert_eq!(report.figures[0].command.as_deref(), Some("true"));
+    assert_eq!(report.figures[0].matched, 1);
+
+    let status = fixture.zaz(&["status"]);
+    let text = stdout_string(&status);
+    assert!(status.status.success(), "{}", stderr_string(&status));
+    for history in ["p50", "p95", "record"] {
+        assert!(!text.contains(history), "{history} in {text}");
+    }
+}
+
+/// `zaz task` starts no service, so a group of services alone spawns nothing under it.
+#[test]
+fn a_zaz_task_run_of_a_group_of_services_reads_back_as_having_no_duration() {
+    let fixture = Fixture::new(
+        "[[groups]]\nname = \"g\"\n[[groups.services]]\nname = \"s\"\ncommand = \"sleep 30\"\n",
+    );
+    let output = fixture.task();
+    assert!(output.status.success(), "{}", stderr_string(&output));
+    fixture.user_config("[records]\nenabled = true\n");
+    let _daemon = fixture.start();
+    eventually("the daemon's group run", || {
+        fixture.records(RecordKind::Group).len() >= 2
+    });
+
+    let report = read_back(&fixture, None);
+
+    let of = |kind| {
+        let found = report.figures.iter().find(|f| f.runs.contains(&kind));
+        found.unwrap_or_else(|| panic!("no set for {kind:?}: {report:?}"))
+    };
+    let task_set = of(RunKind::ZazTask);
+    assert!(task_set.processes.is_empty());
+    assert_eq!((task_set.matched, task_set.left_out.no_duration), (0, 1));
+    assert_eq!(task_set.p50_ms, None);
+    assert_eq!(of(RunKind::Daemon).matched, 1);
 }
 
 fn interrupt(child: &Child) {

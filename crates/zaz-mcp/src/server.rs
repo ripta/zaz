@@ -14,13 +14,14 @@ use rmcp::model::{Implementation, ProtocolVersion, ServerCapabilities, ServerInf
 use rmcp::transport::stdio;
 use rmcp::{tool, tool_handler, tool_router, ErrorData, ServerHandler, ServiceExt};
 
-use zaz_daemon::EpochMillis;
+use zaz_daemon::{ApiRequest, EpochMillis, Outcomes, RecordTarget};
 
 use crate::client;
 use crate::error::McpError;
 use crate::types::{
     ConfigReport, EnvRequest, EnvToolReport, GroupsReport, LogsReport, LogsRequest, MutationReport,
-    RestartGroupRequest, RestartProcessRequest, StatusReport,
+    RecordsOutcomes, RecordsRequest, RecordsTarget, RecordsToolReport, RestartGroupRequest,
+    RestartProcessRequest, StatusReport,
 };
 
 /// Canonical vocabulary advertised in the server `instructions` field so an
@@ -150,6 +151,42 @@ impl ZazMcpServer {
             })?;
 
         Ok(Json(report))
+    }
+
+    /// The record of each run, and percentiles of their durations.
+    #[tool(
+        name = "zaz_records",
+        annotations(read_only_hint = true),
+        description = "Read the stored record of each run of a task or group, or of each process lifetime of a service, newest first, with the p50, p95, and max duration of a task or group. Records survive a daemon restart, and include `zaz task` runs. Name what to read by `kind`, `group`, and, for a task or service, `name`. The figures cover the last 100 successful runs of the current definition: a task's current command, or each set of processes a group's current definition spawns, one entry per set. Without a current definition they cover the newest record's command or set. `outcomes: \"all\"` counts every outcome instead. Each entry says how many runs `matched` and how many `left_out` for each reason. Zero matched and zero left out means no recorded run, which is not the same as never ran: check `recording`, `dropped`, `store`, and `unplaced`. When `matched` is 0 and `left_out.outcome` is above 0, no success is recorded. The figures are absent, never 0, when none matched. Only `recording.state` of `on` means runs are being recorded; `unknown` does not. `limit` and `before` page the records and leave the figures alone. This answers while the daemon is starting or has a config error. Against a workspace supervisor, set `project`, or give `group` as `project/group`."
+    )]
+    async fn zaz_records(
+        &self,
+        Parameters(req): Parameters<RecordsRequest>,
+    ) -> Result<Json<RecordsToolReport>, ErrorData> {
+        let request = ApiRequest::GetRecords {
+            kind: match req.kind {
+                RecordsTarget::Task => RecordTarget::Task,
+                RecordsTarget::Service => RecordTarget::Service,
+                RecordsTarget::Group => RecordTarget::Group,
+            },
+            group: req.group,
+            name: req.name,
+            project: req.project,
+            limit: req.limit,
+            before: req.before,
+            outcomes: req.outcomes.map(|outcomes| match outcomes {
+                RecordsOutcomes::Successes => Outcomes::Successes,
+                RecordsOutcomes::All => Outcomes::All,
+            }),
+        };
+        let report = client::fetch_records(&self.socket_path, &request)
+            .await
+            .map_err(into_error)?;
+
+        Ok(Json(RecordsToolReport::from_daemon(
+            &report,
+            EpochMillis::now(),
+        )))
     }
 
     /// Return the parsed project configuration from disk.
@@ -598,10 +635,11 @@ mod tests {
             "zaz_restart_process",
             "zaz_restart_all",
             "zaz_reload_config",
+            "zaz_records",
         ] {
             assert!(names.contains(&expected), "missing {expected} in {names:?}");
         }
-        assert_eq!(names.len(), 9, "expected exactly nine tools, got {names:?}");
+        assert_eq!(names.len(), 10, "expected exactly ten tools, got {names:?}");
     }
 
     /// Clients such as Claude Code's plan mode run a tool without asking only when it declares
@@ -618,6 +656,7 @@ mod tests {
             ("zaz_logs", true, None),
             ("zaz_env", true, None),
             ("zaz_config", true, None),
+            ("zaz_records", true, None),
             ("zaz_restart_group", false, Some(true)),
             ("zaz_restart_process", false, Some(true)),
             ("zaz_restart_all", false, Some(true)),

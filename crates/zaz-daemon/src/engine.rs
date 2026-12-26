@@ -1404,6 +1404,9 @@ pub(crate) struct BusySnapshot {
 
     /// How long the engine's shutdown may take if it cuts the busy work short.
     pub(crate) stop_budget: Duration,
+
+    /// The config as the busy work began, which a read of run records takes definitions from.
+    pub(crate) config: Config,
 }
 
 /// The whole of a shutdown, given the longest stop among the services.
@@ -2346,6 +2349,10 @@ impl Engine {
         self.config.clone()
     }
 
+    pub(crate) fn config(&self) -> &Config {
+        &self.config
+    }
+
     fn group_has_runnable_tasks(&self, group_name: &str, trigger_ctx: &TriggerContext) -> bool {
         self.groups
             .get(group_name)
@@ -2388,6 +2395,7 @@ impl Engine {
             state: self.state_tx.subscribe(),
             env: self.env_report(),
             stop_budget: self.stop_budget(),
+            config: self.config_snapshot(),
         }
     }
 
@@ -5065,6 +5073,9 @@ impl Engine {
             ApiRequest::GetEnv { .. } => ApiResponse::Env {
                 report: self.env_report(),
             },
+            ApiRequest::GetRecords { .. } => {
+                ApiResponse::error("request is handled by the daemon host")
+            }
             ApiRequest::Identify => {
                 let config_path = self
                     .config_path
@@ -6142,7 +6153,7 @@ mod tests {
         KillOnDrop(Engine::from_config(config, config_path, false).unwrap())
     }
 
-    fn create_test_task_only_engine(groups: Vec<Group>) -> KillOnDrop {
+    pub(super) fn create_test_task_only_engine(groups: Vec<Group>) -> KillOnDrop {
         let temp_dir = std::env::temp_dir().join("zaz-test");
         std::fs::create_dir_all(&temp_dir).unwrap();
 

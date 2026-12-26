@@ -12,9 +12,13 @@ pub use error::McpError;
 pub use server::{run, McpRunOptions, ZazMcpServer};
 pub use types::{
     ConfigGroup, ConfigReport, ConfigService, ConfigSettings, ConfigTask, DaemonStatusReport,
-    EnvGroupReport, EnvLevelReport, EnvProcessReport, EnvRequest, EnvSourceInfo,
-    EnvSourceKindReport, EnvStartReport, EnvToolReport, GroupReport, GroupStatusReport,
-    GroupSummary, GroupsReport, LogEntry, LogFormatReport, LogSourceReport, LogsReport,
-    LogsRequest, MutationReport, OutputKindReport, ProcessKind, ProcessReport, ProcessStatusReport,
-    RestartGroupRequest, RestartProcessRequest, SignalReport, SilenceReport, StatusReport,
+    DefinitionReport, EnvGroupReport, EnvLevelReport, EnvProcessReport, EnvRequest, EnvSourceInfo,
+    EnvSourceKindReport, EnvStartReport, EnvToolReport, FiguresReport, GroupReport,
+    GroupStatusReport, GroupSummary, GroupsReport, LeftOutReport, LogEntry, LogFormatReport,
+    LogSourceReport, LogsReport, LogsRequest, MutationReport, OutputKindReport, ProcessKind,
+    ProcessKindOfRun, ProcessReport, ProcessStatusReport, RecordWriterReport, RecordingInfo,
+    RecordingStateReport, RecordsOutcomes, RecordsRequest, RecordsTarget, RecordsToolReport,
+    RestartGroupRequest, RestartProcessRequest, RunEndReport, RunKindReport, RunRecordReport,
+    SignalReport, SilenceReport, SpawnedReport, StartCauseReport, StatusReport, StopReasonReport,
+    StoreReadReport,
 };

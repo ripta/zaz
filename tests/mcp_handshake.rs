@@ -153,6 +153,7 @@ fn mcp_tools_list_advertises_all_tools() {
         "zaz_restart_process",
         "zaz_restart_all",
         "zaz_reload_config",
+        "zaz_records",
     ] {
         assert!(
             names.contains(&expected),
@@ -163,7 +164,7 @@ fn mcp_tools_list_advertises_all_tools() {
         !names.iter().any(|n| n.contains("shutdown")),
         "shutdown tool must not be advertised; got {names:?}"
     );
-    assert_eq!(names.len(), 9, "expected exactly nine tools, got {names:?}");
+    assert_eq!(names.len(), 10, "expected exactly ten tools, got {names:?}");
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
