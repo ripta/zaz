@@ -11,13 +11,18 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use support::{stderr_string, stdout_string, zaz_bin};
+use support::{own_uid, reap_daemons, run_bounded, stderr_string, stdout_string, zaz_bin};
 use tempfile::TempDir;
 
 const REFUSED: &str = "can be written by other users";
 
 const CONFIG: &str =
     "[[group]]\nname = \"g\"\npatterns = []\n\n[[group.daemon]]\nname = \"d\"\ncommand = \"sleep 600\"\n";
+
+/// The fallback's name, which comes from the uid the test runs as.
+fn fallback_name() -> String {
+    format!("zaz-{}", own_uid())
+}
 
 /// A project, a `HOME`, and a fallback of this test's own.
 struct Fixture {
@@ -28,10 +33,11 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let temp = TempDir::new().unwrap();
-        // Socket paths are short of room, so the names are too.
-        let fallback = temp.path().join("zaz-t");
+        // Socket paths are short of room, so the other names are short too.
+        let fallback = temp.path().join(fallback_name());
 
-        for dir in ["zaz-t", "p", "h"] {
+        std::fs::create_dir(&fallback).unwrap();
+        for dir in ["p", "h"] {
             std::fs::create_dir(temp.path().join(dir)).unwrap();
         }
         std::fs::write(temp.path().join("p/zaz.toml"), CONFIG).unwrap();
@@ -59,20 +65,22 @@ impl Fixture {
             .env_remove("XDG_STATE_HOME")
             .env("XDG_CONFIG_HOME", self.path("cfg"))
             .env("ZAZ_TEST_TMP_DIR", self.temp.path())
-            .env("USER", "t")
             .stdin(Stdio::null());
         command
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        self.command(args).output().expect("run zaz")
+        run_bounded(&mut self.command(args))
     }
 
     fn run_with_home(&self, args: &[&str]) -> Output {
-        self.command(args)
-            .env("HOME", self.path("h"))
-            .output()
-            .expect("run zaz")
+        run_bounded(self.command(args).env("HOME", self.path("h")))
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        reap_daemons(self.temp.path());
     }
 }
 
@@ -137,11 +145,12 @@ fn a_socket_path_is_refused_however_it_is_spelled() {
     std::os::unix::fs::symlink(fixture.temp.path(), fixture.path("alias")).unwrap();
     std::os::unix::fs::symlink(&fixture.fallback, fixture.path("shortcut")).unwrap();
 
+    let name = fallback_name();
     for socket in [
-        fixture.path("alias/zaz-t/x.sock"),
+        fixture.path("alias").join(&name).join("x.sock"),
         fixture.path("shortcut/x.sock"),
-        fixture.path("p/../zaz-t/x.sock"),
-        PathBuf::from("../zaz-t/x.sock"),
+        fixture.path("p/..").join(&name).join("x.sock"),
+        Path::new("..").join(&name).join("x.sock"),
     ] {
         let output = fixture.run_with_home(&["--socket", socket.to_str().unwrap(), "status"]);
         assert_refused(&socket.display().to_string(), &output, &fixture.fallback);
@@ -149,12 +158,12 @@ fn a_socket_path_is_refused_however_it_is_spelled() {
 
     // A bare name has no parent to compare. It is in the fallback when that is where the command
     // runs.
-    let output = fixture
-        .command(&["--socket", "x.sock", "status"])
-        .current_dir(&fixture.fallback)
-        .env("HOME", fixture.path("h"))
-        .output()
-        .unwrap();
+    let output = run_bounded(
+        fixture
+            .command(&["--socket", "x.sock", "status"])
+            .current_dir(&fixture.fallback)
+            .env("HOME", fixture.path("h")),
+    );
     assert_refused("x.sock", &output, &fixture.fallback);
 }
 
@@ -163,12 +172,60 @@ fn a_log_file_in_a_refused_fallback_is_not_written() {
     let fixture = Fixture::new();
     fixture.set_mode(0o777);
     std::os::unix::fs::symlink(fixture.temp.path(), fixture.path("alias")).unwrap();
-    let log = fixture.path("alias/zaz-t/x.log");
+    let log = fixture.path("alias").join(fallback_name()).join("x.log");
 
     let output = fixture.run_with_home(&["--log-file", log.to_str().unwrap(), "status"]);
 
     assert_refused("--log-file", &output, &fixture.fallback);
     assert!(!fixture.fallback.join("x.log").exists());
+}
+
+/// A group member may have left anything in it, so it is refused and not tightened.
+#[test]
+fn a_group_writable_fallback_of_the_users_own_is_refused() {
+    let fixture = Fixture::new();
+    fixture.set_mode(0o775);
+
+    let output = fixture.run(&["status"]);
+
+    assert_refused("0775", &output, &fixture.fallback);
+    let mode = std::fs::metadata(&fixture.fallback).unwrap().permissions();
+    assert_eq!(mode.mode() & 0o777, 0o775);
+}
+
+/// Catches a fallback named from `USER`. A daemon and a client that disagree about it would then
+/// look in different directories.
+#[test]
+fn a_daemon_and_its_clients_meet_whatever_user_says() {
+    let fixture = Fixture::new();
+    let command = |args: &[&str], user: Option<&str>| {
+        let mut command = fixture.command(args);
+        match user {
+            Some(user) => command.env("USER", user),
+            None => command.env_remove("USER"),
+        };
+        run_bounded(&mut command)
+    };
+
+    let started = command(&["start"], Some("a"));
+    assert!(started.status.success(), "{}", stderr_string(&started));
+
+    for user in [Some("b"), None] {
+        let status = command(&["status"], user);
+        let shown = stdout_string(&status) + &stderr_string(&status);
+
+        assert_eq!(status.status.code(), Some(0), "USER={user:?}: {shown}");
+    }
+
+    let sockets = std::fs::read_dir(&fixture.fallback)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "sock"))
+        .count();
+    assert_eq!(sockets, 1);
+
+    let stopped = command(&["stop"], Some("b"));
+    assert!(stopped.status.success(), "{}", stderr_string(&stopped));
 }
 
 #[test]
@@ -180,8 +237,8 @@ fn a_symlinked_fallback_is_refused_through_either_spelling() {
     std::os::unix::fs::symlink(fixture.temp.path(), fixture.path("alias")).unwrap();
 
     for socket in [
-        fixture.path("zaz-t/x.sock"),
-        fixture.path("alias/zaz-t/x.sock"),
+        fixture.fallback.join("x.sock"),
+        fixture.path("alias").join(fallback_name()).join("x.sock"),
     ] {
         let output = fixture.run_with_home(&["--socket", socket.to_str().unwrap(), "status"]);
         let stderr = stderr_string(&output);
@@ -259,11 +316,14 @@ fn an_mcp_tool_names_a_refused_fallback() {
 fn a_launch_refused_while_it_waits_for_the_first_reply_exits_1() {
     let fixture = Fixture::new();
     let daemon = fixture.path("daemon.sh");
-    std::fs::write(
-        &daemon,
-        "#!/bin/sh\nchmod 777 \"$ZAZ_TEST_TMP_DIR/zaz-t\"\nexec sleep 600\n",
-    )
-    .unwrap();
+    // The stand-in ends by itself once the fixture is gone, so a launcher that fails to kill it
+    // leaves nothing behind.
+    let script = format!(
+        "#!/bin/sh\nchmod 777 \"$ZAZ_TEST_TMP_DIR/{}\"\n\
+         while [ -d \"$ZAZ_TEST_TMP_DIR\" ]; do sleep 1; done\n",
+        fallback_name()
+    );
+    std::fs::write(&daemon, script).unwrap();
     std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
     let socket = fixture.fallback.join("x.sock");
     let socket = socket.to_str().unwrap();
@@ -271,13 +331,13 @@ fn a_launch_refused_while_it_waits_for_the_first_reply_exits_1() {
     for args in [&["mcp", "--autostart"][..], &[]] {
         fixture.set_mode(0o700);
 
-        let output = fixture
-            .command(&["--socket", socket])
-            .args(args)
-            .env("HOME", fixture.path("h"))
-            .env("CARGO_BIN_EXE_zaz", &daemon)
-            .output()
-            .expect("run zaz");
+        let output = run_bounded(
+            fixture
+                .command(&["--socket", socket])
+                .args(args)
+                .env("HOME", fixture.path("h"))
+                .env("CARGO_BIN_EXE_zaz", &daemon),
+        );
 
         assert_refused(&format!("{args:?}"), &output, &fixture.fallback);
     }
@@ -288,11 +348,11 @@ fn a_launch_refused_while_it_waits_for_the_first_reply_exits_1() {
 fn a_fallback_that_cannot_be_made_is_not_worded_as_a_bind() {
     let fixture = Fixture::new();
 
-    let output = fixture
-        .command(&["start"])
-        .env("ZAZ_TEST_TMP_DIR", fixture.path("missing"))
-        .output()
-        .expect("run zaz");
+    let output = run_bounded(
+        fixture
+            .command(&["start"])
+            .env("ZAZ_TEST_TMP_DIR", fixture.path("missing")),
+    );
     let stderr = stderr_string(&output);
 
     assert_eq!(output.status.code(), Some(1), "{stderr}");

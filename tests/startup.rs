@@ -633,8 +633,8 @@ fn a_daemon_started_right_after_stop_gets_the_socket() {
 /// A path under the working directory can sit inside a watched tree. `HOME` is the temp root, to
 /// keep the derived socket path short enough to bind.
 ///
-/// This cannot cover a relative `HOME`: the fallback is then a fixed directory under `/tmp`,
-/// which a test must not share. The path choice has its own unit tests.
+/// This does not cover a relative `HOME`: the fallback is then a fixed directory under `/tmp`,
+/// which a test must not share. `fallback_guard.rs` puts its own fallback elsewhere.
 #[test]
 fn start_keeps_its_output_log_out_of_the_working_directory() {
     let temp = TempDir::new().unwrap();

@@ -135,6 +135,22 @@ pub(crate) async fn check_daemon_availability(
     }
 }
 
+/// Take `socket_path`'s lock.
+///
+/// A lock that another user's daemon holds cannot be opened. So a failure is reported as the
+/// socket's refusal when a connect is refused, and as itself otherwise.
+pub(crate) async fn lock_socket(socket_path: &Path) -> Result<DaemonLock, DaemonError> {
+    let failed = match DaemonLock::acquire(socket_path) {
+        Ok(lock) => return Ok(lock),
+        Err(e) => e,
+    };
+
+    match tokio::time::timeout(Duration::from_secs(1), Client::connect(socket_path)).await {
+        Ok(Err(e)) if e.is_refusal() => Err(e),
+        _ => Err(failed),
+    }
+}
+
 #[cfg(test)]
 pub(crate) async fn is_daemon_responsive(socket_path: &Path, timeout: Duration) -> bool {
     check_daemon_availability(socket_path, timeout)

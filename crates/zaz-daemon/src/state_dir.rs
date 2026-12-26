@@ -64,10 +64,10 @@ fn resolve(xdg_state_home: Option<OsString>, home: Option<OsString>) -> Option<P
     absolute(xdg_state_home).or_else(|| absolute(home).map(|home| home.join(".local/state")))
 }
 
+/// The fallback is named by the uid that must own it. A daemon and its clients then agree on it
+/// whatever their environment holds, and two users never want the same directory.
 fn fallback_dir() -> PathBuf {
-    let user = std::env::var("USER").unwrap_or_else(|_| "unknown".to_string());
-
-    tmp_dir().join(format!("zaz-{user}"))
+    tmp_dir().join(format!("zaz-{}", nix::unistd::geteuid()))
 }
 
 /// Where the fallback sits.
