@@ -1,6 +1,7 @@
 //! PTY (pseudo-terminal) support for interactive processes.
 
 use crate::reaper::{Ended, Leader};
+use crate::shell;
 use crate::{ProcessError, SignalHandler};
 use nix::sys::signal::Signal;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -116,13 +117,12 @@ impl ManagedChild {
     pub(crate) fn spawn_piped(mut command: std::process::Command) -> Result<Self, ProcessError> {
         use std::os::unix::process::CommandExt;
 
-        let mut child = command
+        command
             .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(ProcessError::Spawn)?;
+            .stderr(Stdio::piped());
+        let mut child = shell::spawn(&mut command).map_err(ProcessError::Spawn)?;
 
         let pid = child.id();
         let leader = Leader::new(pid);

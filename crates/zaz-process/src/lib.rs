@@ -11,6 +11,7 @@ mod launcher;
 mod pty;
 mod reaper;
 mod service;
+mod shell;
 mod signal;
 mod task;
 
