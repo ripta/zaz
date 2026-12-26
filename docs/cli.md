@@ -482,8 +482,22 @@ groups it names, and groups that wait for nothing start together. When a task
 fails, the other tasks keep running. Only the groups that depend on the failed
 group, directly or through another group, are skipped.
 
-Exits `0` only if every task in every group exits cleanly; `1` if any task
-fails.
+Exits `0` only if every task in every group exits cleanly within its limit;
+`1` if any task fails.
+
+A run that passes its [`run_timeout`](configuration.md#time-limits) is stopped,
+and its task fails. That holds even if the command then exits `0`. `zaz task`
+takes no limit flag, and uses the limits in the config. The console prints the
+reason, after the task's silenced lines when it has any:
+
+```text
+[test] failed: stopped after passing its run_timeout of 15m
+```
+
+A run on `"auto"` that passes 30 minutes prints one warning to the console.
+`zaz task` serves no socket for a `zaz reload` to reach, so the warning ends
+differently: `To bound later runs, set run_timeout to a duration. Press Ctrl-C
+to stop this run.`
 
 The console leaves out lines hidden by [`silence`](configuration.md#silence).
 When a task fails, its silenced lines print after it exits, under a header:
@@ -753,13 +767,18 @@ group does not exist, or when the daemon API returns an error.
 
 Strict-mutating: tells a running daemon to reread its config file, validate
 it, and apply diffs. Reload preserves the daemon process and its socket;
-running daemons stay up if their definitions did not change. Reload does
-not re-run startup tasks — use `zaz restart` for that.
+running daemons stay up if their definitions did not change. Reload runs
+the startup tasks of each group it adds or rebuilds. Use `zaz restart` to
+rerun those of the other groups.
 
 Reload returns once the services it stopped are gone. A service that ignores
 its stop holds the reload until its `stop_timeout` force kills it. The reply
 does not wait for a rebuilt service's `delay` or `cleanup_command`. Those
 start in the background.
+
+Reload applies a changed `run_timeout` to task runs in flight, and can stop one
+at once. See
+[Changing the limit of a run in flight](configuration.md#changing-the-limit-of-a-run-in-flight).
 
 Exits `1` when no daemon is running on the resolved socket or when the new
 config fails validation; the running daemon keeps its previous config in
@@ -832,6 +851,8 @@ Validation error codes (from `crates/zaz-config/src/error.rs`):
 | `zero_restart_hold` | Service sets a `restart_hold` of zero. |
 | `invalid_restart_hold` | Service sets a `restart_hold` that is not `"off"`, `"until_ready"`, or a duration. |
 | `zero_ready_poll_interval` | Service sets a `ready_poll_interval` of zero. |
+| `zero_run_timeout` | A task or `[settings]` sets a `run_timeout` of zero. |
+| `invalid_run_timeout` | A task or `[settings]` sets a `run_timeout` that is not `"auto"` or a duration. |
 | `env_command_timeout_without_command` | `env_command_timeout` is set and no `env_command` exists. |
 | `env_watch_without_command` | `env_watch` at a level with no `env_command`. |
 | `env_command_file_builtin` | An `env_command` references a file-context built-in. |

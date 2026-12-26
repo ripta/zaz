@@ -16,7 +16,7 @@ use zaz_daemon::{
     EngineCommand, EpochMillis, LockHolder, RunRecord, Server,
 };
 use zaz_mcp::McpError;
-use zaz_process::{CancelHandle, DaemonLauncher, LaunchHandle, TERMINATE_GRACE};
+use zaz_process::{CancelHandle, DaemonLauncher, LaunchHandle, KILL_GRACE, TERMINATE_GRACE};
 
 mod env_view;
 mod lifeline;
@@ -1067,7 +1067,7 @@ async fn run_tasks(config_path: &Path) -> Result<()> {
                 .is_err()
             {
                 task_groups.kill();
-                let _ = tokio::time::timeout(Duration::from_secs(1), engine.wait_for_tasks()).await;
+                let _ = tokio::time::timeout(KILL_GRACE, engine.wait_for_tasks()).await;
             }
 
             let _ = shutdown_or_interrupt(&mut engine, &mut signals).await;

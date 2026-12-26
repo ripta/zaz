@@ -12,11 +12,14 @@
 //! A run tracked with [`crate::StreamingRun::tracked_in`] keeps its group recorded, and its leader
 //! unreaped, while a stop may still have a signal to send. The group ID cannot be recycled
 //! meanwhile, so the stop's SIGKILL reaches a member that outlived the leader.
+//!
+//! A stop covers the whole registry, or one run through its [`RunStop`].
 
 use nix::sys::signal::Signal;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::capture::leader_has_exited;
 use crate::SignalHandler;
 
 /// The process groups of the commands that are running now, and the commands about to run.
@@ -27,17 +30,47 @@ pub struct GroupRegistry {
 
 #[derive(Debug, Default)]
 struct State {
-    groups: HashSet<u32>,
+    /// The recorded groups. The key is never reused, so a handle to a run that is over cannot
+    /// reach a later run that was given the same group ID.
+    groups: HashMap<u64, Tracked>,
+    last_key: u64,
     reserved: usize,
 
-    /// The strongest signal a stop has sent. SIGKILL is never replaced by SIGTERM.
+    /// The strongest signal a stop of the registry has sent. SIGKILL is never replaced by
+    /// SIGTERM.
     stop: Option<Signal>,
+}
+
+#[derive(Debug)]
+struct Tracked {
+    pgid: u32,
+
+    /// The strongest signal a stop of this run alone has sent.
+    stop: Option<Signal>,
+}
+
+/// The stronger of two stops.
+fn stronger(a: Option<Signal>, b: Option<Signal>) -> Option<Signal> {
+    if a == Some(Signal::SIGKILL) || b.is_none() {
+        a
+    } else {
+        b
+    }
 }
 
 /// Removes its group from the registry when dropped.
 #[derive(Debug)]
 pub struct GroupGuard {
     state: Arc<Mutex<State>>,
+    key: u64,
+}
+
+/// Stops one recorded run. It signals only while the run's group is recorded, which ends before
+/// the leader is reaped, so it never reaches a recycled group ID.
+#[derive(Debug, Clone)]
+pub struct RunStop {
+    state: Arc<Mutex<State>>,
+    key: u64,
     pgid: u32,
 }
 
@@ -66,7 +99,9 @@ impl GroupRegistry {
     /// signal at once.
     pub fn track(&self, pgid: u32) -> GroupGuard {
         let mut state = lock(&self.state);
-        state.groups.insert(pgid);
+        state.last_key += 1;
+        let key = state.last_key;
+        state.groups.insert(key, Tracked { pgid, stop: None });
 
         if let Some(signal) = state.stop {
             let _ = SignalHandler::send_to_group(pgid as i32, signal);
@@ -74,7 +109,7 @@ impl GroupRegistry {
 
         GroupGuard {
             state: Arc::clone(&self.state),
-            pgid,
+            key,
         }
     }
 
@@ -92,7 +127,11 @@ impl GroupRegistry {
 
     /// The recorded groups, in no particular order.
     pub fn pgids(&self) -> Vec<u32> {
-        lock(&self.state).groups.iter().copied().collect()
+        lock(&self.state)
+            .groups
+            .values()
+            .map(|tracked| tracked.pgid)
+            .collect()
     }
 
     /// Send SIGTERM to every recorded group, and to every group tracked from now on.
@@ -115,8 +154,8 @@ impl GroupRegistry {
             state.stop = Some(signal);
         }
 
-        for pgid in state.groups.iter() {
-            let _ = SignalHandler::send_to_group(*pgid as i32, signal);
+        for tracked in state.groups.values() {
+            let _ = SignalHandler::send_to_group(tracked.pgid as i32, signal);
         }
     }
 }
@@ -124,7 +163,18 @@ impl GroupRegistry {
 impl GroupGuard {
     /// The strongest signal a stop has sent to this group, if any.
     pub fn stop(&self) -> Option<Signal> {
-        lock(&self.state).stop
+        lock(&self.state).stop_of(self.key)
+    }
+
+    /// A handle that stops this run alone. None once the group is no longer recorded.
+    pub fn stopper(&self) -> Option<RunStop> {
+        let pgid = lock(&self.state).groups.get(&self.key)?.pgid;
+
+        Some(RunStop {
+            state: Arc::clone(&self.state),
+            key: self.key,
+            pgid,
+        })
     }
 
     /// Remove the group from the registry, and return the strongest signal a stop sent it.
@@ -133,15 +183,75 @@ impl GroupGuard {
     /// that landed earlier is always reported.
     pub fn release(self) -> Option<Signal> {
         let mut state = lock(&self.state);
-        state.groups.remove(&self.pgid);
+        let stop = state.stop_of(self.key);
+        state.groups.remove(&self.key);
 
-        state.stop
+        stop
+    }
+}
+
+impl State {
+    fn stop_of(&self, key: u64) -> Option<Signal> {
+        let own = self.groups.get(&key).and_then(|tracked| tracked.stop);
+
+        stronger(self.stop, own)
+    }
+}
+
+impl RunStop {
+    /// The run's process group ID.
+    pub fn pgid(&self) -> u32 {
+        self.pgid
+    }
+
+    /// Whether the run's command is still going: its group is recorded, its leader has not
+    /// exited, and no stop of the registry has begun.
+    pub fn is_running(&self) -> bool {
+        self.running(&lock(&self.state))
+    }
+
+    /// Send SIGTERM to this run's group, if its command is still going.
+    ///
+    /// `claim` runs before the signal, under the registry's lock. It records why the run is being
+    /// stopped, and returns false to leave the run to a stop that claimed it first. Returns whether
+    /// the signal was sent. Follow it with [`RunStop::kill`] once the grace period is over.
+    pub fn terminate(&self, claim: impl FnOnce() -> bool) -> bool {
+        let mut state = lock(&self.state);
+        if !self.running(&state) || !claim() {
+            return false;
+        }
+
+        self.signal(&mut state, Signal::SIGTERM);
+
+        true
+    }
+
+    /// Send SIGKILL to this run's group, if it is still recorded. Members that outlived the
+    /// leader get it too.
+    pub fn kill(&self) {
+        self.signal(&mut lock(&self.state), Signal::SIGKILL);
+    }
+
+    fn running(&self, state: &State) -> bool {
+        state.stop.is_none()
+            && state.groups.contains_key(&self.key)
+            // A recorded leader is unreaped, so a failed check does not mean it is gone.
+            && !leader_has_exited(self.pgid).unwrap_or(false)
+    }
+
+    fn signal(&self, state: &mut State, signal: Signal) {
+        let Some(tracked) = state.groups.get_mut(&self.key) else {
+            return;
+        };
+
+        tracked.stop = stronger(tracked.stop, Some(signal));
+        let _ = SignalHandler::send_to_group(tracked.pgid as i32, signal);
     }
 }
 
 impl Drop for GroupGuard {
     fn drop(&mut self) {
-        lock(&self.state).groups.remove(&self.pgid);
+        lock(&self.state).groups.remove(&self.key);
     }
 }
 
@@ -239,5 +349,122 @@ mod tests {
             let status = child.wait().unwrap();
             assert_eq!(status.signal(), Some(expected), "{stops:?}");
         }
+    }
+
+    /// A child in a group of its own, killed and reaped however its test ends.
+    struct Sleeper(std::process::Child);
+
+    impl std::ops::Deref for Sleeper {
+        type Target = std::process::Child;
+
+        fn deref(&self) -> &std::process::Child {
+            &self.0
+        }
+    }
+
+    impl std::ops::DerefMut for Sleeper {
+        fn deref_mut(&mut self) -> &mut std::process::Child {
+            &mut self.0
+        }
+    }
+
+    impl Drop for Sleeper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn sleeper() -> Sleeper {
+        Sleeper(
+            Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn wait_for_exit(pid: u32) {
+        while !leader_has_exited(pid).unwrap() {
+            std::thread::yield_now();
+        }
+    }
+
+    /// Catches a stop of one run that reaches another run, or latches the whole registry.
+    #[test]
+    fn a_run_stop_signals_its_own_group_and_no_other() {
+        let registry = GroupRegistry::new();
+        let mut stopped = sleeper();
+        let mut kept = sleeper();
+        let stopped_guard = registry.track(stopped.id());
+        let kept_guard = registry.track(kept.id());
+
+        assert!(stopped_guard.stopper().unwrap().terminate(|| true));
+        assert_eq!(stopped.wait().unwrap().signal(), Some(libc::SIGTERM));
+
+        assert_eq!(stopped_guard.stop(), Some(Signal::SIGTERM));
+        assert_eq!(kept_guard.stop(), None);
+        assert!(!registry.is_stopping());
+        assert!(kept.try_wait().unwrap().is_none());
+
+        kept.kill().unwrap();
+        kept.wait().unwrap();
+    }
+
+    /// Catches a stop that signals a group after its run left the registry, when the group ID may
+    /// belong to a later run, and one that claims a run whose leader already exited.
+    #[test]
+    fn a_run_stop_does_nothing_once_the_run_is_over() {
+        let registry = GroupRegistry::new();
+        let mut child = sleeper();
+        let guard = registry.track(child.id());
+        let stop = guard.stopper().unwrap();
+        assert_eq!(guard.release(), None);
+
+        // The same group ID, recorded again the way a later run would record it.
+        let later = registry.track(child.id());
+        assert!(!stop.is_running());
+        assert!(!stop.terminate(|| panic!("claimed a released run")));
+        stop.kill();
+        assert_eq!(later.stop(), None);
+        assert!(child.try_wait().unwrap().is_none());
+
+        child.kill().unwrap();
+        wait_for_exit(child.id());
+        let exited = later.stopper().unwrap();
+        assert!(!exited.terminate(|| panic!("claimed an exited run")));
+
+        child.wait().unwrap();
+    }
+
+    /// Catches a stop that signals before the reason is recorded, or over a reason that was there
+    /// first, or during a stop of the whole registry.
+    #[test]
+    fn a_run_stop_is_claimed_before_it_signals_and_yields_to_an_earlier_stop() {
+        let registry = GroupRegistry::new();
+        let mut child = sleeper();
+        let guard = registry.track(child.id());
+        let stop = guard.stopper().unwrap();
+
+        assert!(!stop.terminate(|| false));
+        assert_eq!(guard.stop(), None);
+
+        assert!(stop.terminate(|| {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "signalled before the claim"
+            );
+            true
+        }));
+        child.wait().unwrap();
+
+        let mut other = sleeper();
+        registry.kill();
+        let other_guard = registry.track(other.id());
+        let other_stop = other_guard.stopper().unwrap();
+        assert!(!other_stop.terminate(|| panic!("claimed a run the registry is stopping")));
+        assert_eq!(other_guard.stop(), Some(Signal::SIGKILL));
+        other.wait().unwrap();
     }
 }

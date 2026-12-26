@@ -84,7 +84,7 @@ impl<'de> Deserialize<'de> for HumanDuration {
             where
                 E: de::Error,
             {
-                humantime::parse_duration(value)
+                parse_duration(value)
                     .map(HumanDuration)
                     .map_err(|e| de::Error::custom(format!("invalid duration '{}': {}", value, e)))
             }
@@ -109,6 +109,57 @@ impl<'de> Deserialize<'de> for HumanDuration {
         }
 
         deserializer.deserialize_any(HumanDurationVisitor)
+    }
+}
+
+/// Read a duration string, such as `1m30s`, reporting every value too large for a `Duration` as an
+/// error.
+///
+/// humantime panics on some sums past the largest `Duration` rather than failing. It is given one
+/// part at a time, which cannot panic, and the parts are added here with a check.
+fn parse_duration(value: &str) -> Result<Duration, String> {
+    // A part ends where humantime would add it to the sum: before a digit that follows a unit, or
+    // before whatever follows a unit and a space.
+    let mut starts = vec![0];
+    let mut after_unit = false;
+    let mut after_space = false;
+    for (at, c) in value.char_indices() {
+        if after_unit && !c.is_whitespace() && (after_space || c.is_ascii_digit()) {
+            starts.push(at);
+        }
+        after_space = c.is_whitespace();
+        if !after_space {
+            after_unit = c.is_alphabetic();
+        }
+    }
+
+    let ends = starts.iter().skip(1).copied().chain([value.len()]);
+    let mut total = Duration::ZERO;
+    for (start, end) in starts.iter().copied().zip(ends) {
+        // humantime takes a lone `0` as a whole value. As the last of several parts it lacks a
+        // unit, and the space keeps it read that way.
+        let part = match &value[start..end] {
+            "0" if start > 0 => "0 ",
+            part => part,
+        };
+        let part = humantime::parse_duration(part).map_err(|e| at_offset(e, start).to_string())?;
+        total = total
+            .checked_add(part)
+            .ok_or_else(|| "number is too large".to_string())?;
+    }
+
+    Ok(total)
+}
+
+/// A humantime error for a part that starts at `start`, with its position counted from the start
+/// of the whole value.
+fn at_offset(error: humantime::DurationError, start: usize) -> humantime::DurationError {
+    use humantime::DurationError;
+
+    match error {
+        DurationError::InvalidCharacter(at) => DurationError::InvalidCharacter(start + at),
+        DurationError::NumberExpected(at) => DurationError::NumberExpected(start + at),
+        other => other,
     }
 }
 
@@ -225,6 +276,115 @@ impl<'de> Deserialize<'de> for RestartHold {
     }
 }
 
+/// How long a task run may take before it is stopped.
+///
+/// Written as `"auto"`, or a duration in either form [`HumanDuration`] takes.
+///
+/// Anything else is kept as [`Invalid`](Self::Invalid) rather than failing the parse, and so is a
+/// zero duration as [`After`](Self::After). Validation rejects both, where it can name what holds
+/// them. A config that was only parsed can still hold either one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RunTimeout {
+    /// The limit zaz chooses. A later zaz may choose it differently.
+    #[default]
+    Auto,
+    /// Stop a run that has taken this long.
+    After(Duration),
+    /// A value that is neither form, as written.
+    Invalid(String),
+}
+
+impl RunTimeout {
+    /// Read a value that is not the keyword, by the rules every duration field follows.
+    fn from_duration<'de, T>(value: T) -> Self
+    where
+        T: IntoDeserializer<'de, serde::de::value::Error> + fmt::Display + Copy,
+    {
+        HumanDuration::deserialize(value.into_deserializer()).map_or_else(
+            |_| Self::Invalid(value.to_string()),
+            |duration| Self::After(duration.as_duration()),
+        )
+    }
+}
+
+impl fmt::Display for RunTimeout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::After(duration) => humantime::format_duration(*duration).fmt(f),
+            Self::Invalid(value) => f.write_str(value),
+        }
+    }
+}
+
+impl Serialize for RunTimeout {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for RunTimeout {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        use serde::de::{self, Visitor};
+
+        struct RunTimeoutVisitor;
+
+        impl<'de> Visitor<'de> for RunTimeoutVisitor {
+            type Value = RunTimeout;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("\"auto\" or a duration")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<RunTimeout, E>
+            where
+                E: de::Error,
+            {
+                Ok(match value {
+                    "auto" => RunTimeout::Auto,
+                    _ => RunTimeout::from_duration(value),
+                })
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<RunTimeout, E>
+            where
+                E: de::Error,
+            {
+                Ok(RunTimeout::from_duration(value))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<RunTimeout, E>
+            where
+                E: de::Error,
+            {
+                Ok(RunTimeout::from_duration(value))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<RunTimeout, E>
+            where
+                E: de::Error,
+            {
+                Ok(RunTimeout::Invalid(format!("{value:?}")))
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<RunTimeout, E>
+            where
+                E: de::Error,
+            {
+                Ok(RunTimeout::Invalid(value.to_string()))
+            }
+        }
+
+        deserializer.deserialize_any(RunTimeoutVisitor)
+    }
+}
+
 /// Root configuration structure.
 ///
 /// The derived `Deserialize` impls accept unknown keys. Only the crate's entry points, which are
@@ -296,6 +456,10 @@ pub struct Settings {
     /// 120 seconds. Setting this without an `env_command` anywhere is a validation error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_command_timeout: Option<HumanDuration>,
+
+    /// The time limit of a task run whose task sets none. Unset reads as `"auto"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_timeout: Option<RunTimeout>,
 }
 
 impl Default for Settings {
@@ -310,6 +474,7 @@ impl Default for Settings {
             env_watch: Vec::new(),
             env_passthrough: Vec::new(),
             env_command_timeout: None,
+            run_timeout: None,
         }
     }
 }
@@ -420,6 +585,11 @@ pub struct TaskCommand {
     #[serde(default)]
     pub on_change_only: bool,
 
+    /// How long a run of this task may take before it is stopped. Unset falls back to the
+    /// `[settings]` value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_timeout: Option<RunTimeout>,
+
     /// Which output streams to hide from displays.
     #[serde(default)]
     pub silence: Silence,
@@ -459,6 +629,7 @@ impl TaskCommand {
             name: Some(name.into()),
             command: command.into(),
             on_change_only: false,
+            run_timeout: None,
             silence: Silence::None,
             working_dir: None,
             env_file: None,
@@ -474,6 +645,7 @@ impl TaskCommand {
             name: None,
             command: command.into(),
             on_change_only: false,
+            run_timeout: None,
             silence: Silence::None,
             working_dir: None,
             env_file: None,
@@ -784,4 +956,68 @@ pub enum Signal {
     Sigquit,
     Sigusr1,
     Sigusr2,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(value: &str) -> Result<HumanDuration, serde::de::value::Error> {
+        HumanDuration::deserialize(
+            IntoDeserializer::<serde::de::value::Error>::into_deserializer(value),
+        )
+    }
+
+    /// A sum past the largest `Duration` is a load error. Catches a parser panic, which takes the
+    /// daemon down on a config it should reject.
+    #[test]
+    fn a_duration_that_overflows_while_adding_is_an_error_not_a_panic() {
+        for value in [
+            "18446744073709551615s 1000ms",
+            "18446744073709551615s1000ms",
+            "18446744073709551615 s 500ms 500 ms",
+            "18446744073709551615s 1000ms soon",
+            "18446744073709551615s 1s",
+        ] {
+            let message = read(value).unwrap_err().to_string();
+
+            assert!(message.contains(value), "{message}");
+            assert!(message.contains("too large"), "{message}");
+        }
+    }
+
+    /// Catches the overflow check refusing what fits, or reading a sum as another value.
+    #[test]
+    fn a_duration_of_several_parts_that_fits_loads_as_their_sum() {
+        let cases = [
+            ("0", Duration::ZERO),
+            ("1m30s", Duration::from_secs(90)),
+            ("1h 2m 3s 4ms", Duration::from_millis(3_723_004)),
+            (" 1 m 30 s ", Duration::from_secs(90)),
+            ("1.5h", Duration::from_secs(5_400)),
+            (
+                "18446744073709551615s 999999999ns",
+                Duration::new(u64::MAX, 999_999_999),
+            ),
+        ];
+
+        for (value, expected) in cases {
+            assert_eq!(read(value).unwrap().0, expected, "{value}");
+        }
+    }
+
+    /// Reading a part at a time must reject what humantime rejects whole, for the same reason.
+    /// Catches a split that accepts a fragment, or reports a position within a part.
+    #[test]
+    fn a_bad_duration_of_several_parts_reports_what_humantime_reports_of_the_whole() {
+        for value in [
+            "", " ", "1m 0", "1s0", "1m sec", "1m !", "1m30x", "1m30s!", "1m 2..s",
+        ] {
+            let expected = humantime::parse_duration(value).unwrap_err().to_string();
+
+            let message = read(value).unwrap_err().to_string();
+
+            assert!(message.contains(&expected), "{value:?}: {message}");
+        }
+    }
 }

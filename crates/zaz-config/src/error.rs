@@ -337,6 +337,18 @@ pub enum ValidationErrorKind {
         /// The value as written.
         value: String,
     },
+    /// A task or `[settings]` sets a `run_timeout` of zero, which would stop every run at once.
+    ZeroRunTimeout {
+        /// What holds it, `settings` or a task such as `group 'api': task 'build'`.
+        owner: String,
+    },
+    /// A task or `[settings]` sets a `run_timeout` that is neither of its two forms.
+    InvalidRunTimeout {
+        /// What holds it, `settings` or a task such as `group 'api': task 'build'`.
+        owner: String,
+        /// The value as written.
+        value: String,
+    },
     /// `env_command_timeout` is set and no level of the config sets an `env_command`.
     EnvCommandTimeoutWithoutCommand,
     /// A level lists `env_watch` paths and sets no `env_command` of its own to re-run.
@@ -406,6 +418,8 @@ impl ValidationErrorKind {
             Self::ZeroReadyPollInterval { .. } => "zero_ready_poll_interval",
             Self::ZeroRestartHold { .. } => "zero_restart_hold",
             Self::InvalidRestartHold { .. } => "invalid_restart_hold",
+            Self::ZeroRunTimeout { .. } => "zero_run_timeout",
+            Self::InvalidRunTimeout { .. } => "invalid_run_timeout",
             Self::EnvCommandTimeoutWithoutCommand => "env_command_timeout_without_command",
             Self::EnvWatchWithoutCommand { .. } => "env_watch_without_command",
             Self::EnvCommandFileBuiltin { .. } => "env_command_file_builtin",
@@ -571,6 +585,10 @@ impl fmt::Display for ValidationErrorKind {
                     f,
                     "group '{group}': service '{service}' has an invalid restart_hold '{value}'"
                 )
+            }
+            Self::ZeroRunTimeout { owner } => write!(f, "{owner} has a zero run_timeout"),
+            Self::InvalidRunTimeout { owner, value } => {
+                write!(f, "{owner} has an invalid run_timeout '{value}'")
             }
             Self::EnvCommandTimeoutWithoutCommand => {
                 write!(

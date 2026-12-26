@@ -99,7 +99,7 @@ Desktop notification preferences. `enabled` is the master switch: when
 | Field | Type | Default | Notes |
 |-------|------|---------|-------|
 | `enabled` | bool | `false` | Master switch for desktop notifications. |
-| `on_failure` | bool | `true` | Notify when a task or service exits with a failure. |
+| `on_failure` | bool | `true` | Notify when a task or service exits with a failure, and when a task runs long. |
 | `on_success` | bool | `false` | Notify when a task completes successfully. |
 | `on_group_complete` | bool | `true` | Notify when every group has reached a steady state. |
 
@@ -110,6 +110,18 @@ on_failure = true
 on_success = false
 on_group_complete = true
 ```
+
+`on_failure` also covers a long task run. A run on the
+[`"auto"` limit](configuration.md#time-limits) that passes 30 minutes notifies
+once, while it is still running. For a task `test` in a group `backend`:
+
+- Title: `zaz: test still running`
+- Body: `Task test in backend has run for 30m, and will be stopped at 4h`
+
+A run stopped at its `run_timeout` notifies as a failure, and names the limit:
+
+- Title: `zaz: test failed`
+- Body: `Task test in backend was stopped after passing its run_timeout of 15m`
 
 ## `[log_storage]`
 
