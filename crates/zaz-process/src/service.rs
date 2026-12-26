@@ -468,6 +468,9 @@ pub struct Service {
     hook_outputs: Vec<HookOutput>,
     cleanup: Option<TrackedCleanup>,
     ready: Option<ReadyState>,
+
+    /// How long the process that runs now, or ran last, took to pass its readiness check.
+    ready_after: Option<Duration>,
     silence: LiveSilence,
 }
 
@@ -491,6 +494,7 @@ impl Service {
             hook_outputs: Vec::new(),
             cleanup: None,
             ready: None,
+            ready_after: None,
             silence,
         }
     }
@@ -836,6 +840,7 @@ impl Service {
                 ready.probe = Some(probe);
             } else if probe.passed.load(Ordering::Acquire) {
                 self.ready = None;
+                self.ready_after = Some(waited);
                 return ReadyPoll::Passed { waited };
             } else if let Some(failure) = probe.take_failure() {
                 ready.last_failure = Some(failure);
@@ -983,6 +988,7 @@ impl Service {
         self.kill_deadline = None;
         self.stop_requested = false;
         self.ready = None;
+        self.ready_after = None;
 
         Ok(true)
     }
@@ -1280,6 +1286,11 @@ impl Service {
         }
 
         true
+    }
+
+    /// How long the latest process took to pass its readiness check, when it did.
+    pub fn ready_after(&self) -> Option<Duration> {
+        self.ready_after
     }
 
     /// Check if the service is still running.

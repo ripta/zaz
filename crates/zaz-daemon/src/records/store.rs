@@ -187,7 +187,8 @@ fn raise(path: &Path, config_path: &Path, limits: &Limits) -> Result<(), Records
                  writer TEXT,
                  version TEXT,
                  trigger_kind TEXT,
-                 spawned TEXT
+                 spawned TEXT,
+                 ready_ms INTEGER
              );
              CREATE INDEX records_process ON records (kind, group_name, name, id);
              CREATE TABLE store (key TEXT PRIMARY KEY, value BLOB);",
@@ -202,6 +203,23 @@ fn raise(path: &Path, config_path: &Path, limits: &Limits) -> Result<(), Records
         )
         .map_err(sql_error(path))?;
         tx.pragma_update(None, "user_version", CURRENT_VERSION)
+            .map_err(sql_error(path))?;
+    }
+
+    tx.commit().map_err(sql_error(path))
+}
+
+/// Add the columns that a build before them left out. Older builds name the columns they insert,
+/// so they go on writing to the store.
+fn add_missing_columns(path: &Path, conn: &Connection) -> Result<(), RecordsError> {
+    if sqlite::has_column(conn, "records", "ready_ms").map_err(sql_error(path))? {
+        return Ok(());
+    }
+
+    // Looked at again under the write lock, since another process may have just added it.
+    let tx = sqlite::begin_immediate(conn).map_err(sql_error(path))?;
+    if !sqlite::has_column(&tx, "records", "ready_ms").map_err(sql_error(path))? {
+        tx.execute_batch("ALTER TABLE records ADD COLUMN ready_ms INTEGER")
             .map_err(sql_error(path))?;
     }
 
@@ -254,6 +272,8 @@ impl Store {
             let conn = open_db(path, OpenFlags::default(), limits)?;
 
             if check_version(path, &conn)? == CURRENT_VERSION {
+                add_missing_columns(path, &conn)?;
+
                 return Ok(Self {
                     conn,
                     lock,
@@ -304,9 +324,9 @@ impl Store {
                 .prepare_cached(
                     "INSERT INTO records (kind, group_name, name, command, started_ms,
                          finished_ms, duration_ms, end_kind, exit_code, signal, end_text,
-                         stop_reason, writer, version, trigger_kind, spawned)
+                         stop_reason, writer, version, trigger_kind, spawned, ready_ms)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                         ?16)",
+                         ?16, ?17)",
                 )
                 .map_err(sql_error(path))?;
 
@@ -323,7 +343,7 @@ impl Store {
                         record.command,
                         signed(record.started.as_millis()),
                         signed(record.finished.as_millis()),
-                        signed(u64::try_from(record.duration.as_millis()).unwrap_or(u64::MAX)),
+                        millis(record.duration),
                         end_kind,
                         exit_code,
                         signal,
@@ -333,6 +353,7 @@ impl Store {
                         env!("CARGO_PKG_VERSION"),
                         record.trigger.map(TriggerKind::as_str),
                         spawned,
+                        record.ready.map(millis),
                     ])
                     .map_err(sql_error(path))?;
             }
@@ -344,6 +365,10 @@ impl Store {
 
 fn signed(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn millis(duration: Duration) -> i64 {
+    signed(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
 }
 
 type EndColumns<'a> = (&'static str, Option<i32>, Option<i32>, Option<&'a str>);
@@ -393,6 +418,13 @@ fn parse_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRecord> {
         .and_then(|json| serde_json::from_str(&json).ok())
         .unwrap_or_default();
 
+    // A reader does not alter a store, so one written before this column has none to read.
+    let ready = match row.get::<_, Option<i64>>("ready_ms") {
+        Ok(value) => value.and_then(|v| u64::try_from(v).ok()),
+        Err(rusqlite::Error::InvalidColumnName(_)) => None,
+        Err(e) => return Err(e),
+    };
+
     Ok(StoredRecord {
         id: row.get("id")?,
         record: Record {
@@ -403,6 +435,7 @@ fn parse_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRecord> {
             started: EpochMillis::from_millis(unsigned("started_ms")?),
             finished: EpochMillis::from_millis(unsigned("finished_ms")?),
             duration: Duration::from_millis(unsigned("duration_ms")?),
+            ready: ready.map(Duration::from_millis),
             end: parse_end(row)?,
             stopper: text("stop_reason")?.map(|reason| Stopper::parse(&reason)),
             trigger: text("trigger_kind")?.map(|kind| TriggerKind::parse(&kind)),

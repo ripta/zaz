@@ -46,6 +46,9 @@ pub(super) struct RestartState {
     /// dependency.
     pub(super) at_once: bool,
 
+    /// What the services' processes record as their start, for the run in progress.
+    pub(super) run_trigger: Option<TriggerKind>,
+
     /// Set while the group's own tasks run for the restart it owes.
     pub(super) running_owed: Option<String>,
 
@@ -83,8 +86,9 @@ pub(super) struct OwedRerun {
 
 impl RestartState {
     /// Record how the run that begins now is carried out, in place of what an earlier run left.
-    pub(super) fn begin_run(&mut self, trigger_ctx: &TriggerContext) {
+    pub(super) fn begin_run(&mut self, trigger_ctx: &TriggerContext, trigger: TriggerKind) {
         self.at_once = trigger_ctx.acts_at_once;
+        self.run_trigger = Some(trigger);
         self.running_owed = match &trigger_ctx.source {
             TriggerSource::ServiceRestart { group } if trigger_ctx.runs_owed_restart => {
                 Some(group.clone())
@@ -879,7 +883,17 @@ impl Engine {
             return;
         };
 
-        let mut owed = OwedAction::new(group_name, group.generation, !group.services_started, true);
+        let trigger = match for_owed {
+            Some(_) => TriggerKind::ServiceRestart,
+            None => TriggerKind::FileChange,
+        };
+        let mut owed = OwedAction::new(
+            group_name,
+            group.generation,
+            !group.services_started,
+            true,
+            trigger,
+        );
         owed.for_owed = for_owed;
         self.owed_service_actions.push_back(owed);
     }
@@ -1095,7 +1109,7 @@ impl Engine {
         let signal_queued = self
             .owed_service_actions
             .iter()
-            .any(|owed| owed.group == group_name && owed.signals.contains(&idx));
+            .any(|owed| owed.group == group_name && owed.signals.iter().any(|&(at, _)| at == idx));
         let spawn_coming = start.is_some() || signal_queued;
 
         // Once the spawn is on its way, nothing the group or its dependencies do now blocks it.

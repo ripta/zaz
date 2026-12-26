@@ -9,6 +9,7 @@
 //! the order they were planned. A start waits only while the one it follows is still pending, so
 //! every way a start can end releases the ones behind it.
 
+use super::lifetimes::{self, Recording};
 use super::*;
 
 /// Why a service has a pending start.
@@ -44,8 +45,8 @@ pub(super) struct PlannedStarts {
     /// The id the planned starts share.
     pub(super) plan: u64,
 
-    /// The running services to signal for a restart.
-    pub(super) signals: Vec<usize>,
+    /// The running services to signal for a restart, each with what its restart is for.
+    pub(super) signals: Vec<(usize, TriggerKind)>,
 
     /// A hold kept back every restart, so the group restarts nothing yet.
     pub(super) all_held: bool,
@@ -65,6 +66,9 @@ pub(super) struct PendingStart {
     pub(super) generation: u64,
 
     pub(super) cause: StartCause,
+
+    /// What the spawned process records as its start.
+    pub(super) trigger: TriggerKind,
 
     /// The service's own start delay. A crash restart has none.
     pub(super) delay: Duration,
@@ -123,7 +127,7 @@ struct CleanupDriver {
 struct AdvanceContext<'a> {
     now: Instant,
     expander: &'a zaz_vars::Expander<'a>,
-    clock: &'a SharedClock,
+    to: Recording<'a>,
 
     /// The ids of the starts that are still pending, across every group.
     live: &'a mut HashSet<u64>,
@@ -198,13 +202,16 @@ pub(super) fn record_exit(
     idx: usize,
     exit: &zaz_process::ServiceExitInfo,
     now: Instant,
-    clock: &SharedClock,
+    to: Recording<'_>,
     next_id: &mut u64,
 ) -> String {
+    let finished = to.clock.now();
+    lifetimes::record_end(group, idx, exit, finished, to);
+
     let process = &mut group.state.services[idx];
     process.status = ProcessStatus::Backoff;
     process.pid = None;
-    process.last_finished_at = Some(clock.now());
+    process.last_finished_at = Some(finished);
     process.exit_code = exit.exit_code;
     process.duration_ms = Some(exit.duration.as_millis() as u64);
     process.last_finish_carried = false;
@@ -215,19 +222,23 @@ pub(super) fn record_exit(
     // respawn is that restart. One owed only for a dependency keeps its backoff.
     let mut held_restart = false;
 
-    let (id, plan, cause) = match group.pending_starts[idx].take() {
-        Some(old) => (old.id, old.plan, old.cause),
+    let (id, plan, cause, trigger) = match group.pending_starts[idx].take() {
+        Some(old) => (old.id, old.plan, old.cause, old.trigger),
         None => {
             held_restart = group.holds[idx].save;
 
-            let cause = if held_restart {
-                StartCause::Planned
+            let (cause, trigger) = if held_restart {
+                let held_for = group.holds[idx].trigger;
+                (
+                    StartCause::Planned,
+                    held_for.unwrap_or(TriggerKind::FileChange),
+                )
             } else {
-                StartCause::Crash
+                (StartCause::Crash, TriggerKind::CrashRestart)
             };
 
             *next_id += 1;
-            (*next_id, *next_id, cause)
+            (*next_id, *next_id, cause, trigger)
         }
     };
 
@@ -248,6 +259,7 @@ pub(super) fn record_exit(
         plan,
         generation: group.generation,
         cause,
+        trigger,
         delay: Duration::ZERO,
         phase: StartPhase::Delayed { due: now + delay },
         told: None,
@@ -448,6 +460,15 @@ fn spawn_start(
     cx: &mut AdvanceContext<'_>,
     fx: &mut StartEffects,
 ) {
+    // An exit nobody has recorded would lose its record to the spawn.
+    lifetimes::reap_service(group, idx, cx.to);
+
+    let Some(trigger) = group.pending_starts[idx]
+        .as_ref()
+        .map(|start| start.trigger)
+    else {
+        return;
+    };
     let service = &mut group.services[idx];
 
     let command = match cx.expander.expand(service.command_template()) {
@@ -477,6 +498,8 @@ fn spawn_start(
             let crashed = group.pending_starts[idx]
                 .as_ref()
                 .is_some_and(|start| start.cause == StartCause::Crash);
+            let started = cx.to.clock.now();
+            lifetimes::begin_lifetime(group, idx, trigger, started, cx.to);
 
             if let Some(start) = group.pending_starts[idx].take() {
                 cx.live.remove(&start.id);
@@ -501,7 +524,7 @@ fn spawn_start(
             hold.on_its_way = false;
 
             let process = &mut group.state.services[idx];
-            process.last_started_at = Some(cx.clock.now());
+            process.last_started_at = Some(started);
             process.pid = pid;
             process.status = if awaiting {
                 ProcessStatus::Starting
@@ -560,6 +583,12 @@ fn fail_start(
         return;
     };
     cx.live.remove(&start.id);
+
+    let why = match &failure {
+        StartFailure::Expansion(error) => format!("variable expansion failed: {error}"),
+        StartFailure::Spawn(error) => error.clone(),
+    };
+    lifetimes::never_spawned(group, idx, start.trigger, &why, cx.to);
 
     let service = &mut group.services[idx];
     let name = service.name().to_string();
@@ -727,6 +756,7 @@ impl Engine {
             .with_root(config_dir);
         let expander = zaz_vars::Expander::new(&var_context);
         let clock = self.clock.clone();
+        let recorder = self.recorder.clone();
 
         let mut fx = StartEffects::default();
         let mut moved = false;
@@ -735,7 +765,10 @@ impl Engine {
             let mut cx = AdvanceContext {
                 now,
                 expander: &expander,
-                clock: &clock,
+                to: Recording {
+                    clock: &clock,
+                    recorder: &recorder,
+                },
                 live: &mut live,
             };
 
@@ -911,7 +944,11 @@ impl Engine {
             return;
         };
 
-        let message = record_exit(group, idx, &exit, now, &clock, &mut self.next_start_id);
+        let to = Recording {
+            clock: &clock,
+            recorder: &self.recorder,
+        };
+        let message = record_exit(group, idx, &exit, now, to, &mut self.next_start_id);
         let name = group.services[idx].name().to_string();
 
         self.apply_start_effects(StartEffects {
@@ -931,6 +968,7 @@ impl Engine {
         idx: usize,
         plan: u64,
         chain: Option<&mut StartChain>,
+        trigger: TriggerKind,
         now: Instant,
     ) {
         // The process may have exited since the caller looked. A start planned over an exit nobody
@@ -965,6 +1003,7 @@ impl Engine {
             plan,
             generation: group.generation,
             cause: StartCause::Planned,
+            trigger,
             delay,
             phase,
             told: None,
@@ -990,7 +1029,13 @@ impl Engine {
         should_start: bool,
         chain: &mut StartChain,
     ) {
-        self.restart_services(group_name, should_start, false, chain);
+        self.restart_services(
+            group_name,
+            should_start,
+            false,
+            TriggerKind::ManualRestart,
+            chain,
+        );
     }
 
     /// Plan the start or restart of a group's services.
@@ -1008,18 +1053,20 @@ impl Engine {
         group_name: &str,
         should_start: bool,
         cascade: bool,
+        trigger: TriggerKind,
         chain: &mut StartChain,
     ) {
         self.drop_owed_actions(group_name);
 
-        let planned = self.plan_service_starts(group_name, should_start, cascade, None, chain);
+        let planned =
+            self.plan_service_starts(group_name, should_start, cascade, None, trigger, chain);
 
         if cascade && !planned.all_held {
             self.mark_dependents_owed(group_name, Stopping::NONE);
         }
 
-        for idx in planned.signals {
-            self.signal_if_unsignalled(group_name, idx, planned.plan);
+        for (idx, trigger) in planned.signals {
+            self.signal_if_unsignalled(group_name, idx, planned.plan, trigger);
         }
 
         self.update_state();
@@ -1039,6 +1086,7 @@ impl Engine {
         should_start: bool,
         cascade: bool,
         for_owed: Option<&str>,
+        trigger: TriggerKind,
         chain: &mut StartChain,
     ) -> PlannedStarts {
         let now = Instant::now();
@@ -1064,7 +1112,7 @@ impl Engine {
         let held = if should_start {
             vec![false; names.len()]
         } else {
-            self.withhold_signals(group_name, cascade, for_owed, now)
+            self.withhold_signals(group_name, cascade, for_owed, trigger, now)
         };
 
         // A change that waited was taken without a line, since a hold may have kept its restart.
@@ -1121,7 +1169,7 @@ impl Engine {
 
             if group.services[idx].is_running() {
                 if !should_start && !held[idx] {
-                    planned.signals.push(idx);
+                    planned.signals.push((idx, trigger));
                     group.holds[idx].on_its_way |= answers_dependency;
                 }
 
@@ -1138,7 +1186,7 @@ impl Engine {
                 group.holds[idx].on_its_way |= answers_dependency;
             }
 
-            self.install_start(group_name, idx, planned.plan, Some(chain), now);
+            self.install_start(group_name, idx, planned.plan, Some(chain), trigger, now);
             installed = true;
         }
 
@@ -1146,6 +1194,7 @@ impl Engine {
 
         if let Some(group) = self.groups.get_mut(group_name) {
             group.services_started = true;
+            group.parked_by = None;
             group.queued_start = None;
             group.waiting_trigger = None;
             group.left_to_batch = false;
@@ -1187,6 +1236,7 @@ impl Engine {
         group_name: &str,
         cascade: bool,
         for_owed: Option<&str>,
+        trigger: TriggerKind,
         now: Instant,
     ) -> Vec<bool> {
         let dependencies_ready = self.dependencies_ready(group_name);
@@ -1246,6 +1296,7 @@ impl Engine {
             if for_owed.is_none() {
                 hold.save = !unfinished;
                 hold.replaced = unfinished;
+                hold.trigger = Some(trigger);
             }
 
             if !was_owed && hold.is_owed() {
@@ -1273,6 +1324,7 @@ impl Engine {
         hold.since.get_or_insert(now);
         hold.cascade |= cascade;
         hold.save = true;
+        hold.trigger = Some(TriggerKind::ManualRestart);
 
         if !was_owed {
             self.log_for_service(group_name, idx, line);
@@ -1283,7 +1335,13 @@ impl Engine {
     ///
     /// A replay after a cut finds the service signalled, or already respawned and not running by
     /// the old process, and leaves it alone.
-    pub(super) fn signal_if_unsignalled(&mut self, group_name: &str, idx: usize, plan: u64) {
+    pub(super) fn signal_if_unsignalled(
+        &mut self,
+        group_name: &str,
+        idx: usize,
+        plan: u64,
+        trigger: TriggerKind,
+    ) {
         let Some(group) = self.groups.get_mut(group_name) else {
             return;
         };
@@ -1293,7 +1351,7 @@ impl Engine {
             .is_some_and(|start| start.phase == StartPhase::Exiting);
 
         if group.services[idx].is_running() && !signalled {
-            self.signal_for_restart(group_name, idx, plan);
+            self.signal_for_restart(group_name, idx, plan, trigger);
         }
     }
 
@@ -1301,7 +1359,13 @@ impl Engine {
     ///
     /// The signal and the record are one step with no wait between them, so neither is left without
     /// the other.
-    pub(super) fn signal_for_restart(&mut self, group_name: &str, idx: usize, plan: u64) {
+    pub(super) fn signal_for_restart(
+        &mut self,
+        group_name: &str,
+        idx: usize,
+        plan: u64,
+        trigger: TriggerKind,
+    ) {
         let config_dir = self
             .config_path
             .parent()
@@ -1317,6 +1381,8 @@ impl Engine {
         let Some(group) = self.groups.get_mut(group_name) else {
             return;
         };
+
+        lifetimes::claim_stop(group, idx, lifetimes::restart_stopper(trigger));
 
         let service = &mut group.services[idx];
         tracing::info!(service = %service.name(), "signaling service restart");
@@ -1344,6 +1410,7 @@ impl Engine {
             plan,
             generation: group.generation,
             cause: StartCause::Planned,
+            trigger,
             delay: Duration::ZERO,
             phase: StartPhase::Exiting,
             told: None,
@@ -1400,7 +1467,7 @@ impl Engine {
                 }
 
                 self.follow_direct_restart(group_name, cascade);
-                self.signal_for_restart(group_name, idx, plan);
+                self.signal_for_restart(group_name, idx, plan, TriggerKind::ManualRestart);
             }
 
             return;
@@ -1416,7 +1483,7 @@ impl Engine {
 
         let plan = self.fresh_start_id();
         self.follow_direct_restart(group_name, cascade);
-        self.install_start(group_name, idx, plan, None, now);
+        self.install_start(group_name, idx, plan, None, TriggerKind::ManualRestart, now);
         self.advance_group(group_name, now);
         self.report_waits();
         self.update_state();

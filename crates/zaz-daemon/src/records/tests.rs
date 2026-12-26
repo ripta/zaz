@@ -67,6 +67,7 @@ fn run(group: &str, name: &str) -> Record {
         started: EpochMillis::from_millis(1_000),
         finished: EpochMillis::from_millis(3_000),
         duration: Duration::from_millis(1_500),
+        ready: None,
         end: RunEnd::Exited(0),
         stopper: None,
         trigger: None,
@@ -481,6 +482,66 @@ fn the_count_bound_holds_per_kind_group_and_name_in_short_batches() {
         )
         .unwrap();
     assert_eq!(kept, 6, "the oldest go first");
+}
+
+/// Catches a service that crashes in a loop pushing out the lifetimes someone asked for.
+#[test]
+fn crash_restarts_are_bounded_apart_from_a_services_other_records() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let limits = Limits {
+        records_per_process: 3,
+        crash_restarts_per_process: 2,
+        delete_batch: 2,
+        ..Limits::default()
+    };
+    let of = |trigger| {
+        let mut record = run("g", "s");
+        record.kind = RecordKind::Service;
+        record.trigger = trigger;
+        record
+    };
+    let mut records = vec![of(Some(TriggerKind::Startup)); 2];
+    records.extend(vec![of(None); 2]);
+    records.extend(vec![of(Some(TriggerKind::CrashRestart)); 5]);
+    store.insert(records.iter(), WriterKind::Daemon).unwrap();
+
+    trim(&store, &limits);
+
+    let crashes = "trigger_kind = 'crash_restart'";
+    assert_eq!(count(&store.conn, crashes), 2);
+    assert_eq!(count(&store.conn, &format!("{crashes} AND id >= 8")), 2);
+    assert_eq!(count(&store.conn, &format!("NOT ifnull({crashes}, 0)")), 3);
+}
+
+/// A store made before service records has no column for the time to ready. Catches it failing
+/// to read, or to take a record, after an upgrade.
+#[test]
+fn a_store_without_the_ready_column_is_read_and_then_given_it() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    store
+        .insert([run("g", "old")].iter(), WriterKind::Daemon)
+        .unwrap();
+    drop(store);
+    fixture
+        .raw()
+        .execute_batch("ALTER TABLE records DROP COLUMN ready_ms")
+        .unwrap();
+
+    let read = read_records(&fixture.path(), &[RecordKind::Task]).unwrap();
+    assert_eq!(read[0].record, run("g", "old"));
+
+    let mut ready = run("g", "new");
+    ready.ready = Some(Duration::from_millis(250));
+    let store = fixture.open();
+    store
+        .insert([ready.clone()].iter(), WriterKind::Daemon)
+        .unwrap();
+
+    let read = read_records(&fixture.path(), &[RecordKind::Task]).unwrap();
+    assert_eq!(read[0].record, ready);
+    assert_eq!(read[1].record, run("g", "old"));
 }
 
 /// Catches eviction by age alone, which would take a rarely run task's history first.

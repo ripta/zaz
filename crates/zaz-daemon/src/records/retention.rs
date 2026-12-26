@@ -12,7 +12,11 @@ use crate::time::EpochMillis;
 
 /// The kinds a count bound applies to. A newer build's kind is bounded by size alone, so that an
 /// older build never evicts it to bound rows it cannot read.
-const COUNTED_KINDS: &str = "('task', 'group')";
+const COUNTED_KINDS: &str = "('task', 'group', 'service')";
+
+/// Whether a row is a service's crash restart. Those have a bound of their own, so a service that
+/// crashes in a loop does not push out the lifetimes someone asked for.
+const CRASH_RESTART: &str = "(kind = 'service' AND ifnull(trigger_kind, '') = 'crash_restart')";
 
 /// Roughly what a row takes in the file beyond its text.
 const ROW_OVERHEAD: u64 = 64;
@@ -37,30 +41,43 @@ fn trim_count(conn: &Connection, limits: &Limits) -> rusqlite::Result<bool> {
     let over = conn
         .query_row(
             &format!(
-                "SELECT kind, group_name, name, COUNT(*) FROM records
+                "SELECT kind, group_name, name, {CRASH_RESTART} AS crashed, COUNT(*) FROM records
                  WHERE kind IN {COUNTED_KINDS}
-                 GROUP BY kind, group_name, name HAVING COUNT(*) > ?1 LIMIT 1"
+                 GROUP BY kind, group_name, name, crashed
+                 HAVING COUNT(*) > CASE WHEN crashed THEN ?2 ELSE ?1 END LIMIT 1"
             ),
-            [limits.records_per_process],
+            [
+                limits.records_per_process,
+                limits.crash_restarts_per_process,
+            ],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
-                    row.get::<_, u64>(3)?,
+                    row.get::<_, bool>(3)?,
+                    row.get::<_, u64>(4)?,
                 ))
             },
         )
         .optional()?;
-    let Some((kind, group, name, count)) = over else {
+    let Some((kind, group, name, crashed, count)) = over else {
         return Ok(false);
     };
 
-    let excess = (count - limits.records_per_process).min(limits.delete_batch as u64);
+    let bound = if crashed {
+        limits.crash_restarts_per_process
+    } else {
+        limits.records_per_process
+    };
+    let excess = (count - bound).min(limits.delete_batch as u64);
     let deleted = conn.execute(
-        "DELETE FROM records WHERE id IN (SELECT id FROM records
-             WHERE kind = ?1 AND group_name = ?2 AND name = ?3 ORDER BY id LIMIT ?4)",
-        params![kind, group, name, excess],
+        &format!(
+            "DELETE FROM records WHERE id IN (SELECT id FROM records
+                 WHERE kind = ?1 AND group_name = ?2 AND name = ?3 AND {CRASH_RESTART} = ?4
+                 ORDER BY id LIMIT ?5)"
+        ),
+        params![kind, group, name, crashed, excess],
     )?;
 
     Ok(deleted > 0)

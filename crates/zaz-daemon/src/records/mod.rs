@@ -28,6 +28,8 @@ pub use writer::Recorder;
 pub enum RecordKind {
     Task,
     Group,
+    /// One service process, from its spawn to its observed end.
+    Service,
     /// Written by a newer build.
     Unknown,
 }
@@ -37,6 +39,7 @@ impl RecordKind {
         match self {
             Self::Task => "task",
             Self::Group => "group",
+            Self::Service => "service",
             Self::Unknown => "unknown",
         }
     }
@@ -45,6 +48,7 @@ impl RecordKind {
         match text {
             "task" => Self::Task,
             "group" => Self::Group,
+            "service" => Self::Service,
             _ => Self::Unknown,
         }
     }
@@ -78,6 +82,8 @@ pub enum Stopper {
     Restart,
     FileChange,
     Reload,
+    /// A dependency restarted.
+    DependencyCascade,
     /// A reason a newer build wrote. The run was still stopped by zaz.
     Unknown,
 }
@@ -91,6 +97,7 @@ impl Stopper {
             Self::Restart => "restart",
             Self::FileChange => "file_change",
             Self::Reload => "reload",
+            Self::DependencyCascade => "dependency_cascade",
             Self::Unknown => "unknown",
         }
     }
@@ -103,12 +110,13 @@ impl Stopper {
             "restart" => Self::Restart,
             "file_change" => Self::FileChange,
             "reload" => Self::Reload,
+            "dependency_cascade" => Self::DependencyCascade,
             _ => Self::Unknown,
         }
     }
 }
 
-/// What started a group run.
+/// What started a group run or a service's process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerKind {
     Startup,
@@ -117,6 +125,8 @@ pub enum TriggerKind {
     ServiceRestart,
     Reload,
     DependencyReady,
+    /// A service that exited by itself was started again.
+    CrashRestart,
     /// Written by a newer build.
     Unknown,
 }
@@ -130,6 +140,7 @@ impl TriggerKind {
             Self::ServiceRestart => "service_restart",
             Self::Reload => "reload",
             Self::DependencyReady => "dependency_ready",
+            Self::CrashRestart => "crash_restart",
             Self::Unknown => "unknown",
         }
     }
@@ -142,6 +153,7 @@ impl TriggerKind {
             "service_restart" => Self::ServiceRestart,
             "reload" => Self::Reload,
             "dependency_ready" => Self::DependencyReady,
+            "crash_restart" => Self::CrashRestart,
             _ => Self::Unknown,
         }
     }
@@ -191,7 +203,7 @@ pub struct SpawnedProcess {
     pub command: String,
 }
 
-/// One run that ended.
+/// One run, or one service lifetime, that ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
     pub kind: RecordKind,
@@ -204,6 +216,8 @@ pub struct Record {
     pub finished: EpochMillis,
     /// How long the run took while the machine was awake.
     pub duration: Duration,
+    /// How long a service took to pass its readiness check, when it has one and it passed.
+    pub ready: Option<Duration>,
     pub end: RunEnd,
     pub stopper: Option<Stopper>,
     pub trigger: Option<TriggerKind>,
@@ -233,6 +247,8 @@ struct Limits {
     flush: Duration,
     trim_every: Duration,
     records_per_process: u64,
+    /// The bound of a service's crash restarts, counted apart from its other records.
+    crash_restarts_per_process: u64,
     max_bytes: u64,
     delete_batch: usize,
     sweep_age: Duration,
@@ -251,6 +267,7 @@ impl Default for Limits {
             flush: FLUSH_BOUND,
             trim_every: Duration::from_secs(60),
             records_per_process: 10_000,
+            crash_restarts_per_process: 1_000,
             max_bytes: 64 * 1024 * 1024,
             delete_batch: 500,
             sweep_age: Duration::from_secs(90 * 24 * 60 * 60),
