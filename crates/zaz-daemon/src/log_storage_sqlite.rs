@@ -19,7 +19,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rusqlite::types::Value;
 use rusqlite::Connection;
@@ -30,6 +30,7 @@ use crate::log_storage::{
     page_anchors_at_before, LogQuery, LogQueryResult, LogStorage, LogStorageStats, NumberedPage,
     NumberedRead,
 };
+use crate::sqlite;
 use crate::state_dir::state_dir_base;
 
 /// Latest schema version this build understands.
@@ -939,46 +940,10 @@ fn build_where(query: &LogQuery) -> (String, Vec<Value>) {
     (where_clause, params)
 }
 
-/// Switch `conn` to WAL and return the journal mode now in effect.
-///
-/// Switching a rollback-mode file to WAL rewrites the version bytes in the database header. The
-/// switch first opens a read transaction, then upgrades it to a write transaction. When another
-/// connection holds the write lock at that upgrade, SQLite returns `SQLITE_BUSY` at once and
-/// never calls the busy handler, because waiting while holding a read transaction could deadlock.
-/// The busy timeout therefore does not cover this call. Only the first opener of a fresh file
-/// does the switch, since WAL persists in the file. A loser retries until the timeout passes and
-/// rereads the mode each time, so it stops as soon as the winner's switch is visible.
-fn switch_to_wal(conn: &Connection) -> Result<String, LogStorageError> {
-    const RETRY_PAUSE: Duration = Duration::from_millis(2);
-
-    let deadline = Instant::now() + BUSY_TIMEOUT;
-    loop {
-        let attempt = conn
-            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0));
-        match attempt {
-            Ok(mode) => return Ok(mode),
-            Err(e) if is_busy(&e) && Instant::now() < deadline => {
-                std::thread::sleep(RETRY_PAUSE);
-            }
-            Err(e) => {
-                return Err(LogStorageError::Open(format!("pragma journal_mode: {e}")));
-            }
-        }
-    }
-}
-
-fn is_busy(error: &rusqlite::Error) -> bool {
-    matches!(
-        error,
-        rusqlite::Error::SqliteFailure(f, _)
-            if f.code == rusqlite::ErrorCode::DatabaseBusy
-                || f.code == rusqlite::ErrorCode::DatabaseLocked
-    )
-}
-
 /// Apply the daemon-standard SQLite pragmas to `conn`.
 fn apply_pragmas(conn: &Connection) -> Result<(), LogStorageError> {
-    let mode = switch_to_wal(conn)?;
+    let mode = sqlite::switch_to_wal(conn, BUSY_TIMEOUT)
+        .map_err(|e| LogStorageError::Open(format!("pragma journal_mode: {e}")))?;
     let normalized = mode.to_ascii_lowercase();
     if normalized != "wal" && normalized != "memory" {
         return Err(LogStorageError::Open(format!(
@@ -1066,22 +1031,8 @@ fn ensure_silenced_column(conn: &Connection, path: &Path) -> Result<(), LogStora
 }
 
 fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, LogStorageError> {
-    let mut stmt = conn
-        .prepare(&format!("PRAGMA table_info({table})"))
-        .map_err(|e| LogStorageError::SchemaInit(format!("read columns of {table}: {e}")))?;
-    let names = stmt
-        .query_map((), |row| row.get::<_, String>(1))
-        .map_err(|e| LogStorageError::SchemaInit(format!("read columns of {table}: {e}")))?;
-
-    for name in names {
-        let name =
-            name.map_err(|e| LogStorageError::SchemaInit(format!("read columns of {table}: {e}")))?;
-        if name == column {
-            return Ok(true);
-        }
-    }
-
-    Ok(false)
+    sqlite::has_column(conn, table, column)
+        .map_err(|e| LogStorageError::SchemaInit(format!("read columns of {table}: {e}")))
 }
 
 /// Take the write lock for a schema step. A lock that stays held past the busy timeout is
@@ -1091,17 +1042,15 @@ fn begin_immediate<'c>(
     path: &Path,
     step: &str,
 ) -> Result<rusqlite::Transaction<'c>, LogStorageError> {
-    rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(
-        |e| {
-            if is_busy(&e) {
-                LogStorageError::LockTimeout {
-                    path: path.to_path_buf(),
-                }
-            } else {
-                LogStorageError::SchemaInit(format!("begin {step}: {e}"))
+    sqlite::begin_immediate(conn).map_err(|e| {
+        if sqlite::is_busy(&e) {
+            LogStorageError::LockTimeout {
+                path: path.to_path_buf(),
             }
-        },
-    )
+        } else {
+            LogStorageError::SchemaInit(format!("begin {step}: {e}"))
+        }
+    })
 }
 
 /// Refuse a file written by a newer build. The check runs before the write lock, so a file this
@@ -1117,7 +1066,7 @@ fn reject_newer(current: i32) -> Result<(), LogStorageError> {
 }
 
 fn read_user_version(conn: &Connection) -> Result<i32, LogStorageError> {
-    conn.pragma_query_value(None, "user_version", |row| row.get(0))
+    sqlite::read_user_version(conn)
         .map_err(|e| LogStorageError::SchemaInit(format!("read user_version: {e}")))
 }
 
