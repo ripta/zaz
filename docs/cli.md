@@ -383,17 +383,17 @@ daemon's life:
 | `shutdown complete` | The last line of a shutdown. A daemon with no such line was killed or crashed. |
 | `panicked` | The daemon crashed, with the location and message. |
 
-Each daemon also keeps a run record under `runs/` in the same state
+Each daemon also keeps a crash record under `runs/` in the same state
 directory, in a file named by a hash of its socket path. It holds the daemon's pid, its start
 time, and every process group it spawned that is still alive. A shutdown that
 leaves nothing running removes the file. A daemon that is killed, or that
-crashes, leaves it behind.
+crashes, leaves it behind. It is not one of the [run records](#run-records).
 
-The record needs an absolute path in `XDG_STATE_HOME` or `HOME`. With
+The crash record needs an absolute path in `XDG_STATE_HOME` or `HOME`. With
 neither, the daemon logs `no state directory for the run record` once and
-keeps no record for that run.
+keeps no crash record.
 
-The next daemon to start on that socket reads the record, logs what it finds,
+The next daemon to start on that socket reads the crash record, logs what it finds,
 and removes it. It logs `the previous daemon run did not shut down cleanly`,
 then one `a process group from the previous run is still alive` line per
 survivor. Each of those lines carries the group's `pgid`, its owner, its
@@ -502,6 +502,18 @@ A reply also carries:
   past the cap on lines waiting for SQLite, past the log memory limit in
   bytes, or because SQLite rejected them on their own.
 
+## Run records
+
+Every daemon and `zaz task` keeps a record of each run, unless recording is
+off. The records survive a daemon restart. Read them with the
+[`zaz_records` MCP tool](mcp.md#run-records). No subcommand prints them. See
+[user-configuration.md#records](user-configuration.md#records) for what is
+recorded, where it is stored, for how long, and how to turn it off.
+
+The daemon socket's `get_records` request returns the same records and figures.
+Its times are milliseconds since the Unix epoch. A record that `zaz task` wrote
+has a `writer` of `task`, where the MCP tool says `zaz_task`.
+
 ## Subcommands
 
 ### zaz (default, TUI mode)
@@ -602,6 +614,9 @@ SIGINT, SIGTERM, and SIGHUP stop the running tasks, then exit with 130, 143,
 or 129. A task stopped this way prints none of its silenced lines. A task
 that had not started yet, such as a dependent released while the others
 stop, does not start.
+
+`zaz task` runs are recorded as a daemon's runs are. See
+[Run records](#run-records). A failure to record never changes the exit code.
 
 <!-- BEGIN: zaz task -->
 This subcommand takes no arguments or flags.
@@ -739,6 +754,7 @@ year passes 9999, shows its age alone. The flag belongs to `status` and no other
 
 Every time is in daemon memory, so a daemon restart resets them. A process that has not run since the
 restart shows no age, and `Daemon started:` says when the reset happened. Exit codes do not change.
+[Run records](#run-records) survive a restart, but `zaz status` does not show them.
 
 A process that is owed a restart ends its line with `restart owed:` and what the restart waits for:
 

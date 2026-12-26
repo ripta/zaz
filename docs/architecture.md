@@ -93,8 +93,9 @@ its socket before it loads its config and answers requests while it loads.
 3. **Variable System** - Expands `${zaz:files}`, `${zaz:dirs}`, custom variables
 4. **Process Manager** - Runs tasks/services, handles signals, manages PTYs
 5. **Log Manager** - Captures output per-process, supports filtering
-6. **API Server** - Unix socket for IPC, allows external tooling integration
-7. **TUI** - Ratatui-based interface with keyboard shortcuts
+6. **Run Records** - Keeps a raw record of each run, in one SQLite store per config
+7. **API Server** - Unix socket for IPC, allows external tooling integration
+8. **TUI** - Ratatui-based interface with keyboard shortcuts
 
 ## Config Schema Evolution Policy
 

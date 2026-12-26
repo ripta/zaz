@@ -7,8 +7,9 @@ preference; project config is shared and committed. For project config, see
 ## Overview
 
 User config controls how the local zaz session presents and stores logs,
-which TUI style opens by default, whether desktop notifications fire, and
-whether the daemon is autostarted before the TUI. Every field is
+which TUI style opens by default, whether desktop notifications fire,
+whether the daemon is autostarted before the TUI, and whether runs are
+recorded. Every field is
 optional; the file itself is optional. zaz reads it once at startup and
 falls back to defaults whenever a value is missing.
 
@@ -22,8 +23,8 @@ User config resolves in this order:
 2. `$HOME/.config/zaz/config.toml` otherwise, when `HOME` is an absolute path.
 3. `./zaz/config.toml` as a last-resort fallback.
 
-The first existing file wins. A missing file is silent — zaz uses
-defaults without warning.
+zaz picks the first rule that applies, and reads only that file. A
+missing file is silent — zaz uses defaults without warning.
 
 ## Parsing semantics
 
@@ -33,6 +34,10 @@ config, which fails closed on invalid input. The intent is that a stale
 or malformed user config should never block zaz from starting on someone
 else's machine — if the file does not parse, the operator gets a warning
 and a working session, not a hard error.
+
+[`[records]`](#records) is the exception. When zaz cannot tell what that
+setting says, it records nothing. An unknown key in `[records]` is one such
+case. See [When recording is unavailable](#when-recording-is-unavailable).
 
 ## Top-level fields
 
@@ -273,3 +278,143 @@ in [cli.md](cli.md#log-files-and-rotation). The debug files capture
 unstructured operator output and panics; the SQLite database holds
 the structured, queryable per-process log stream that `zaz_logs`, the
 TUI, and the daemon API consume.
+
+## `[records]`
+
+zaz keeps a record of each run, so you can tell how long a task usually
+takes or how often a service restarts. Recording is on by default. Read the
+records with the [`zaz_records` MCP tool](mcp.md#run-records). `zaz status`
+shows no history.
+
+| Field | Type | Default | Notes |
+|-------|------|---------|-------|
+| `enabled` | bool | `true` | When `false`, zaz records nothing and reads no records. |
+
+```toml
+[records]
+enabled = false
+```
+
+zaz reads `enabled` when a daemon starts, not on `zaz reload`. To apply a
+change to a running daemon, run `zaz stop`, then `zaz start`. `zaz task`
+reads it on each run.
+
+Turning recording off deletes nothing. See
+[Where records are stored](#where-records-are-stored) to remove what is
+already recorded.
+
+### What is recorded
+
+zaz writes a record when each of these ends:
+
+- a task run
+- a service process, from its spawn to its exit. Each restart starts a new
+  one.
+- a group run, from its first spawn until the group is ready or has failed,
+  or until the run is cut short
+
+`zaz task` records its runs too, in the same store as a daemon on the same
+config. Hooks leave no record. That covers `stop_command`, `kill_command`,
+`cleanup_command`, `ready_check` probes, and `env_command`.
+
+A task or service record holds its group, name, and command as written in
+the config. It also holds the start and finish times, the duration, how the
+run ended, why zaz stopped it, and the resources it used. A group record
+lists the processes the run spawned. The duration counts only the time the
+machine was awake.
+
+A record holds no command output. It does hold the command as written, so a
+secret typed into a command is stored too.
+
+A run that fails to start leaves a record. A run that is cancelled before it
+starts leaves none. A daemon that is killed leaves no record of the runs it
+had not finished.
+
+### Resource usage
+
+A task record and a service record can hold CPU time, peak memory, page
+faults, and block I/O. A group record holds none. Usage that is left out was
+not measured, which is not zero.
+
+The peak memory, or peak RSS, is that of the largest single process, not of
+all of the run's processes together. `make -j8` reports the peak of one
+compiler. On Linux, a small command can report the size of zaz itself.
+
+Usage counts the shell and each process that was waited for on the way up to
+it. A background process that nobody waited for is not counted.
+
+zaz signals a run's whole process group, so the shell can die before it
+waits for its command. A service stopped by a signal, or a task stopped by a
+limit, a restart, a shutdown, or an interrupt, then counts only what its
+shell had already waited for. To count the command too, have the shell
+`exec` it:
+
+```toml
+name = "./server"
+command = "exec ./server"
+```
+
+A task or service with no `name` is named after its command, so adding `exec`
+would rename it. Its history would stay under the old name. Before you add
+`exec`, set `name` to the name it has now.
+
+### Where records are stored
+
+Each config has its own SQLite database, at
+`$XDG_STATE_HOME/zaz/records/<hash>.db`, or else
+`~/.local/state/zaz/records/<hash>.db`. As for the
+[log database](#database-location), only an absolute path counts.
+
+The hash is the SHA-256 of the config file's resolved path, so a moved config
+starts a new store. To find the name for a config, run this beside it, with
+`sha256sum` in place of `shasum -a 256` on Linux:
+
+```sh
+printf %s "$(realpath zaz.toml)" | shasum -a 256
+```
+
+SQLite keeps `-wal` and `-shm` files beside the database, and zaz keeps a
+`<hash>.lock` file. The directory has mode `0700`.
+
+To delete records, first stop each daemon that records there with
+`zaz stop`. Then remove the `records` directory. To remove one config's
+records, delete its `.db`, `.db-wal`, `.db-shm`, and `.lock` files together.
+
+### Retention
+
+| Bound | Value |
+|-------|-------|
+| Records for each task, service, or group | 10,000 |
+| Crash restarts of each service, counted apart | 1,000 |
+| Size of one config's store | 64 MB |
+
+The bounds are fixed. zaz applies them when it opens a store, and about once
+a minute while it runs. When a store passes the size bound, the task,
+service, or group whose records take the most space loses its oldest records
+first. Deleting records frees space for new ones, but does not shrink the
+file.
+
+Records do not expire with age while their config file exists. zaz deletes a
+whole store once its config file is gone and its newest record is more than
+90 days old. Another zaz process that records in the same directory does the
+deleting.
+
+### When recording is unavailable
+
+zaz records nothing, and logs a warning, when:
+
+- it cannot read the setting. The file cannot be read or is not valid TOML,
+  or `[records]` holds an unknown key or a value of the wrong type. An error
+  elsewhere in a valid TOML file changes nothing.
+- it has no state directory.
+
+Recording never fails a run. When the store cannot be opened or written, as
+on a full disk, records wait in memory and zaz tries again. Records that do
+not fit there are dropped and counted. An exit waits at most 2 seconds for
+the rest.
+
+A newer zaz can change a store's format so that an older one refuses to read
+or write it. Use the newer zaz, or delete the store.
+
+[`zaz_records`](mcp.md#run-records) reports whether recording is on, and why
+not.

@@ -1096,6 +1096,12 @@ A relative `working_dir` on a group, task, or service resolves against the confi
 the directory the daemon started in. A config that relied on that now points somewhere else. Use `zaz check`, which
 prints the absolute config path, to confirm which directory applies.
 
+A task or service whose `working_dir` does not exist fails to start. zaz checks the directory when the process starts,
+so an earlier group's task may create it.
+
+An `env_command` is the exception. It runs while the config loads, in its level's working directory. A missing directory
+there fails the load, before any task can create it.
+
 ### `env_file` format
 
 An `env_file` uses a portable subset of the dotenv format. dotenv has no specification, and its implementations
