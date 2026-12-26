@@ -131,10 +131,16 @@ pub struct MemberState {
     pub member: String,
 
     /// When the member daemon process started, in milliseconds since the Unix epoch. It is
-    /// unknown for a member that failed to attach or collided, never replied, or predates the
+    /// unknown for a member that failed to attach or collided, did not reply, or predates the
     /// field. A member that replied with a load error still reports its start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_started_at: Option<EpochMillis>,
+
+    /// The number of files the member watches. It is unknown for a member that failed to attach
+    /// or collided, did not reply, has no config loaded, has no finished count, or predates the
+    /// field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watched_file_count: Option<usize>,
 }
 
 /// Daemon status.
@@ -359,10 +365,12 @@ mod tests {
                 MemberState {
                     member: "api".to_string(),
                     daemon_started_at: Some(EpochMillis::from_millis(42)),
+                    watched_file_count: Some(0),
                 },
                 MemberState {
                     member: "/repo/web/zaz.toml".to_string(),
                     daemon_started_at: None,
+                    watched_file_count: None,
                 },
             ],
             ..Default::default()
@@ -371,6 +379,8 @@ mod tests {
         let json = serde_json::to_value(&state).unwrap();
         assert_eq!(json["members"][0]["daemon_started_at"], 42);
         assert!(json["members"][1].get("daemon_started_at").is_none());
+        assert_eq!(json["members"][0]["watched_file_count"], 0);
+        assert!(json["members"][1].get("watched_file_count").is_none());
 
         let back: DaemonState = serde_json::from_value(json).unwrap();
         assert_eq!(back.members, state.members);

@@ -624,10 +624,12 @@ mod tests {
             MemberState {
                 member: "api".to_string(),
                 daemon_started_at: Some(ago(now, 90_000)),
+                watched_file_count: None,
             },
             MemberState {
                 member: "/repo/web/zaz.toml".to_string(),
                 daemon_started_at: None,
+                watched_file_count: None,
             },
         ];
 
@@ -924,14 +926,17 @@ mod tests {
             MemberState {
                 member: "api".to_string(),
                 daemon_started_at: Some(ago(now, 4 * 3_600_000)),
+                watched_file_count: None,
             },
             MemberState {
                 member: "web".to_string(),
                 daemon_started_at: None,
+                watched_file_count: None,
             },
             MemberState {
                 member: "/repo/jobs/zaz.toml".to_string(),
                 daemon_started_at: None,
+                watched_file_count: None,
             },
         ];
         state.member_errors = vec![MemberError {

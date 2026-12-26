@@ -28,7 +28,7 @@ written to stderr or to `--log-file`. Never redirect stdout when invoking
 
 | Tool | Args | Purpose |
 |------|------|---------|
-| `zaz_status` | (none) | Daemon state, all groups and processes (pid, exit code, duration), with when each last started and finished. A process owed a restart has `restart_owed`. See [Freshness](#freshness). |
+| `zaz_status` | (none) | Daemon state, all groups and processes (pid, exit code, duration), with when each last started and finished. A process owed a restart has `restart_owed`. See [Freshness](#freshness). `watched_files` is the count of [watched files](#watched-files). |
 | `zaz_list_groups` | (none) | Slim group listing: name, status, task and service counts. |
 | `zaz_logs` | `name?`, `offset?`, `limit?`, `search?` | Paginated log lines for one process, or `*` for all. Includes silenced lines, marked by `silenced`. |
 | `zaz_env` | `project?`, `group?` | Environment variable names the running config loaded, and the source of each. Never values. |
@@ -54,6 +54,26 @@ carries the inherited names the base environment dropped and the last source-ref
 describes the running config, so it differs from `zaz_config`, which reads the config from disk and
 shows each source as written. A daemon started by an older zaz answers with an error that says the
 daemon is too old. Restart it to get the report.
+
+### Watched files
+
+`watched_files` in `zaz_status` is the number of files the daemon watches. These are the files under
+the config directory that some group's `patterns` match and that group's `ignore` does not, plus the
+`env_file` and `env_watch` sources that exist and are watched. Each file counts once.
+
+It is `null` when the count is unknown, which is not the same as 0:
+
+- before the first count ends
+- while no config is loaded
+- after a reload that changes patterns, ignores, or sources, until the new count ends
+- after a count that failed, until a later one succeeds
+- from a daemon too old to report it
+
+The count follows a change shortly after, not at once. It can lag for a directory that Linux is not
+watching.
+
+A number does not prove that saves are seen. A file can count while a save of it fires nothing, such
+as a file in a directory past the Linux watch limit.
 
 ### Freshness
 
@@ -233,9 +253,16 @@ registration reaches the whole set:
 `project/group` keys. Each process keeps the times its member recorded. The supervisor has no
 daemon start of its own, so the top-level `daemon_started_at` is `null`. A `members` list gives
 each member's `daemon_started_at` and `daemon_started_age_ms`, keyed by the project token, or by
-the config path for a member that failed to load. A member that failed to attach or collided, never
-replied, or predates the field has `null`. A member's start explains why its process times were
-reset. `zaz_logs`, `zaz_env`, `zaz_restart_group`, and `zaz_restart_process`
+the config path for a member that failed to load. A member that failed to attach or collided, did not
+reply, or predates the field has `null`. A member's start explains why its process times were
+reset.
+
+The supervisor's `watched_files` is the plain sum of its members' counts, so a file under two
+overlapping members counts twice. It is `null` while any member's count is unknown, and while members
+are still attaching. Each `members` entry has that member's own `watched_files`, so one unknown
+member does not hide what the others count.
+
+`zaz_logs`, `zaz_env`, `zaz_restart_group`, and `zaz_restart_process`
 take a structured `project` parameter to target one member; a log query without
 a `project` is rejected rather than fanned out, since each member keeps its own
 log database. A `zaz_env` query without a `project` is rejected for the same reason: each member

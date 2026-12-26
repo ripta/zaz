@@ -723,8 +723,11 @@ impl Supervisor {
     ///
     /// Each member's groups move into the merged state whole, so process times stay as the
     /// member recorded them. The merged state carries one `MemberState` per member, keyed as its
-    /// `MemberError` is, with the start the member reported. The supervisor stamps no time of its
-    /// own, so the top-level daemon start stays unset.
+    /// `MemberError` is, with the start and the file count the member reported. The supervisor
+    /// stamps no time of its own, so the top-level daemon start stays unset.
+    ///
+    /// The file count is the plain sum of the members' counts, so a file under two members counts
+    /// twice. It is unknown while any member's count is, and while the boot attach runs.
     async fn aggregate_status(&self) -> ApiResponse {
         let mut merged = DaemonState::default();
         let mut starting = self.booting;
@@ -764,6 +767,7 @@ impl Supervisor {
                 merged.members.push(MemberState {
                     member: path.clone(),
                     daemon_started_at: None,
+                    watched_file_count: None,
                 });
                 merged.groups.insert(
                     path.clone(),
@@ -794,11 +798,11 @@ impl Supervisor {
 
             match reply {
                 Ok(ApiResponse::Status { state }) => {
-                    merged.watched_files_for_older_clients += state.watched_files_for_older_clients;
                     merged.last_change = max_option(merged.last_change, state.last_change);
                     merged.members.push(MemberState {
                         member: member.token.clone(),
                         daemon_started_at: state.daemon_started_at,
+                        watched_file_count: state.watched_file_count,
                     });
 
                     if let Some(error) = state.load_error {
@@ -840,6 +844,7 @@ impl Supervisor {
                     merged.members.push(MemberState {
                         member: member.token.clone(),
                         daemon_started_at: None,
+                        watched_file_count: None,
                     });
                     let marker = GroupState {
                         name: member.token.clone(),
@@ -855,6 +860,14 @@ impl Supervisor {
                 }
             }
         }
+
+        // The members listed during the boot attach are only those attached so far.
+        let total = if self.booting {
+            None
+        } else {
+            merged.members.iter().map(|m| m.watched_file_count).sum()
+        };
+        merged.set_watched_file_count(total);
 
         merged.status = if starting {
             DaemonStatus::Starting
@@ -2058,15 +2071,16 @@ mod tests {
     async fn aggregate_status_lists_every_member_with_its_daemon_start() {
         let temp = tempfile::tempdir().unwrap();
 
-        let healthy = DaemonState {
+        let mut healthy = DaemonState {
             status: DaemonStatus::Running,
             daemon_started_at: Some(EpochMillis::from_millis(111)),
             ..Default::default()
         };
+        healthy.set_watched_file_count(Some(12));
         let (healthy, t1) = answering_member(temp.path(), "healthy", status_reply(&healthy));
 
-        // An older member sends state with no time fields at all.
-        let old = r#"{"type":"status","state":{"status":"running","groups":{},"watched_files":0,"last_change":null}}"#;
+        // An older member sends state with no time fields, and a count that is not to be believed.
+        let old = r#"{"type":"status","state":{"status":"running","groups":{},"watched_files":7,"last_change":null}}"#;
         let (old, t2) = answering_member(temp.path(), "old", old.to_string());
 
         let broken = DaemonState {
@@ -2105,19 +2119,22 @@ mod tests {
                 (
                     m.member.as_str(),
                     m.daemon_started_at.map(EpochMillis::as_millis),
+                    m.watched_file_count,
                 )
             })
             .collect();
         assert_eq!(
             listed,
             [
-                ("healthy", Some(111)),
-                ("old", None),
-                ("broken", Some(333)),
-                ("gone", None),
-                ("/repo/dup/zaz.toml", None),
+                ("healthy", Some(111), Some(12)),
+                ("old", None, None),
+                ("broken", Some(333), None),
+                ("gone", None, None),
+                ("/repo/dup/zaz.toml", None, None),
             ]
         );
+        assert_eq!(state.watched_file_count, None);
+        assert_eq!(state.watched_files_for_older_clients, 0);
 
         for error in &state.member_errors {
             assert!(
@@ -2127,6 +2144,108 @@ mod tests {
             );
         }
         assert_eq!(state.daemon_started_at, None);
+    }
+
+    /// A member's reply with a finished count.
+    fn counting_reply(count: usize) -> String {
+        let mut state = DaemonState {
+            status: DaemonStatus::Running,
+            ..Default::default()
+        };
+        state.set_watched_file_count(Some(count));
+
+        status_reply(&state)
+    }
+
+    async fn aggregated(sup: &Supervisor) -> DaemonState {
+        let (response, _) = sup.handle_request(ApiRequest::Status).await;
+        let ApiResponse::Status { state } = response else {
+            panic!("expected Status");
+        };
+
+        state
+    }
+
+    #[tokio::test]
+    async fn aggregate_status_adds_up_its_members_counts() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut sup = test_supervisor();
+        let mut tasks = Vec::new();
+        for (token, count) in [("a", 12), ("b", 0), ("c", 5)] {
+            let (answering, task) = answering_member(temp.path(), token, counting_reply(count));
+            sup.members.push(answering);
+            tasks.push(task);
+        }
+
+        let state = aggregated(&sup).await;
+        for task in tasks {
+            task.abort();
+        }
+
+        assert_eq!(state.watched_file_count, Some(17));
+        assert_eq!(state.watched_files_for_older_clients, 17);
+    }
+
+    /// Catches a total that leaves one unknown member out. Each kind of unknown member is paired
+    /// with a known one, so no other member can hide it.
+    #[tokio::test]
+    async fn one_unknown_member_makes_the_total_unknown() {
+        let temp = tempfile::tempdir().unwrap();
+        let (known, known_task) = answering_member(temp.path(), "known", counting_reply(3));
+
+        let uncounted = status_reply(&DaemonState::default());
+        let older = r#"{"type":"status","state":{"status":"running","groups":{},"watched_files":7,"last_change":null}}"#;
+        let (uncounted, t1) = answering_member(temp.path(), "uncounted", uncounted);
+        let (older, t2) = answering_member(temp.path(), "older", older.to_string());
+        let (odd, t3) = answering_member(temp.path(), "odd", "{}".to_string());
+        let mut collided = provisional("dup", "/repo/dup/zaz.toml");
+        collided.failure = Some(LoadError::new("workspace_token_collision", "taken"));
+        let unknown = [
+            uncounted,
+            older,
+            odd,
+            member("gone", "/repo/gone/zaz.toml"),
+            collided,
+        ];
+
+        let mut sup = test_supervisor();
+        sup.members.push(known);
+        for other in unknown {
+            let token = other.token.clone();
+            sup.members.push(other);
+
+            let state = aggregated(&sup).await;
+            assert_eq!(state.watched_file_count, None, "{token}");
+            assert_eq!(state.watched_files_for_older_clients, 0, "{token}");
+            assert_eq!(state.members[0].watched_file_count, Some(3), "{token}");
+            assert_eq!(state.members[1].watched_file_count, None, "{token}");
+
+            sup.members.pop();
+        }
+
+        for task in [known_task, t1, t2, t3] {
+            task.abort();
+        }
+    }
+
+    /// The members listed during the boot attach are only those attached so far, so their sum is
+    /// not the workspace's count.
+    #[tokio::test]
+    async fn aggregate_count_is_unknown_while_members_attach() {
+        let temp = tempfile::tempdir().unwrap();
+        let (known, task) = answering_member(temp.path(), "known", counting_reply(3));
+        let mut sup = test_supervisor();
+        sup.members.push(known);
+
+        sup.booting = true;
+        let state = aggregated(&sup).await;
+        assert_eq!(state.watched_file_count, None);
+        assert_eq!(state.members[0].watched_file_count, Some(3));
+
+        sup.booting = false;
+        let state = aggregated(&sup).await;
+        task.abort();
+        assert_eq!(state.watched_file_count, Some(3));
     }
 
     #[tokio::test]

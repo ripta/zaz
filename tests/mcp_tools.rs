@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-use support::{zaz_bin, StartedDaemon};
+use support::{reap_daemons, zaz_bin, StartedDaemon};
 use tempfile::TempDir;
 use zaz_mcp::{
     ConfigReport, EnvSourceKindReport, EnvStartReport, EnvToolReport, GroupsReport, LogsReport,
@@ -189,6 +189,53 @@ fn mcp_zaz_status_against_running_daemon() {
         report.daemon_started_at.is_some() && report.daemon_started_age_ms.is_some(),
         "a single daemon reports its start end to end"
     );
+}
+
+/// A temporary directory that stops any daemon still holding a lock in it when it drops. A daemon
+/// that fails to come up leaves no guard of its own.
+struct Reaped(TempDir);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        reap_daemons(self.0.path());
+    }
+}
+
+/// Call `zaz_status` until `done` accepts its report. A count finishes after the daemon answers,
+/// so one read says nothing.
+fn wait_for_status(socket: &Path, cwd: &Path, done: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let response = call_tool(socket, cwd, "zaz_status", json!({}));
+        assert_not_error(&response);
+        let report = structured_content(&response).clone();
+        if done(&report) {
+            return report;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the status never settled: {report}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn mcp_zaz_status_reports_the_watched_file_count() {
+    let temp = Reaped(TempDir::new().unwrap());
+    let dir = temp.0.path();
+    let config = write_test_config(&temp.0);
+    std::fs::write(dir.join("a.rs"), "").unwrap();
+    let socket = unique_socket_path(&temp.0, "mcp-count");
+    let _guard = StartedDaemon::launch(dir, &config, &socket);
+
+    wait_for_status(&socket, dir, |report| report["watched_files"] == 1);
+
+    std::fs::write(dir.join("b.rs"), "").unwrap();
+    wait_for_status(&socket, dir, |report| report["watched_files"] == 2);
+
+    std::fs::remove_file(dir.join("a.rs")).unwrap();
+    wait_for_status(&socket, dir, |report| report["watched_files"] == 1);
 }
 
 #[test]
@@ -586,6 +633,11 @@ struct StartedWorkspace {
 
 impl StartedWorkspace {
     fn launch() -> Self {
+        Self::launch_with_files(&[])
+    }
+
+    /// Launch with `files`, named from the workspace root, already in place.
+    fn launch_with_files(files: &[&str]) -> Self {
         let temp = TempDir::new().unwrap();
         let home = temp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -595,6 +647,17 @@ impl StartedWorkspace {
 
         let a = Self::write_member(&root, "a");
         let b = Self::write_member(&root, "b");
+        for file in files {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+
+        // Built before the start, so a failed or partial start is torn down too.
+        let ws = Self {
+            _temp: temp,
+            home,
+            root,
+            ws_socket,
+        };
 
         let output = Command::new(zaz_bin())
             .args([
@@ -603,11 +666,11 @@ impl StartedWorkspace {
                 "-c",
                 b.to_str().unwrap(),
                 "--socket",
-                ws_socket.to_str().unwrap(),
+                ws.ws_socket.to_str().unwrap(),
                 "start",
             ])
-            .current_dir(&root)
-            .env("HOME", &home)
+            .current_dir(&ws.root)
+            .env("HOME", &ws.home)
             .output()
             .expect("run zaz start");
         assert!(
@@ -616,12 +679,6 @@ impl StartedWorkspace {
             String::from_utf8_lossy(&output.stderr)
         );
 
-        let ws = Self {
-            _temp: temp,
-            home,
-            root,
-            ws_socket,
-        };
         ws.wait_ready();
         ws
     }
@@ -632,7 +689,7 @@ impl StartedWorkspace {
         let config = dir.join("zaz.toml");
         std::fs::write(
             &config,
-            "[[group]]\nname = \"g\"\npatterns = []\n\n[[group.daemon]]\nname = \"d\"\ncommand = \"sleep 600\"\n",
+            "[[group]]\nname = \"g\"\npatterns = [\"*.txt\"]\n\n[[group.daemon]]\nname = \"d\"\ncommand = \"sleep 600\"\n",
         )
         .unwrap();
         config
@@ -665,7 +722,40 @@ impl Drop for StartedWorkspace {
             .current_dir(&self.root)
             .env("HOME", &self.home)
             .output();
+        reap_daemons(self._temp.path());
     }
+}
+
+#[test]
+fn mcp_workspace_status_adds_up_its_members_counts() {
+    let ws = StartedWorkspace::launch_with_files(&["a/one.txt", "b/one.txt", "b/two.txt"]);
+    let counts = |report: &Value| {
+        (
+            report["watched_files"].clone(),
+            report["members"][0]["watched_files"].clone(),
+            report["members"][1]["watched_files"].clone(),
+        )
+    };
+
+    wait_for_status(&ws.ws_socket, &ws.root, |report| {
+        counts(report) == (json!(3), json!(1), json!(2))
+    });
+
+    let output = Command::new(zaz_bin())
+        .args(["--config", "b/zaz.toml", "stop"])
+        .current_dir(&ws.root)
+        .env("HOME", &ws.home)
+        .output()
+        .expect("run zaz stop");
+    assert!(
+        output.status.success(),
+        "member stop failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    wait_for_status(&ws.ws_socket, &ws.root, |report| {
+        counts(report) == (Value::Null, json!(1), Value::Null)
+    });
 }
 
 #[test]
