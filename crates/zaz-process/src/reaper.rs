@@ -3,8 +3,8 @@
 //!
 //! An exited leader is left a zombie until [`Leader::reap`] takes it. A zombie keeps its pid and
 //! its process group ID from being handed to another process. So a caller may look at the leader
-//! with [`Leader::has_exited`], signal its group, and only then reap it, and the signal cannot
-//! reach a stranger.
+//! with [`Leader::has_exited`], signal its group, and only then reap it. The signal cannot reach a
+//! stranger.
 //!
 //! Nothing else may wait on the pid. A second waiter takes the status, and the pid may then name
 //! another process.

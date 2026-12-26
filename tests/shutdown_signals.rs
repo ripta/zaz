@@ -5,7 +5,7 @@
 //! so the tests read each child's pid from a file the child writes.
 //!
 //! The last tests cover what a shutdown leaves for whoever investigates it later: the lines in
-//! the daemon's log, and the run record a daemon that was killed outright leaves behind.
+//! the daemon's log, and the crash record a daemon that was killed outright leaves behind.
 
 mod support;
 
@@ -57,7 +57,7 @@ impl Project {
             .expect("spawn zaz")
     }
 
-    /// The run records the daemons of this project have left.
+    /// The crash records the daemons of this project have left.
     fn run_records(&self) -> Vec<PathBuf> {
         let Ok(entries) = std::fs::read_dir(self.path().join("state/zaz/runs")) else {
             return Vec::new();
@@ -442,7 +442,7 @@ fn daemon_log_names_its_process_and_why_it_shut_down() {
     );
 }
 
-/// A daemon that is killed outright logs nothing and stops nothing. Its run record is the only
+/// A daemon that is killed outright logs nothing and stops nothing. Its crash record is the only
 /// trace, and the next daemon on the socket reports it without touching what it names.
 #[test]
 fn a_killed_daemon_is_reported_by_the_next_one() {

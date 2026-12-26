@@ -592,7 +592,7 @@ fn observed_end(
 }
 
 /// Why zaz decided to stop a task's run, if it did. A stop of this run alone claims it before
-/// its first signal, and no such claim follows a stop of the registry, so it is read first.
+/// its first signal, and no such claim follows a stop of the registry. So it is read first.
 fn stopper_of(
     marks: &limits::RunMarks,
     run: Option<&RunStop>,
@@ -4196,7 +4196,7 @@ impl Engine {
             .unwrap_or(Duration::ZERO)
     }
 
-    /// Name every process group this run spawned that is still alive, then close the run record.
+    /// Name every process group this run spawned that is still alive, then close the crash record.
     ///
     /// A group killed a moment ago can still be on its way out, so the stragglers get
     /// [`KILL_GRACE`] before they are reported. Each service is reaped and recorded meanwhile. On

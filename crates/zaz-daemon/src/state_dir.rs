@@ -1,6 +1,6 @@
 //! Where the daemon keeps the files it writes for itself.
 //!
-//! The log database and the run record are rewritten while the daemon runs. Both stay out of the
+//! The log database and the crash record are rewritten while the daemon runs. Both stay out of the
 //! project, where a write could match a group's patterns and rerun the group that caused it. So
 //! they live under the user's state directory, and a daemon with no state directory writes
 //! neither.

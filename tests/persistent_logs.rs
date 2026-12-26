@@ -681,8 +681,8 @@ impl StateRun {
         Self { temp, log }
     }
 
-    /// Every SQLite database and run record directory the daemon left, relative to the temp root
-    /// and sorted. A clean shutdown removes the run record itself, so its directory is what shows
+    /// Every SQLite database and crash record directory the daemon left, relative to the temp root
+    /// and sorted. A clean shutdown removes the crash record itself, so its directory is what shows
     /// that one was written.
     fn state_paths(&self) -> Vec<PathBuf> {
         let mut found = Vec::new();
@@ -717,7 +717,7 @@ impl StateRun {
 }
 
 /// With no absolute state directory to be had, the daemon still serves, keeps its logs in memory,
-/// and writes no database and no run record. A relative path would resolve against the working
+/// and writes no database and no crash record. A relative path would resolve against the working
 /// directory, which can sit inside a watched tree. Each case is one way to have no state
 /// directory. The scan covers only the test's own directories, so the backend line in the log is
 /// what shows that no database was opened anywhere else. This cannot show that the hot buffer
@@ -759,7 +759,7 @@ fn no_state_directory_keeps_state_files_out_of_the_working_directory() {
 }
 
 /// A relative `XDG_STATE_HOME` is not a state directory, so the daemon passes over it for `HOME`.
-/// The database and the run record land under `$HOME/.local/state`, and nothing lands under the
+/// The database and the crash record land under `$HOME/.local/state`, and nothing lands under the
 /// relative path.
 #[test]
 fn a_relative_xdg_state_home_is_passed_over_for_home() {
