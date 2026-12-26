@@ -9479,6 +9479,29 @@ stop_timeout = "{timeout}"
             .collect()
     }
 
+    /// Drive `check_services` until the stored logs hold a line starting with each prefix, or five
+    /// seconds pass.
+    ///
+    /// A restart does not wait for its stop hook. The new service can trace itself before the
+    /// hook's output and footer reach the store.
+    async fn pump_until_logged(engine: &mut Engine, prefixes: &[&str]) -> Vec<crate::LogLine> {
+        let mut logs = Vec::new();
+        for _ in 0..200 {
+            engine.check_services().await.unwrap();
+            engine.process_incoming_logs().unwrap();
+            logs = engine.get_logs("hooked", None).unwrap();
+
+            let stored = |prefix: &&str| logs.iter().any(|line| line.content.starts_with(prefix));
+            if prefixes.iter().all(stored) {
+                break;
+            }
+
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        logs
+    }
+
     /// The guard these tests build their engines through ends what a test left running.
     /// Catches a failed test leaving a SIGTERM-ignoring service behind for good, which the
     /// failing test itself cannot report.
@@ -10136,7 +10159,11 @@ stop_timeout = "1s"
         engine.restart_process("hooked", "hooked").await.unwrap();
 
         let trace = pump_until_trace(&mut engine, &paths.trace, 4).await;
-        let logs = service_logs(&mut engine);
+        let logs: Vec<String> = pump_until_logged(&mut engine, &["stop failed"])
+            .await
+            .into_iter()
+            .map(|line| line.content)
+            .collect();
         engine.shutdown().await.unwrap();
 
         assert_eq!(
@@ -10247,8 +10274,7 @@ stop_timeout = "1s"
         engine.restart_process("hooked", "hooked").await.unwrap();
 
         pump_until_trace(&mut engine, &paths.trace, 3).await;
-        engine.process_incoming_logs().unwrap();
-        let logs = engine.get_logs("hooked", None).unwrap();
+        let logs = pump_until_logged(&mut engine, &["stop completed in", "swept", "griped"]).await;
         engine.shutdown().await.unwrap();
 
         for output in ["swept", "griped"] {
