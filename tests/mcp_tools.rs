@@ -280,10 +280,37 @@ silence = "stdout"
     assert_eq!(loud["silenced"], json!(false), "{loud}");
 }
 
+const HOLD_CONFIG: &str = r#"
+[[group]]
+name = "backend"
+patterns = ["**/*.rs"]
+
+[[group.task]]
+name = "noop"
+command = "true"
+
+[[group.service]]
+name = "sleeper"
+command = "sleep 60"
+
+[[group.service]]
+name = "boots"
+command = "sleep 60"
+ready_check = "true"
+restart_hold = "until_ready"
+
+[[group.service]]
+name = "capped"
+command = "sleep 60"
+ready_check = "true"
+restart_hold = 5000
+"#;
+
 #[test]
 fn mcp_zaz_config_returns_parsed_config() {
     let temp = TempDir::new().unwrap();
-    let config = write_test_config(&temp);
+    let config = temp.path().join("zaz.toml");
+    std::fs::write(&config, HOLD_CONFIG).unwrap();
     let socket = unique_socket_path(&temp, "mcp-config");
     let _guard = StartedDaemon::launch(temp.path(), &config, &socket);
 
@@ -301,8 +328,19 @@ fn mcp_zaz_config_returns_parsed_config() {
     assert_eq!(group.name, "backend");
     assert_eq!(group.tasks.len(), 1);
     assert_eq!(group.tasks[0].name, "noop");
-    assert_eq!(group.services.len(), 1);
-    assert_eq!(group.services[0].name, "sleeper");
+    let holds: Vec<(&str, &str)> = group
+        .services
+        .iter()
+        .map(|s| (s.name.as_str(), s.restart_hold.as_str()))
+        .collect();
+    assert_eq!(
+        holds,
+        [
+            ("sleeper", "off"),
+            ("boots", "until_ready"),
+            ("capped", "5s")
+        ]
+    );
 }
 
 const ENV_CONFIG: &str = r#"

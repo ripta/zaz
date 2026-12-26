@@ -1,7 +1,9 @@
 //! Configuration schema types.
 
+use serde::de::IntoDeserializer;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
+use std::fmt;
 use std::time::Duration;
 
 /// A duration that can be specified as either:
@@ -107,6 +109,119 @@ impl<'de> Deserialize<'de> for HumanDuration {
         }
 
         deserializer.deserialize_any(HumanDurationVisitor)
+    }
+}
+
+/// Whether a restart of a service waits while the service is still starting.
+///
+/// Written as `"off"`, `"until_ready"`, or a duration in either form [`HumanDuration`] takes.
+///
+/// Anything else is kept as [`Invalid`](Self::Invalid) rather than failing the parse, and so is a
+/// zero duration as [`AtMost`](Self::AtMost). Validation rejects both, where it can name the group
+/// and the service. A config that was only parsed can still hold either one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RestartHold {
+    /// Restart at once.
+    #[default]
+    Off,
+    /// Wait until the readiness window closes.
+    UntilReady,
+    /// Wait until the readiness window closes, and for at most this long.
+    AtMost(Duration),
+    /// A value that is none of the three forms, as written.
+    Invalid(String),
+}
+
+impl RestartHold {
+    /// Read a value that is neither keyword, by the rules every duration field follows.
+    fn from_duration<'de, T>(value: T) -> Self
+    where
+        T: IntoDeserializer<'de, serde::de::value::Error> + fmt::Display + Copy,
+    {
+        HumanDuration::deserialize(value.into_deserializer()).map_or_else(
+            |_| Self::Invalid(value.to_string()),
+            |duration| Self::AtMost(duration.as_duration()),
+        )
+    }
+}
+
+impl fmt::Display for RestartHold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Off => f.write_str("off"),
+            Self::UntilReady => f.write_str("until_ready"),
+            Self::AtMost(duration) => humantime::format_duration(*duration).fmt(f),
+            Self::Invalid(value) => f.write_str(value),
+        }
+    }
+}
+
+impl Serialize for RestartHold {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for RestartHold {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        use serde::de::{self, Visitor};
+
+        struct RestartHoldVisitor;
+
+        impl<'de> Visitor<'de> for RestartHoldVisitor {
+            type Value = RestartHold;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("\"off\", \"until_ready\", or a duration")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<RestartHold, E>
+            where
+                E: de::Error,
+            {
+                Ok(match value {
+                    "off" => RestartHold::Off,
+                    "until_ready" => RestartHold::UntilReady,
+                    _ => RestartHold::from_duration(value),
+                })
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<RestartHold, E>
+            where
+                E: de::Error,
+            {
+                Ok(RestartHold::from_duration(value))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<RestartHold, E>
+            where
+                E: de::Error,
+            {
+                Ok(RestartHold::from_duration(value))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<RestartHold, E>
+            where
+                E: de::Error,
+            {
+                Ok(RestartHold::Invalid(format!("{value:?}")))
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<RestartHold, E>
+            where
+                E: de::Error,
+            {
+                Ok(RestartHold::Invalid(value.to_string()))
+            }
+        }
+
+        deserializer.deserialize_any(RestartHoldVisitor)
     }
 }
 
@@ -501,6 +616,12 @@ pub struct ServiceCommand {
     #[serde(default)]
     pub ready_timeout: Option<HumanDuration>,
 
+    /// Whether a restart waits while the service is still starting.
+    ///
+    /// Unset reads as off. Any other hold without `ready_check` is a validation error.
+    #[serde(default)]
+    restart_hold: Option<RestartHold>,
+
     /// File of `KEY=VALUE` lines loaded into this service's environment.
     ///
     /// A relative path resolves against the config directory. Inline `env` wins over the file.
@@ -544,6 +665,7 @@ impl ServiceCommand {
             kill_timeout: None,
             ready_poll_interval: None,
             ready_timeout: None,
+            restart_hold: None,
             env_file: None,
             env_command: None,
             env_watch: Vec::new(),
@@ -569,6 +691,7 @@ impl ServiceCommand {
             kill_timeout: None,
             ready_poll_interval: None,
             ready_timeout: None,
+            restart_hold: None,
             env_file: None,
             env_command: None,
             env_watch: Vec::new(),
@@ -602,6 +725,17 @@ impl ServiceCommand {
     /// Returns true if this service has an explicitly set restart signal.
     pub fn has_explicit_signal(&self) -> bool {
         self.signal.is_some()
+    }
+
+    /// Set the restart hold explicitly.
+    pub fn with_restart_hold(mut self, hold: RestartHold) -> Self {
+        self.restart_hold = Some(hold);
+        self
+    }
+
+    /// Get the restart hold, reading unset as off.
+    pub fn restart_hold(&self) -> &RestartHold {
+        self.restart_hold.as_ref().unwrap_or(&RestartHold::Off)
     }
 
     /// Get delay in milliseconds (for backwards compatibility).

@@ -305,14 +305,13 @@ pub enum ValidationErrorKind {
         /// Name of the service.
         service: String,
     },
-    /// Service tunes its readiness polling without configuring a `ready_check` for the
-    /// tuning to apply to.
+    /// Service sets a field that acts on its readiness without configuring a `ready_check`.
     ReadyTuningWithoutCheck {
         /// Name of the group.
         group: String,
         /// Name of the service.
         service: String,
-        /// The offending field, `ready_poll_interval` or `ready_timeout`.
+        /// The offending field, `ready_poll_interval`, `ready_timeout`, or `restart_hold`.
         field: String,
     },
     /// Service sets a `ready_poll_interval` of zero, which would poll without pausing.
@@ -321,6 +320,22 @@ pub enum ValidationErrorKind {
         group: String,
         /// Name of the service.
         service: String,
+    },
+    /// Service sets a `restart_hold` of zero, which `"off"` already says.
+    ZeroRestartHold {
+        /// Name of the group.
+        group: String,
+        /// Name of the service.
+        service: String,
+    },
+    /// Service sets a `restart_hold` that is none of its three forms.
+    InvalidRestartHold {
+        /// Name of the group.
+        group: String,
+        /// Name of the service.
+        service: String,
+        /// The value as written.
+        value: String,
     },
     /// `env_command_timeout` is set and no level of the config sets an `env_command`.
     EnvCommandTimeoutWithoutCommand,
@@ -389,6 +404,8 @@ impl ValidationErrorKind {
             Self::KillTimeoutWithoutCommand { .. } => "kill_timeout_without_command",
             Self::ReadyTuningWithoutCheck { .. } => "ready_tuning_without_check",
             Self::ZeroReadyPollInterval { .. } => "zero_ready_poll_interval",
+            Self::ZeroRestartHold { .. } => "zero_restart_hold",
+            Self::InvalidRestartHold { .. } => "invalid_restart_hold",
             Self::EnvCommandTimeoutWithoutCommand => "env_command_timeout_without_command",
             Self::EnvWatchWithoutCommand { .. } => "env_watch_without_command",
             Self::EnvCommandFileBuiltin { .. } => "env_command_file_builtin",
@@ -537,6 +554,22 @@ impl fmt::Display for ValidationErrorKind {
                     f,
                     "group '{}': service '{}' has a zero ready_poll_interval",
                     group, service
+                )
+            }
+            Self::ZeroRestartHold { group, service } => {
+                write!(
+                    f,
+                    "group '{group}': service '{service}' has a zero restart_hold"
+                )
+            }
+            Self::InvalidRestartHold {
+                group,
+                service,
+                value,
+            } => {
+                write!(
+                    f,
+                    "group '{group}': service '{service}' has an invalid restart_hold '{value}'"
                 )
             }
             Self::EnvCommandTimeoutWithoutCommand => {
@@ -807,6 +840,40 @@ mod tests {
             .code(),
             "dependency_cycle"
         );
+    }
+
+    /// Every code a validation error can report has a row in the CLI reference.
+    ///
+    /// `zaz check --json` readers look the codes up there. They are read from `code()` in this
+    /// file, so a new variant needs no second list. Rows are not checked for what they say.
+    #[test]
+    fn test_every_validation_code_is_in_the_cli_reference() {
+        let source = include_str!("error.rs");
+        let (_, arms) = source
+            .split_once("impl ValidationErrorKind {")
+            .expect("the impl that holds code()");
+        let (arms, _) = arms
+            .split_once("impl fmt::Display for ValidationErrorKind")
+            .expect("the Display impl after it");
+        let codes: Vec<&str> = arms
+            .lines()
+            .filter_map(|line| line.split_once("=> \""))
+            .filter_map(|(_, rest)| rest.split('"').next())
+            .collect();
+        assert_eq!(
+            codes.len(),
+            arms.matches("=>").count(),
+            "an arm of code() does not hold its code on the line of its arrow: {codes:?}"
+        );
+
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/cli.md");
+        let reference = std::fs::read_to_string(path).unwrap();
+        let missing: Vec<&str> = codes
+            .into_iter()
+            .filter(|code| !reference.contains(&format!("\n| `{code}` |")))
+            .collect();
+
+        assert!(missing.is_empty(), "no row in docs/cli.md for {missing:?}");
     }
 
     #[test]

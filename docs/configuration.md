@@ -1007,6 +1007,8 @@ human message.
 | Kill timeout without a kill command | `group '{g}': service '{n}' sets kill_timeout without a kill_command` |
 | Readiness tuning without a check | `group '{g}': service '{n}' sets {field} without a ready_check` |
 | Zero readiness poll interval | `group '{g}': service '{n}' has a zero ready_poll_interval` |
+| Zero restart hold | `group '{g}': service '{n}' has a zero restart_hold` |
+| Invalid restart hold | `group '{g}': service '{n}' has an invalid restart_hold '{value}'` |
 | `env_command_timeout` with no `env_command` | `settings: env_command_timeout is set but no env_command exists to time` |
 | `env_watch` with no `env_command` at the same level | `{level}: env_watch is set but the same level has no env_command to re-run` |
 | File-context built-in in an `env_command` | `{field} references ${b}, which is only populated for file-change triggers ...` |
@@ -1024,11 +1026,11 @@ it and `signal` is rejected rather than having its signal silently ignored.
 `kill_timeout` only ever applies to a `kill_command`, so one set alone is
 rejected rather than accepted and ignored.
 
-`ready_poll_interval` and `ready_timeout` only ever apply to a `ready_check`,
-so either one set alone is rejected rather than accepted and ignored. A zero
-`ready_poll_interval` is rejected separately, because it would run the check
-back to back with no pause. A zero `ready_timeout` is allowed: it means one
-check, then give up.
+`ready_poll_interval`, `ready_timeout`, and `restart_hold` only ever apply to a
+`ready_check`, so one set alone is rejected rather than accepted and ignored. An
+explicit `restart_hold = "off"` is allowed alone. A zero `ready_poll_interval`
+is rejected separately, because it would run the check back to back with no
+pause. A zero `ready_timeout` is allowed: it means one check, then give up.
 
 Unknown-dependency errors include a "did you mean '{x}'?" hint when a
 group name within Levenshtein distance 2 exists, otherwise an

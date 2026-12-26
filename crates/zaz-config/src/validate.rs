@@ -3,7 +3,7 @@
 use crate::env_command::declared_env_commands;
 use crate::error::{ValidationError, ValidationErrorKind, ValidationErrors};
 use crate::toml_spanned::SpanInfo;
-use crate::{Config, ServiceCommand};
+use crate::{Config, RestartHold, ServiceCommand};
 use std::collections::{HashMap, HashSet};
 use strsim::levenshtein;
 
@@ -673,9 +673,13 @@ fn validate_service_kill_timeout(
 
 /// Validate a service's readiness configuration.
 ///
-/// `ready_poll_interval` and `ready_timeout` only ever apply to a `ready_check`, so either one
-/// set alone does nothing at runtime. Rejecting the pairing keeps a config that gates nothing
-/// from reading as if it does.
+/// `ready_poll_interval`, `ready_timeout`, and a `restart_hold` only ever apply to a
+/// `ready_check`, so one set alone does nothing at runtime. Rejecting the pairing keeps a config
+/// that gates nothing from reading as if it does. An explicit `"off"` is legal alone, since it
+/// states what already happens.
+///
+/// A zero or unreadable `restart_hold` reports only that. A mistyped `"off"` must not be answered
+/// with a request for a `ready_check`.
 ///
 /// A zero poll interval is rejected separately: it would run the check back to back with no
 /// pause, spinning until the timeout rather than polling.
@@ -684,10 +688,18 @@ fn validate_service_readiness(
     service: &ServiceCommand,
     errors: &mut ValidationErrors,
 ) {
+    let hold = service.restart_hold();
+    let holds = match hold {
+        RestartHold::UntilReady => true,
+        RestartHold::AtMost(duration) => !duration.is_zero(),
+        RestartHold::Off | RestartHold::Invalid(_) => false,
+    };
+
     if service.ready_check.is_none() {
         for (field, set) in [
             ("ready_poll_interval", service.ready_poll_interval.is_some()),
             ("ready_timeout", service.ready_timeout.is_some()),
+            ("restart_hold", holds),
         ] {
             if !set {
                 continue;
@@ -712,6 +724,25 @@ fn validate_service_readiness(
             })
             .with_hint("use a positive interval, or leave it unset for the 100ms default"),
         );
+    }
+
+    match hold {
+        RestartHold::AtMost(duration) if duration.is_zero() => errors.push(
+            ValidationError::new(ValidationErrorKind::ZeroRestartHold {
+                group: group.to_string(),
+                service: service.name().to_string(),
+            })
+            .with_hint("use \"off\" to restart at once, or a positive duration"),
+        ),
+        RestartHold::Invalid(value) => errors.push(
+            ValidationError::new(ValidationErrorKind::InvalidRestartHold {
+                group: group.to_string(),
+                service: service.name().to_string(),
+                value: value.clone(),
+            })
+            .with_hint("use \"off\", \"until_ready\", or a duration such as \"5s\""),
+        ),
+        _ => {}
     }
 }
 
