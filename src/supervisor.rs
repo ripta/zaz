@@ -32,9 +32,9 @@ use zaz_process::LaunchHandle;
 
 use crate::signals::ShutdownSignals;
 use crate::startup::{
-    check_daemon_availability, is_daemon_responsive, reap_spawned, request_shutdown,
-    shut_down_spawned, wait_for_first_reply, wait_for_winner, DaemonAvailability, FirstReply,
-    DAEMON_READY_ATTEMPTS, DAEMON_READY_INTERVAL, WINNER_WAIT,
+    check_daemon_availability, reap_spawned, request_shutdown, shut_down_spawned,
+    wait_for_first_reply, wait_for_winner, DaemonAvailability, FirstReply, DAEMON_READY_ATTEMPTS,
+    DAEMON_READY_INTERVAL, WINNER_WAIT,
 };
 
 /// How long the aggregate waits for one member's `Status`. Control verbs are not bounded.
@@ -346,11 +346,12 @@ impl Supervisor {
         let socket = socket_path_for_config(config_path);
         let timeout = Duration::from_secs(1);
 
-        if check_daemon_availability(&socket, timeout)
-            .await
-            .is_responding()
-        {
-            return adopt_live(config_path, canonical, socket, token, provisional).await;
+        match check_daemon_availability(&socket, timeout).await {
+            DaemonAvailability::Responding(_) => {
+                return adopt_live(config_path, canonical, socket, token, provisional).await;
+            }
+            DaemonAvailability::Refused(e) => return Err(e.into()),
+            DaemonAvailability::StaleSocket | DaemonAvailability::Unreachable => {}
         }
 
         let output_log = self.child_output_log(&socket);
@@ -391,7 +392,7 @@ impl Supervisor {
             }
             FirstReply::Lost => {
                 // Another launcher started this member's daemon first. It may still be binding.
-                if wait_for_winner(&socket, WINNER_WAIT).await.is_none() {
+                if wait_for_winner(&socket, WINNER_WAIT).await?.is_none() {
                     bail!(
                         "member daemon for {} found another daemon on {}, which never answered",
                         config_path.display(),
@@ -609,10 +610,17 @@ impl Supervisor {
 
         for index in 0..self.members.len() {
             let member = &self.members[index];
-            let down = !member.attached
-                || !is_daemon_responsive(&member.socket_path, Duration::from_secs(1)).await;
-            if !down {
-                continue;
+            if member.attached {
+                match check_daemon_availability(&member.socket_path, Duration::from_secs(1)).await {
+                    DaemonAvailability::Responding(_) => continue,
+                    // The daemon may well be running. Its handle is kept, and nothing is started
+                    // over it.
+                    DaemonAvailability::Refused(e) => {
+                        tried.push((member.config_path.clone(), Err(e.to_string())));
+                        continue;
+                    }
+                    DaemonAvailability::StaleSocket | DaemonAvailability::Unreachable => {}
+                }
             }
 
             let config_path = self.members[index].config_path.clone();
@@ -737,10 +745,10 @@ impl Supervisor {
                     .await
                     {
                         Ok(reply) => reply,
-                        Err(_) => Err(format!(
+                        Err(_) => Err(unreachable_member(format!(
                             "member daemon did not answer within {}s",
                             MEMBER_STATUS_BOUND.as_secs_f32()
-                        )),
+                        ))),
                     }
                 }))
             })
@@ -770,10 +778,14 @@ impl Supervisor {
             }
 
             let reply = match probe.take() {
-                Some(probe) => probe
-                    .await
-                    .unwrap_or_else(|e| Err(format!("member status probe failed: {e}"))),
-                None => Err("member status was not requested".to_string()),
+                Some(probe) => probe.await.unwrap_or_else(|e| {
+                    Err(unreachable_member(format!(
+                        "member status probe failed: {e}"
+                    )))
+                }),
+                None => Err(unreachable_member(
+                    "member status was not requested".to_string(),
+                )),
             };
 
             match reply {
@@ -815,9 +827,11 @@ impl Supervisor {
                     }
                 }
                 other => {
-                    let reason = match other {
+                    let error = match other {
                         Err(e) => e,
-                        Ok(_) => "member daemon sent an unexpected reply".to_string(),
+                        Ok(_) => {
+                            unreachable_member("member daemon sent an unexpected reply".to_string())
+                        }
                     };
                     merged.members.push(MemberState {
                         member: member.token.clone(),
@@ -832,7 +846,7 @@ impl Supervisor {
                     merged.groups.insert(member.token.clone(), marker);
                     merged.member_errors.push(MemberError {
                         member: member.token.clone(),
-                        error: LoadError::new("member_unreachable", reason),
+                        error,
                     });
                 }
             }
@@ -872,7 +886,7 @@ impl Supervisor {
                 ApiResponse::error(format!("project '{}': {}", project, message))
             }
             Ok(other) => other,
-            Err(e) => ApiResponse::error(format!("project '{}': {}", project, e)),
+            Err(e) => ApiResponse::error(format!("project '{}': {}", project, e.message)),
         }
     }
 
@@ -906,7 +920,7 @@ impl Supervisor {
                 ApiResponse::error(format!("project '{}': {}", project, message))
             }
             Ok(other) => other,
-            Err(e) => ApiResponse::error(format!("project '{}': {}", project, e)),
+            Err(e) => ApiResponse::error(format!("project '{}': {}", project, e.message)),
         }
     }
 
@@ -964,7 +978,7 @@ impl Supervisor {
                 ApiResponse::error(format!("project '{}': {}", project, message))
             }
             Ok(other) => other,
-            Err(e) => ApiResponse::error(format!("project '{}': {}", project, e)),
+            Err(e) => ApiResponse::error(format!("project '{}': {}", project, e.message)),
         }
     }
 
@@ -996,7 +1010,7 @@ impl Supervisor {
                 ApiResponse::error(format!("project '{}': {}", project, message))
             }
             Ok(other) => other,
-            Err(e) => ApiResponse::error(format!("project '{}': {}", project, e)),
+            Err(e) => ApiResponse::error(format!("project '{}': {}", project, e.message)),
         }
     }
 
@@ -1014,7 +1028,7 @@ impl Supervisor {
                     failures.push(format!("{}: {}", member.token, message))
                 }
                 Ok(_) => failures.push(format!("{}: unexpected response", member.token)),
-                Err(e) => failures.push(format!("{}: {}", member.token, e)),
+                Err(e) => failures.push(format!("{}: {}", member.token, e.message)),
             }
         }
         combine_fanout(verb, ok, total, failures)
@@ -1055,7 +1069,7 @@ impl Supervisor {
                             Ok(ApiResponse::Ok { .. }) => Ok(()),
                             Ok(ApiResponse::Error { message }) => Err(message),
                             Ok(_) => Err("unexpected response".to_string()),
-                            Err(e) => Err(e),
+                            Err(e) => Err(e.message),
                         };
 
                         ReloadOutcome {
@@ -1145,16 +1159,25 @@ impl Supervisor {
     }
 }
 
-/// Connect to a child daemon socket and issue one request, mapping connection
-/// and request errors to display strings the caller re-qualifies.
-async fn forward(socket: &Path, request: &ApiRequest) -> Result<ApiResponse, String> {
-    let mut client = Client::connect(socket)
-        .await
-        .map_err(|e| format!("member daemon unreachable: {}", e))?;
+/// Connect to a child daemon socket and issue one request. A failure carries the code the
+/// aggregate reports for the member, and a message the caller re-qualifies.
+async fn forward(socket: &Path, request: &ApiRequest) -> Result<ApiResponse, LoadError> {
+    let mut client = Client::connect(socket).await.map_err(|e| {
+        // A refused member may well be reachable, so it keeps the refusal's own code.
+        if e.is_refusal() {
+            LoadError::new(e.code(), e.to_string())
+        } else {
+            unreachable_member(format!("member daemon unreachable: {}", e))
+        }
+    })?;
     client
         .request(request)
         .await
-        .map_err(|e| format!("member request failed: {}", e))
+        .map_err(|e| unreachable_member(format!("member request failed: {}", e)))
+}
+
+fn unreachable_member(reason: String) -> LoadError {
+    LoadError::new("member_unreachable", reason)
 }
 
 /// Adopt the live daemon on a member's socket, if it serves the member's own config.
@@ -1169,7 +1192,7 @@ async fn adopt_live(
     token: String,
     provisional: bool,
 ) -> Result<Member> {
-    match identify_daemon(&socket).await {
+    match identify_daemon(&socket).await? {
         Some(reported) if same_config(&canonical, &reported) => {
             tracing::info!(
                 config = %config_path.display(),
@@ -1204,12 +1227,18 @@ async fn adopt_live(
 /// Ask the daemon bound at `socket` which config it serves, for adopt-time
 /// identity verification. Returns the reported config path, or `None` if the
 /// socket is unreachable, the request fails, or the response is not `Identity`.
-async fn identify_daemon(socket: &Path) -> Option<PathBuf> {
-    let mut client = Client::connect(socket).await.ok()?;
-    match client.request(&ApiRequest::Identify).await.ok()? {
-        ApiResponse::Identity { config_path } => Some(PathBuf::from(config_path)),
+/// A refused connect is an error.
+async fn identify_daemon(socket: &Path) -> Result<Option<PathBuf>, DaemonError> {
+    let mut client = match Client::connect(socket).await {
+        Ok(client) => client,
+        Err(e) if e.is_refusal() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+
+    Ok(match client.request(&ApiRequest::Identify).await {
+        Ok(ApiResponse::Identity { config_path }) => Some(PathBuf::from(config_path)),
         _ => None,
-    }
+    })
 }
 
 /// Whether a daemon reporting `reported` serves the same config as the member at
@@ -1275,14 +1304,15 @@ pub(crate) async fn run_supervisor(
 
     // A supervisor from a zaz that takes no lock can still be live on the socket.
     let check_timeout = Duration::from_secs(1);
-    if check_daemon_availability(socket_path, check_timeout)
-        .await
-        .is_responding()
-    {
-        return Err(DaemonError::AlreadyRunning {
-            socket: socket_path.to_path_buf(),
-        })
-        .context("workspace supervisor already running");
+    match check_daemon_availability(socket_path, check_timeout).await {
+        DaemonAvailability::Responding(_) => {
+            return Err(DaemonError::AlreadyRunning {
+                socket: socket_path.to_path_buf(),
+            })
+            .context("workspace supervisor already running");
+        }
+        DaemonAvailability::Refused(e) => return Err(e.into()),
+        DaemonAvailability::StaleSocket | DaemonAvailability::Unreachable => {}
     }
 
     crate::logfmt::install_panic_hook();

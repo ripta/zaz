@@ -99,7 +99,9 @@ so operators always know where the recovery suggestion lives.
   `report_error` printer is the only source of that prefix. An absent
   daemon splits two ways: `restart` and `reload` raise it through
   `connect_or_no_daemon`, while `status` and `stop` call `print_no_daemon`
-  themselves so the same block reaches stdout.
+  themselves so the same block reaches stdout. A refused
+  [`/tmp` fallback](#the-tmp-fallback) is not an absent daemon. All of them
+  raise it as an error.
 
 The absent-daemon block carries the most annotation:
 
@@ -271,11 +273,30 @@ only when it is a real directory that you own and nobody else can write. zaz
 creates it with mode `0700`, and sets that mode on one it finds more open.
 
 zaz refuses a symlink, a directory another user owns, and one that group or
-others can write. `zaz start` and `zaz daemon` then fail with an error that
-names the directory. A client does not connect, and reports no running daemon,
-as it does for any socket it cannot reach. Remove the directory, or set `HOME`
-to an absolute path. The check covers only `/tmp/zaz-<user>/`. A
-`--socket` or `--log-file` path in any other directory is used as given.
+others can write. It also refuses one it cannot check. The command then exits
+`1` with an error that names the directory and says what to do:
+
+```text
+Error: /tmp/zaz-alice can be written by other users, so zaz will not use it. Remove it, or set HOME to an absolute path
+```
+
+You cannot remove another user's directory from `/tmp`, so for that reason the
+error says to set `HOME`.
+
+A refusal is never reported as `no daemon running`. That holds for every
+command, `status` and `stop` included, and nothing starts a daemon after one. A
+socket that is merely missing still reads as `no daemon running`.
+
+- The TUI does not open. One already running shows the reason when it has to
+  reconnect, and keeps trying until the directory is fixed.
+- A `zaz mcp` tool returns the error.
+- A workspace supervisor names the member it is refused from. It leaves that
+  member's daemon running, and starts no other in its place.
+
+The check follows the path, not its spelling. A `--socket` or `--log-file` path
+that reaches the directory is checked too. It may get there through a symlinked
+parent such as macOS `/private/tmp`, a relative path, `..`, or a symlink that
+points into it. A path that reaches any other directory is used as given.
 
 ### Shutdown diagnostics
 

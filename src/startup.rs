@@ -65,6 +65,10 @@ pub(crate) enum DaemonAvailability {
 
     /// Nothing is listening.
     Unreachable,
+
+    /// zaz refused to connect. This says nothing about whether a daemon runs, and every caller
+    /// reports it instead of starting one.
+    Refused(DaemonError),
 }
 
 impl DaemonAvailability {
@@ -111,6 +115,7 @@ pub(crate) async fn check_daemon_availability(
                 }
             }
         }
+        Ok(Err(e)) if e.is_refusal() => DaemonAvailability::Refused(e),
         Ok(Err(e)) => {
             tracing::debug!(
                 socket = %socket_path.display(),
@@ -130,6 +135,7 @@ pub(crate) async fn check_daemon_availability(
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn is_daemon_responsive(socket_path: &Path, timeout: Duration) -> bool {
     check_daemon_availability(socket_path, timeout)
         .await
@@ -161,10 +167,14 @@ pub(crate) async fn wait_for_first_reply(
 
             return Ok(FirstReply::Crashed(status));
         }
-        if let DaemonAvailability::Responding(state) =
-            check_daemon_availability(socket_path, Duration::from_secs(1)).await
-        {
-            return Ok(FirstReply::Replied(state));
+        match check_daemon_availability(socket_path, Duration::from_secs(1)).await {
+            DaemonAvailability::Responding(state) => return Ok(FirstReply::Replied(state)),
+            DaemonAvailability::Refused(e) => {
+                // Nothing can reach it, so it does not stay up.
+                let _ = handle.kill();
+                return Err(e.into());
+            }
+            DaemonAvailability::StaleSocket | DaemonAvailability::Unreachable => {}
         }
     }
 
@@ -260,6 +270,13 @@ pub(crate) async fn wait_for_startup(
                     );
                 }
             }
+            DaemonAvailability::Refused(e) => {
+                if let Some(handle) = handle.as_mut() {
+                    let _ = handle.kill();
+                }
+
+                return Err(e.into());
+            }
             _ if last_reply.elapsed() >= wait.hang_after => return Ok(StartupOutcome::Hung),
             _ => {}
         }
@@ -269,21 +286,22 @@ pub(crate) async fn wait_for_startup(
 /// Wait for the daemon that won the socket to answer `Status`, for up to `timeout`.
 ///
 /// The winner holds the socket's lock from before its probe, so it can still be binding when the
-/// loser exits. Returns `None` when nothing answers in time.
+/// loser exits. Returns `None` when nothing answers in time, and an error when zaz refuses to
+/// connect.
 pub(crate) async fn wait_for_winner(
     socket_path: &Path,
     timeout: Duration,
-) -> Option<Box<DaemonState>> {
+) -> Result<Option<Box<DaemonState>>, DaemonError> {
     let deadline = Instant::now() + timeout;
 
     loop {
-        if let DaemonAvailability::Responding(state) =
-            check_daemon_availability(socket_path, Duration::from_secs(1)).await
-        {
-            return Some(state);
+        match check_daemon_availability(socket_path, Duration::from_secs(1)).await {
+            DaemonAvailability::Responding(state) => return Ok(Some(state)),
+            DaemonAvailability::Refused(e) => return Err(e),
+            DaemonAvailability::StaleSocket | DaemonAvailability::Unreachable => {}
         }
         if Instant::now() >= deadline {
-            return None;
+            return Ok(None);
         }
 
         tokio::time::sleep(DAEMON_READY_INTERVAL).await;
@@ -312,7 +330,20 @@ const SHUTDOWN_MARGIN: Duration = Duration::from_secs(5);
 /// ignores its stop signal, and leave that service running with no owner.
 pub(crate) async fn request_shutdown(socket_path: &Path) -> Instant {
     let request = async {
-        let mut client = Client::connect(socket_path).await.ok()?;
+        let mut client = match Client::connect(socket_path).await {
+            Ok(client) => client,
+            Err(e) => {
+                if e.is_refusal() {
+                    tracing::warn!(
+                        socket = %socket_path.display(),
+                        error = %e,
+                        "cannot ask the daemon to shut down"
+                    );
+                }
+
+                return None;
+            }
+        };
 
         match client.request(&ApiRequest::Shutdown).await.ok()? {
             ApiResponse::Ok { stop_budget_ms, .. } => stop_budget_ms,

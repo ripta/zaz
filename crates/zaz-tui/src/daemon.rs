@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
@@ -213,6 +213,7 @@ pub struct DaemonConnection {
     logs_rx: mpsc::Receiver<LogEvent>,
     /// Whether we're currently connected.
     connected: Arc<AtomicBool>,
+    refusal: Arc<Mutex<Option<String>>>,
     /// Socket path for reconnection.
     socket_path: PathBuf,
     /// Handle to the background task.
@@ -251,9 +252,11 @@ impl DaemonConnection {
         let (state_tx, state_rx) = mpsc::channel::<DaemonState>(32);
         let (logs_tx, logs_rx) = mpsc::channel::<LogEvent>(256);
         let connected = Arc::new(AtomicBool::new(false));
+        let refusal = Arc::new(Mutex::new(None));
 
         let socket_path_owned = socket_path.to_path_buf();
         let connected_clone = connected.clone();
+        let refusal_clone = refusal.clone();
 
         // Spawn background task for daemon communication
         let task_handle = tokio::spawn(async move {
@@ -264,6 +267,7 @@ impl DaemonConnection {
                 state_tx,
                 logs_tx,
                 connected_clone,
+                refusal_clone,
             )
             .await;
         });
@@ -273,6 +277,7 @@ impl DaemonConnection {
             state_rx,
             logs_rx,
             connected,
+            refusal,
             socket_path: socket_path.to_path_buf(),
             _task_handle: task_handle,
         }
@@ -281,6 +286,15 @@ impl DaemonConnection {
     /// Check if we're currently connected to the daemon.
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Relaxed)
+    }
+
+    /// Why the last attempt to connect was refused, while it still is. The task keeps trying,
+    /// since the user can fix the cause while the TUI runs.
+    pub fn refusal(&self) -> Option<String> {
+        self.refusal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Get the socket path.
@@ -752,6 +766,7 @@ async fn background_task(
     state_tx: mpsc::Sender<DaemonState>,
     logs_tx: mpsc::Sender<LogEvent>,
     connected: Arc<AtomicBool>,
+    refusal: Arc<Mutex<Option<String>>>,
 ) {
     let mut client: Option<Client> = None;
     let mut reconnect_delay = Duration::from_millis(100);
@@ -772,7 +787,14 @@ async fn background_task(
                 reconnect_delay_ms = reconnect_delay.as_millis(),
                 "attempting to connect to daemon"
             );
-            match Client::connect(&socket_path).await {
+            let attempt = Client::connect(&socket_path).await;
+            *refusal.lock().unwrap_or_else(PoisonError::into_inner) = attempt
+                .as_ref()
+                .err()
+                .filter(|e| e.is_refusal())
+                .map(ToString::to_string);
+
+            match attempt {
                 Ok(c) => {
                     tracing::debug!(socket = %socket_path.display(), "connected to daemon");
                     client = Some(c);

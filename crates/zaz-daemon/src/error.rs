@@ -1,6 +1,7 @@
 //! Error types for the daemon.
 
 use crate::state::LoadError;
+use crate::state_dir::RefusalReason;
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -10,6 +11,15 @@ pub enum DaemonError {
     /// Failed to bind to socket.
     #[error("failed to bind to socket: {0}")]
     Bind(#[from] std::io::Error),
+
+    /// zaz will not use the `/tmp` fallback. The advice is part of the message, since some
+    /// clients pass the message on and drop any hint.
+    #[error(
+        "{} {reason}, so zaz will not use it. {}",
+        dir.display(),
+        reason.advice()
+    )]
+    FallbackRefused { dir: PathBuf, reason: RefusalReason },
 
     /// Another live daemon already serves the socket.
     #[error("daemon already running (socket {} is held by another daemon)", socket.display())]
@@ -148,8 +158,15 @@ impl DaemonError {
             Self::CyclicDependency(_) => "dependency_cycle",
             Self::Watch(_) => "watch_error",
             Self::LogStorage(_) => "log_storage_error",
+            Self::FallbackRefused { .. } => "fallback_refused",
             _ => "load_failed",
         }
+    }
+
+    /// Whether zaz refused to go on, as opposed to finding no daemon. A client must report a
+    /// refusal as itself, since starting a daemon would fail for the same reason.
+    pub fn is_refusal(&self) -> bool {
+        matches!(self, Self::FallbackRefused { .. })
     }
 
     /// This failure in the form a daemon reports as its `load_error`.

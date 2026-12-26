@@ -9,11 +9,19 @@
 //! per-user directory under `/tmp`. Everyone can write to `/tmp`, so that directory is used only
 //! once [`secure_fallback`] has shown it belongs to this user alone.
 
-use std::ffi::OsString;
-use std::fs::{DirBuilder, OpenOptions};
+use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::fs::{DirBuilder, Metadata, OpenOptions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+use crate::error::DaemonError;
+
+/// How many symlinks a path may lead through. This is Linux's limit. macOS stops at 32, so the
+/// walk covers every path that either kernel follows.
+const MAX_LINKS: usize = 40;
 
 /// The user's state directory: `$XDG_STATE_HOME`, or `$HOME/.local/state`.
 ///
@@ -59,54 +67,237 @@ fn resolve(xdg_state_home: Option<OsString>, home: Option<OsString>) -> Option<P
 fn fallback_dir() -> PathBuf {
     let user = std::env::var("USER").unwrap_or_else(|_| "unknown".to_string());
 
-    PathBuf::from(format!("/tmp/zaz-{user}"))
+    tmp_dir().join(format!("zaz-{user}"))
 }
 
-pub(crate) fn is_fallback(dir: &Path) -> bool {
-    dir == fallback_dir()
+/// Where the fallback sits.
+fn tmp_dir() -> PathBuf {
+    // A test cannot share the user's own directory under `/tmp`, so a debug build lets it put the
+    // fallback elsewhere. The fallback's name stays the one every build uses.
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("ZAZ_TEST_TMP_DIR") {
+        return PathBuf::from(dir);
+    }
+
+    PathBuf::from("/tmp")
 }
 
-/// Make `dir` safe to use when it is the `/tmp` fallback, creating it when `create` is set.
-/// Without `create`, a missing fallback is a `NotFound` error, as a missing socket would be.
+pub(crate) fn is_fallback(path: &Path) -> bool {
+    Fallback::current().is_reached_by(path)
+}
+
+/// Make the `/tmp` fallback safe to use when `path` leads into it, creating it when `create` is
+/// set. Without `create`, a missing fallback is a `NotFound` error, as a missing socket would be.
 ///
-/// Any other directory is left alone: the user chose it, or it sits under their home. Call this
-/// before creating, binding, or connecting to anything in a directory that may be the fallback.
+/// Any other path is left alone: the user chose it, or it sits under their home. Call this before
+/// creating, binding, or connecting to anything that may be in the fallback. `path` is the thing
+/// about to be used, such as a socket or a log file, and need not exist.
 ///
 /// The fallback's name is predictable, so another user can create it first and own the place
 /// where this user's socket goes. It is used only when it is a real directory that this user
-/// owns and nobody else can write. Such a directory is then closed to everyone else.
-pub fn secure_fallback(dir: &Path, create: bool) -> io::Result<()> {
-    if !is_fallback(dir) {
-        return Ok(());
-    }
-
-    secure_private_dir(dir, nix::unistd::geteuid().as_raw(), create)
+/// owns and nobody else can write. Such a directory is then closed to everyone else. Anything else
+/// is a [`DaemonError::FallbackRefused`].
+pub fn secure_fallback(path: &Path, create: bool) -> Result<(), DaemonError> {
+    Fallback::current().secure(path, create)
 }
 
-fn secure_private_dir(dir: &Path, uid: u32, create: bool) -> io::Result<()> {
-    let refuse = |why: &str| {
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "{} {why}, so zaz will not use it. Remove it, or set HOME to an absolute path",
-                dir.display()
-            ),
-        )
+/// Where the fallback is, and the user it must belong to.
+struct Fallback {
+    dir: PathBuf,
+    uid: u32,
+}
+
+impl Fallback {
+    fn current() -> Self {
+        Self {
+            dir: fallback_dir(),
+            uid: nix::unistd::geteuid().as_raw(),
+        }
+    }
+
+    fn secure(&self, path: &Path, create: bool) -> Result<(), DaemonError> {
+        if !self.is_reached_by(path) {
+            return Ok(());
+        }
+
+        // The check runs on the fallback's own name, never on the spelling that reached it. A
+        // link planted at that name is then seen as a link.
+        secure_private_dir(&self.dir, self.uid, create)
+    }
+
+    /// Whether resolving `path` passes through the fallback's own directory entry.
+    ///
+    /// Comparing strings would miss a symlinked parent such as macOS `/tmp`, a relative path, a
+    /// `..`, a link that points into the fallback, and another letter case. So the path is walked
+    /// as the kernel walks it, and each step is compared by file identity.
+    ///
+    /// The entry itself is compared, without following it. A link planted at the fallback's name
+    /// therefore does not put its target under the guard.
+    fn is_reached_by(&self, path: &Path) -> bool {
+        let mut pending: VecDeque<OsString> = components_of(path);
+        let mut walked = PathBuf::from(".");
+        let mut links = 0;
+
+        if path.is_relative() && self.is_entry(&walked) {
+            return true;
+        }
+
+        while let Some(name) = pending.pop_front() {
+            if name == "/" {
+                walked = PathBuf::from("/");
+                continue;
+            }
+
+            walked.push(&name);
+            if self.is_entry(&walked) {
+                return true;
+            }
+
+            if name == ".." {
+                continue;
+            }
+
+            if let Ok(target) = std::fs::read_link(&walked) {
+                links += 1;
+                if links > MAX_LINKS {
+                    return false;
+                }
+
+                walked.pop();
+                for part in components_of(&target).into_iter().rev() {
+                    pending.push_front(part);
+                }
+            }
+        }
+
+        false
+    }
+
+    /// Whether `walked` names the fallback's entry.
+    fn is_entry(&self, walked: &Path) -> bool {
+        if let Ok(own) = std::fs::symlink_metadata(&self.dir) {
+            return std::fs::symlink_metadata(walked).is_ok_and(|found| same_file(&own, &found));
+        }
+
+        // A fallback that does not exist yet has no identity. Its parent and its name stand in.
+        let (Some(name), Some(parent)) = (walked.file_name(), walked.parent()) else {
+            return false;
+        };
+        let Some((own_name, own_parent)) = self.dir.file_name().zip(self.dir.parent()) else {
+            return false;
+        };
+
+        same_name(name, own_name) && anchored(parent) == anchored(own_parent)
+    }
+}
+
+/// A directory that may not exist, named by the nearest ancestor that does and the names below
+/// it. Two spellings of one directory then compare equal whether or not it has been made.
+fn anchored(dir: &Path) -> Option<(u64, u64, Vec<OsString>)> {
+    let mut below = Vec::new();
+    let mut current = dir;
+
+    loop {
+        // A relative path runs out of parents at the working directory.
+        if current.as_os_str().is_empty() {
+            current = Path::new(".");
+        }
+        if let Ok(found) = std::fs::metadata(current) {
+            below.reverse();
+            return Some((found.dev(), found.ino(), below));
+        }
+
+        below.push(current.file_name()?.to_owned());
+        current = current.parent()?;
+    }
+}
+
+fn components_of(path: &Path) -> VecDeque<OsString> {
+    path.components()
+        .map(|part| match part {
+            Component::RootDir => OsString::from("/"),
+            other => other.as_os_str().to_owned(),
+        })
+        .collect()
+}
+
+fn same_file(a: &Metadata, b: &Metadata) -> bool {
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+/// macOS file systems ignore letter case by default.
+fn same_name(a: &OsStr, b: &OsStr) -> bool {
+    if cfg!(target_os = "macos") {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+/// Why zaz will not use the `/tmp` fallback.
+#[derive(Debug)]
+pub enum RefusalReason {
+    /// Another user owns what is at the fallback's name.
+    OtherOwner,
+    /// The name holds a symlink, a file, or anything else that is not a directory.
+    NotADirectory,
+    /// Group or others can write the directory.
+    WritableByOthers,
+    /// The directory could not be opened, read, or closed to others.
+    Unchecked(io::Error),
+}
+
+impl RefusalReason {
+    /// What the user can do about it. Nobody can remove another user's entry from `/tmp`.
+    pub(crate) fn advice(&self) -> &'static str {
+        match self {
+            Self::OtherOwner => {
+                "Set HOME to an absolute path, and give no --socket or --log-file path inside it"
+            }
+            Self::NotADirectory | Self::WritableByOthers | Self::Unchecked(_) => {
+                "Remove it, or set HOME to an absolute path"
+            }
+        }
+    }
+}
+
+impl fmt::Display for RefusalReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OtherOwner => f.write_str("belongs to another user"),
+            Self::NotADirectory => f.write_str("is not a directory"),
+            Self::WritableByOthers => f.write_str("can be written by other users"),
+            Self::Unchecked(e) => write!(f, "could not be checked: {e}"),
+        }
+    }
+}
+
+fn secure_private_dir(dir: &Path, uid: u32, create: bool) -> Result<(), DaemonError> {
+    let refuse = |reason: RefusalReason| DaemonError::FallbackRefused {
+        dir: dir.to_path_buf(),
+        reason,
+    };
+    let unchecked = |e: io::Error| match e.raw_os_error() {
+        Some(nix::libc::ELOOP | nix::libc::ENOTDIR) => refuse(RefusalReason::NotADirectory),
+        _ => refuse(RefusalReason::Unchecked(e)),
     };
 
     if create {
         match DirBuilder::new().mode(0o700).create(dir) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         }
     }
 
     // A missing directory is an error for a caller that does not create it. Passing it would
     // let another user create the directory, and a socket in it, before the caller connects.
     let found = std::fs::symlink_metadata(dir)?;
+    if found.uid() != uid {
+        return Err(refuse(RefusalReason::OtherOwner));
+    }
     if !found.is_dir() {
-        return Err(refuse("is not a directory"));
+        return Err(refuse(RefusalReason::NotADirectory));
     }
 
     // The checks run on the open directory, not on its name, so a swap between the look above
@@ -115,19 +306,21 @@ fn secure_private_dir(dir: &Path, uid: u32, create: bool) -> io::Result<()> {
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY)
         .open(dir)
-        .map_err(|_| refuse("is not a directory"))?;
-    let metadata = opened.metadata()?;
+        .map_err(unchecked)?;
+    let metadata = opened.metadata().map_err(unchecked)?;
 
     if metadata.uid() != uid {
-        return Err(refuse("belongs to another user"));
+        return Err(refuse(RefusalReason::OtherOwner));
     }
 
     let mode = metadata.mode() & 0o777;
     if mode & 0o022 != 0 {
-        return Err(refuse("can be written by other users"));
+        return Err(refuse(RefusalReason::WritableByOthers));
     }
     if mode != 0o700 {
-        opened.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        opened
+            .set_permissions(std::fs::Permissions::from_mode(0o700))
+            .map_err(unchecked)?;
     }
 
     Ok(())
@@ -224,7 +417,10 @@ mod tests {
 
         let error = secure_private_dir(&dir, own_uid(), false).unwrap_err();
 
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(
+            matches!(&error, DaemonError::Bind(e) if e.kind() == io::ErrorKind::NotFound),
+            "{error:?}"
+        );
         assert!(!dir.exists());
     }
 
@@ -295,5 +491,158 @@ mod tests {
         secure_fallback(temp.path(), true).unwrap();
 
         assert_eq!(mode_of(temp.path()), 0o755);
+    }
+
+    fn guarding(dir: PathBuf) -> Fallback {
+        Fallback {
+            dir,
+            uid: own_uid(),
+        }
+    }
+
+    /// Catches a guard that compares spellings. Each path below is the fallback, or goes into it,
+    /// and none of them is its name as written.
+    #[test]
+    fn every_spelling_of_the_fallback_is_guarded() {
+        let temp = tempdir().unwrap();
+        let real = temp.path().join("real");
+        let alias = temp.path().join("alias");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+        let dir = real.join("zaz-u");
+        DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::create_dir(real.join("other")).unwrap();
+        std::os::unix::fs::symlink(&dir, temp.path().join("shortcut")).unwrap();
+        std::os::unix::fs::symlink("real/zaz-u/x.sock", temp.path().join("linked.sock")).unwrap();
+        let fallback = guarding(dir.clone());
+
+        let mut spellings = vec![
+            dir.join("x.sock"),
+            alias.join("zaz-u/x.sock"),
+            real.join("other/../zaz-u/x.sock"),
+            real.join("zaz-u/sub/../x.sock"),
+            temp.path().join("shortcut/x.sock"),
+            temp.path().join("linked.sock"),
+        ];
+
+        // A relative path resolves against this process's working directory.
+        let cwd = std::env::current_dir().unwrap();
+        let up: PathBuf = cwd.components().skip(1).map(|_| "..").collect();
+        spellings.push(up.join(dir.strip_prefix("/").unwrap()).join("x.sock"));
+
+        if cfg!(target_os = "macos") && real.join("ZAZ-U").is_dir() {
+            spellings.push(real.join("ZAZ-U/x.sock"));
+        }
+
+        for spelling in spellings {
+            assert!(fallback.is_reached_by(&spelling), "{}", spelling.display());
+        }
+
+        for elsewhere in [
+            real.join("other/x.sock"),
+            real.join("zaz-u2/x.sock"),
+            PathBuf::from("x.sock"),
+        ] {
+            assert!(
+                !fallback.is_reached_by(&elsewhere),
+                "{}",
+                elsewhere.display()
+            );
+        }
+    }
+
+    /// A daemon creates the fallback through the guard, so a spelling must match before it
+    /// exists. A miss would create it under the umask.
+    #[test]
+    fn a_fallback_not_made_yet_is_guarded_through_another_spelling() {
+        let temp = tempdir().unwrap();
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(temp.path(), &alias).unwrap();
+        let fallback = guarding(temp.path().join("zaz-u"));
+
+        fallback.secure(&alias.join("zaz-u/x.sock"), true).unwrap();
+
+        assert_eq!(mode_of(&temp.path().join("zaz-u")), 0o700);
+
+        // Nor does a missing parent hide it. Whoever creates directories on the way to a socket
+        // would create the fallback too.
+        let deeper = guarding(temp.path().join("missing/zaz-u"));
+        assert!(deeper.is_reached_by(&temp.path().join("missing/zaz-u/x.sock")));
+    }
+
+    /// Resolving the fallback's own name would follow a planted link, and accept its target.
+    #[test]
+    fn a_symlinked_fallback_is_refused_through_any_spelling() {
+        let temp = tempdir().unwrap();
+        let alias = temp.path().join("alias");
+        let target = temp.path().join("target");
+        let dir = temp.path().join("zaz-u");
+        std::os::unix::fs::symlink(temp.path(), &alias).unwrap();
+        DirBuilder::new().mode(0o700).create(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &dir).unwrap();
+        std::os::unix::fs::symlink(&dir, temp.path().join("shortcut")).unwrap();
+        let fallback = guarding(dir.clone());
+
+        for spelling in [
+            dir.join("x.sock"),
+            alias.join("zaz-u/x.sock"),
+            temp.path().join("shortcut/x.sock"),
+        ] {
+            let error = fallback.secure(&spelling, false).unwrap_err();
+
+            assert!(
+                matches!(
+                    &error,
+                    DaemonError::FallbackRefused { dir: refused, reason: RefusalReason::NotADirectory }
+                        if refused == &dir
+                ),
+                "{}: {error:?}",
+                spelling.display()
+            );
+        }
+
+        // The link's target is not the fallback.
+        assert!(!fallback.is_reached_by(&target.join("x.sock")));
+    }
+
+    /// Catches advice that cannot be followed: `/tmp` is sticky, so another user's entry stays.
+    #[test]
+    fn a_refusal_advises_what_its_reason_allows() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path().join("zaz-u");
+        DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let link = temp.path().join("zaz-link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+
+        for owned_by_another in [&dir, &link] {
+            let message = secure_private_dir(owned_by_another, own_uid() + 1, false)
+                .unwrap_err()
+                .to_string();
+
+            assert!(message.contains("belongs to another user"), "{message}");
+            assert!(
+                message.contains("Set HOME to an absolute path"),
+                "{message}"
+            );
+            assert!(!message.contains("Remove it"), "{message}");
+        }
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        for refused in [&dir, &link] {
+            let message = secure_private_dir(refused, own_uid(), false)
+                .unwrap_err()
+                .to_string();
+
+            assert!(
+                message.starts_with(&refused.display().to_string()),
+                "{message}"
+            );
+            assert!(
+                message.ends_with("Remove it, or set HOME to an absolute path"),
+                "{message}"
+            );
+        }
     }
 }

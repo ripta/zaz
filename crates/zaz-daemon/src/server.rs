@@ -231,13 +231,15 @@ impl Server {
         let path = path.as_ref();
         debug_assert_eq!(lock.path(), DaemonLock::path_for_socket(path));
 
+        // Before anything is removed, since the removal is in the directory being checked.
+        crate::state_dir::secure_fallback(path, true)?;
+
         if path.exists() {
             std::fs::remove_file(path)?;
         }
 
         // Ensure parent directory exists
         if let Some(parent) = path.parent() {
-            crate::state_dir::secure_fallback(parent, true)?;
             std::fs::create_dir_all(parent)?;
         }
 
@@ -398,9 +400,7 @@ impl Client {
     /// Connect to the daemon at the given socket path.
     pub async fn connect(path: impl AsRef<Path>) -> Result<Self, DaemonError> {
         // A socket in the shared fallback is trusted only when the directory is this user's.
-        if let Some(parent) = path.as_ref().parent() {
-            crate::state_dir::secure_fallback(parent, false)?;
-        }
+        crate::state_dir::secure_fallback(path.as_ref(), false)?;
 
         let stream = UnixStream::connect(path.as_ref()).await?;
         let (reader, writer) = stream.into_split();

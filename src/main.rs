@@ -221,8 +221,8 @@ const DEBUG_LOG_ROTATE_KEEP: usize = 5;
 const DEBUG_LOG_DIR_BUDGET_BYTES: u64 = 200 * 1024 * 1024;
 
 fn ensure_log_parent_dir(path: &Path) -> Result<()> {
+    zaz_daemon::secure_fallback(path, true)?;
     if let Some(parent) = path.parent() {
-        zaz_daemon::secure_fallback(parent, true)?;
         std::fs::create_dir_all(parent)?;
     }
 
@@ -679,10 +679,12 @@ async fn try_main() -> Result<()> {
                 _log_guard = init_tracing_stderr(cli.debug, cli.log_file.as_deref());
 
                 let check_timeout = Duration::from_secs(1);
-                if !check_daemon_availability(&socket_path, check_timeout)
-                    .await
-                    .is_responding()
-                {
+                let availability = check_daemon_availability(&socket_path, check_timeout).await;
+                if let DaemonAvailability::Refused(e) = availability {
+                    return Err(e.into());
+                }
+
+                if !availability.is_responding() {
                     tracing::info!(
                         socket = %socket_path.display(),
                         daemon_output_log = %daemon_output_log.display(),
@@ -708,7 +710,7 @@ async fn try_main() -> Result<()> {
                     {
                         FirstReply::Replied(state) => log_first_reply(&socket_path, &state),
                         FirstReply::Lost => {
-                            match wait_for_winner(&socket_path, WINNER_WAIT).await {
+                            match wait_for_winner(&socket_path, WINNER_WAIT).await? {
                                 Some(state) => log_first_reply(&socket_path, &state),
                                 None => bail!(
                                     "another daemon took {} first, and never answered",
@@ -879,11 +881,15 @@ fn print_no_daemon(no_daemon: &NoDaemon, hint: NoDaemonHint) {
 
 /// Connect to the daemon `target` addresses. On connection failure, returns a
 /// `NoDaemon` error wrapped via `anyhow::Error` so the top-level printer can
-/// surface its recovery hint.
+/// surface its recovery hint. A refusal is returned as itself.
 async fn connect_or_no_daemon(target: &DaemonTarget) -> Result<Client> {
-    Client::connect(target.socket())
-        .await
-        .map_err(|_| anyhow::Error::from(NoDaemon::new(target)))
+    Client::connect(target.socket()).await.map_err(|e| {
+        if e.is_refusal() {
+            anyhow::Error::from(e)
+        } else {
+            anyhow::Error::from(NoDaemon::new(target))
+        }
+    })
 }
 
 /// Render the daemon's response to a control-plane verb: print the success
@@ -1122,6 +1128,7 @@ async fn run_daemon(
                 }
             }
         }
+        Ok(Err(e)) if e.is_refusal() => return Err(e.into()),
         Ok(Err(e)) => {
             tracing::debug!(error = %e, "no existing daemon (connect failed)");
         }
@@ -1269,10 +1276,12 @@ async fn start_daemon_command(
 ) -> Result<()> {
     let wait = StartupWait::default();
     let check_timeout = Duration::from_secs(1);
-    if let DaemonAvailability::Responding(state) =
-        check_daemon_availability(socket_path, check_timeout).await
-    {
-        return report_existing_daemon(socket_path, state, &wait).await;
+    match check_daemon_availability(socket_path, check_timeout).await {
+        DaemonAvailability::Responding(state) => {
+            return report_existing_daemon(socket_path, state, &wait).await;
+        }
+        DaemonAvailability::Refused(e) => return Err(e.into()),
+        DaemonAvailability::StaleSocket | DaemonAvailability::Unreachable => {}
     }
 
     tracing::info!(
@@ -1312,7 +1321,7 @@ async fn start_daemon_command(
             bail!("daemon failed to load its configuration [{}]", error.code)
         }
         // A concurrent launch won the socket. Its daemon is reported like one found running.
-        StartupOutcome::Lost => match wait_for_winner(socket_path, wait.hang_after).await {
+        StartupOutcome::Lost => match wait_for_winner(socket_path, wait.hang_after).await? {
             Some(state) => report_existing_daemon(socket_path, state, &wait).await,
             None => bail!(
                 "another daemon took {} first, and never answered",
@@ -1470,10 +1479,12 @@ async fn start_supervisor_command(
 ) -> Result<()> {
     let wait = StartupWait::default();
     let check_timeout = Duration::from_secs(1);
-    if let DaemonAvailability::Responding(state) =
-        check_daemon_availability(socket_path, check_timeout).await
-    {
-        return report_existing_supervisor(socket_path, state, &wait).await;
+    match check_daemon_availability(socket_path, check_timeout).await {
+        DaemonAvailability::Responding(state) => {
+            return report_existing_supervisor(socket_path, state, &wait).await;
+        }
+        DaemonAvailability::Refused(e) => return Err(e.into()),
+        DaemonAvailability::StaleSocket | DaemonAvailability::Unreachable => {}
     }
 
     tracing::info!(
@@ -1511,7 +1522,7 @@ async fn start_supervisor_command(
             bail!("workspace supervisor failed to start [{}]", error.code)
         }
         // A concurrent launch won the socket. Its supervisor is reported like one found running.
-        StartupOutcome::Lost => match wait_for_winner(socket_path, wait.hang_after).await {
+        StartupOutcome::Lost => match wait_for_winner(socket_path, wait.hang_after).await? {
             Some(state) => report_existing_supervisor(socket_path, state, &wait).await,
             None => bail!(
                 "another workspace supervisor took {} first, and never answered",
@@ -1542,6 +1553,7 @@ async fn start_supervisor_command(
 async fn connect_for_query(target: &DaemonTarget) -> Result<Client> {
     match Client::connect(target.socket()).await {
         Ok(client) => Ok(client),
+        Err(e) if e.is_refusal() => Err(e.into()),
         Err(_) => {
             // The "no daemon" path lands on stdout per ZAZ-005 query-command semantics, and the
             // process exits 3 via `StatusNotRunning`.
@@ -1612,6 +1624,7 @@ async fn restart(target: &DaemonTarget, group: Option<String>) -> Result<()> {
 async fn stop_daemon(target: &DaemonTarget) -> Result<()> {
     let mut client = match Client::connect(target.socket()).await {
         Ok(c) => c,
+        Err(e) if e.is_refusal() => return Err(e.into()),
         Err(_) => {
             // Idempotent: a stop that finds no daemon exits 0.
             print_no_daemon(&NoDaemon::new(target), NoDaemonHint::Omit);
@@ -2136,6 +2149,9 @@ async fn run_tui(
     let availability = check_daemon_availability(socket_path, check_timeout).await;
     let daemon_running = availability.is_responding();
     match availability {
+        // A TUI that opened here could only show the refusal, and a daemon started for it would
+        // be refused too.
+        DaemonAvailability::Refused(e) => return Err(e.into()),
         DaemonAvailability::Responding(_) => {
             tracing::debug!(
                 socket = %socket_path.display(),
@@ -2197,7 +2213,7 @@ async fn run_tui(
                     Ok(FirstReply::Replied(state)) => log_first_reply(socket_path, &state),
                     // A concurrent `zaz` or `zaz start` won the socket. Attach to the winner.
                     Ok(FirstReply::Lost) => {
-                        if wait_for_winner(socket_path, WINNER_WAIT).await.is_none() {
+                        if wait_for_winner(socket_path, WINNER_WAIT).await?.is_none() {
                             bail!(
                                 "another daemon took {} first, and never answered",
                                 socket_path.display()
@@ -2220,6 +2236,12 @@ async fn run_tui(
                             output_log = %daemon_output_log.display(),
                             "auto-started daemon may not be ready after 2s"
                         );
+                    }
+                    Err(e)
+                        if e.downcast_ref::<DaemonError>()
+                            .is_some_and(DaemonError::is_refusal) =>
+                    {
+                        return Err(e);
                     }
                     Err(e) => {
                         tracing::warn!(
