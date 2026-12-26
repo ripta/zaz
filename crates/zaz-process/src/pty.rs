@@ -17,7 +17,7 @@ pub struct OutputPipes {
     pub stderr: Option<tokio::process::ChildStderr>,
 }
 
-/// A service's process, which may be running in a PTY.
+/// The process of a command: a task, a hook, a probe, or a service, which may be running in a PTY.
 ///
 /// zaz reaps it by pid. Neither std nor tokio nor the PTY library holds a handle that could wait
 /// on it, so no code path can take the status first.
@@ -148,7 +148,7 @@ impl ManagedChild {
                 io: ChildIo::Pipes(pipes),
             }),
             Err(e) => {
-                // A service whose output nobody reads would block, so it does not stay.
+                // A command whose output nobody reads would block, so it does not stay.
                 let _ = SignalHandler::send_to_group(pid as i32, Signal::SIGKILL);
 
                 Err(ProcessError::Spawn(e))

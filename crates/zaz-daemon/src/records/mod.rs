@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use zaz_config::RecordsSetting;
+use zaz_process::Usage;
 
 use crate::state_dir::state_dir_base;
 use crate::time::EpochMillis;
@@ -27,7 +28,7 @@ pub(crate) use figures::Definition;
 pub(crate) use query::{answer, RecordsQuery};
 pub use report::{
     DefinitionState, EndKind, Figures, LeftOut, Outcomes, RecordTarget, RecordingReport,
-    RecordingState, RecordsReport, RunKind, RunReport, StoreRead,
+    RecordingState, RecordsReport, RunKind, RunReport, StoreRead, UsageReport,
 };
 pub use store::{read_records, store_path};
 pub use writer::Recorder;
@@ -246,6 +247,8 @@ pub struct Record {
     pub duration: Duration,
     /// How long a service took to pass its readiness check, when it has one and it passed.
     pub ready: Option<Duration>,
+    /// What the run's processes used. A group run has none.
+    pub usage: Option<Usage>,
     pub end: RunEnd,
     pub stopper: Option<Stopper>,
     pub trigger: Option<TriggerKind>,

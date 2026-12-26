@@ -2,6 +2,7 @@
 
 use crate::executor::{CommandOutput, OutputLine, StreamingRun};
 use crate::pty::{ManagedChild, OutputPipes};
+use crate::reaper::Usage;
 use crate::{Executor, ProcessError, SignalHandler};
 use nix::sys::signal::Signal;
 use std::os::unix::process::ExitStatusExt;
@@ -95,6 +96,10 @@ pub struct ServiceExitInfo {
     pub exit_code: Option<i32>,
     /// The signal that killed it. None for an exit, or for a status that was lost.
     pub signal: Option<i32>,
+
+    /// What the process used over its whole lifetime. Absent when it was not measured, which is not
+    /// zero.
+    pub usage: Option<Usage>,
 }
 
 /// State of a service process.
@@ -1315,6 +1320,7 @@ impl Service {
             duration,
             exit_code: ended.status.and_then(|status| status.code()),
             signal: ended.status.and_then(|status| status.signal()),
+            usage: ended.usage,
         })
     }
 

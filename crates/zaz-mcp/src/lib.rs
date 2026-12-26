@@ -19,6 +19,6 @@ pub use types::{
     ProcessKindOfRun, ProcessReport, ProcessStatusReport, RecordWriterReport, RecordingInfo,
     RecordingStateReport, RecordsOutcomes, RecordsRequest, RecordsTarget, RecordsToolReport,
     RestartGroupRequest, RestartProcessRequest, RunEndReport, RunKindReport, RunRecordReport,
-    SignalReport, SilenceReport, SpawnedReport, StartCauseReport, StatusReport, StopReasonReport,
-    StoreReadReport,
+    RunUsageReport, SignalReport, SilenceReport, SpawnedReport, StartCauseReport, StatusReport,
+    StopReasonReport, StoreReadReport,
 };

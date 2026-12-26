@@ -368,6 +368,41 @@ fn a_run_stopped_at_its_time_limit_records_the_limit() {
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].stopper, Some(Stopper::Limit));
     assert_eq!(tasks[0].end, RunEnd::Signaled(15));
+    // Only zaz's own wait4 gives usage, so this holds on the path that stops a run.
+    assert!(tasks[0].usage.is_some(), "{:?}", tasks[0]);
+}
+
+/// Catches usage that is absent, or that is the whole process tree of zaz rather than one run's. The
+/// loop is well under a second of work, and only CPU time is compared, so a loaded machine changes
+/// nothing.
+#[test]
+fn a_task_records_the_cpu_and_memory_it_used() {
+    let fixture = Fixture::new(&config(&[
+        ("sleeps", "sleep 0.2"),
+        (
+            "computes",
+            "i=0; while [ $i -lt 50000 ]; do i=$((i+1)); done",
+        ),
+    ]));
+
+    let output = fixture.task();
+
+    assert!(output.status.success(), "{}", stderr_string(&output));
+    let tasks = fixture.tasks();
+    let used = |name: &str| {
+        let task = tasks.iter().find(|task| task.name == name).unwrap();
+        task.usage.unwrap_or_else(|| panic!("no usage: {task:?}"))
+    };
+    let cpu = |name: &str| used(name).cpu_user + used(name).cpu_system;
+    assert!(cpu("computes") > Duration::ZERO);
+    assert!(
+        cpu("computes") > cpu("sleeps"),
+        "computing took {:?}, sleeping took {:?}",
+        cpu("computes"),
+        cpu("sleeps")
+    );
+    assert!(used("computes").peak_rss_bytes > 0);
+    assert!(used("sleeps").peak_rss_bytes > 0);
 }
 
 /// A file stands where the store's directory belongs, so no store can be opened.

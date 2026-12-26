@@ -345,6 +345,7 @@ mod tests {
                 finished: EpochMillis::from_millis(millis),
                 duration: Duration::from_millis(millis),
                 ready: None,
+                usage: None,
                 end,
                 stopper: None,
                 trigger: None,

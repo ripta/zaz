@@ -18,7 +18,7 @@ use zaz_daemon::{
     EnvSourceReport, EnvStart, EpochMillis, Figures, GroupEnvReport, GroupState, GroupStatus,
     LoadError, LogLine, LogSource, Outcomes, OutputKind, ProcessEnvReport, ProcessState,
     ProcessStatus, RecordTarget, RecordingState, RecordsReport, RunKind, RunReport, SpawnedKind,
-    SpawnedProcess, Stopper, StoreRead, TriggerKind, WriterKind,
+    SpawnedProcess, Stopper, StoreRead, TriggerKind, UsageReport, WriterKind,
 };
 
 /// Top-level daemon status response for the `zaz_status` tool.
@@ -480,6 +480,28 @@ pub struct FiguresReport {
     pub left_out: LeftOutReport,
 }
 
+/// What the processes of one run used: the shell zaz spawned, and every descendant that was waited
+/// for on the way up to it.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RunUsageReport {
+    /// CPU time spent in user code, in microseconds.
+    pub cpu_user_us: u64,
+    /// CPU time the kernel spent on the processes' behalf, in microseconds.
+    pub cpu_system_us: u64,
+    /// The peak resident set size of the largest single process, not of all of them together. On
+    /// Linux it also counts the memory of the zaz that started the run, so a small command can
+    /// report zaz's own size.
+    pub peak_rss_bytes: u64,
+    /// Page faults served without I/O.
+    pub minor_faults: u64,
+    /// Page faults that needed I/O.
+    pub major_faults: u64,
+    /// Block input as the kernel of the recording host counts it. The unit differs between systems.
+    pub block_input: u64,
+    /// Block output, counted the same way.
+    pub block_output: u64,
+}
+
 /// One run of a task or group, or one lifetime of a service.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RunRecordReport {
@@ -496,6 +518,9 @@ pub struct RunRecordReport {
     /// How long a service took to pass its readiness check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready_ms: Option<u64>,
+    /// CPU, memory, faults, and block I/O. Absent when it was not measured, which is not zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<RunUsageReport>,
     pub end: RunEndReport,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
@@ -647,6 +672,20 @@ impl From<&SpawnedProcess> for SpawnedReport {
     }
 }
 
+impl From<UsageReport> for RunUsageReport {
+    fn from(usage: UsageReport) -> Self {
+        Self {
+            cpu_user_us: usage.cpu_user_us,
+            cpu_system_us: usage.cpu_system_us,
+            peak_rss_bytes: usage.peak_rss_bytes,
+            minor_faults: usage.minor_faults,
+            major_faults: usage.major_faults,
+            block_input: usage.block_input,
+            block_output: usage.block_output,
+        }
+    }
+}
+
 impl From<&RunReport> for RunRecordReport {
     fn from(run: &RunReport) -> Self {
         Self {
@@ -656,6 +695,7 @@ impl From<&RunReport> for RunRecordReport {
             finished_at: rfc3339(run.finished_at),
             duration_ms: run.duration_ms,
             ready_ms: run.ready_ms,
+            usage: run.usage.map(RunUsageReport::from),
             end: match run.end {
                 EndKind::Exit => RunEndReport::Exit,
                 EndKind::Signal => RunEndReport::Signal,
@@ -1472,7 +1512,7 @@ mod tests {
     use indexmap::IndexMap;
     use std::path::PathBuf;
     use zaz_config::TaskCommand;
-    use zaz_daemon::{LeftOut, MemberError, RecordingReport};
+    use zaz_daemon::{LeftOut, MemberError, RecordingReport, UsageReport};
 
     const NOW: EpochMillis = EpochMillis::from_millis(1_700_000_005_000);
 
@@ -2077,6 +2117,7 @@ mod tests {
             finished_at: EpochMillis::from_millis(2_000),
             duration_ms: None,
             ready_ms: None,
+            usage: None,
             end,
             exit_code: None,
             signal: None,
@@ -2115,6 +2156,15 @@ mod tests {
             command: Some("make".to_string()),
             duration_ms: Some(11),
             ready_ms: Some(12),
+            usage: Some(UsageReport {
+                cpu_user_us: 41,
+                cpu_system_us: 42,
+                peak_rss_bytes: 43,
+                minor_faults: 44,
+                major_faults: 45,
+                block_input: 46,
+                block_output: 47,
+            }),
             exit_code: Some(13),
             signal: Some(14),
             end_text: Some("why".to_string()),
@@ -2228,6 +2278,18 @@ mod tests {
             ("command", serde_json::json!("make")),
             ("duration_ms", serde_json::json!(11)),
             ("ready_ms", serde_json::json!(12)),
+            (
+                "usage",
+                serde_json::json!({
+                    "cpu_user_us": 41,
+                    "cpu_system_us": 42,
+                    "peak_rss_bytes": 43,
+                    "minor_faults": 44,
+                    "major_faults": 45,
+                    "block_input": 46,
+                    "block_output": 47,
+                }),
+            ),
             ("exit_code", serde_json::json!(13)),
             ("signal", serde_json::json!(14)),
             ("end_text", serde_json::json!("why")),

@@ -1,10 +1,12 @@
 //! A read of the records of one task, service, or group.
 
+use zaz_process::Usage;
+
 use super::figures::{group_figures, started_nothing, task_figures, Definition};
 use super::store::read_process;
 use super::{
     EndKind, Outcomes, RecordKind, RecordTarget, RecordsReader, RecordsReport, RunEnd, RunReport,
-    StoreRead, StoredRecord,
+    StoreRead, StoredRecord, UsageReport,
 };
 use crate::api::ApiResponse;
 use crate::error::RecordsError;
@@ -135,6 +137,21 @@ fn read(
     })
 }
 
+fn usage_report(usage: Usage) -> UsageReport {
+    let micros =
+        |duration: std::time::Duration| u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+
+    UsageReport {
+        cpu_user_us: micros(usage.cpu_user),
+        cpu_system_us: micros(usage.cpu_system),
+        peak_rss_bytes: usage.peak_rss_bytes,
+        minor_faults: usage.minor_faults,
+        major_faults: usage.major_faults,
+        block_input: usage.block_input,
+        block_output: usage.block_output,
+    }
+}
+
 fn report(stored: &StoredRecord) -> RunReport {
     let record = &stored.record;
     let millis = |duration: std::time::Duration| u64::try_from(duration.as_millis()).ok();
@@ -156,6 +173,7 @@ fn report(stored: &StoredRecord) -> RunReport {
         finished_at: record.finished,
         duration_ms: millis(record.duration).filter(|_| !started_nothing(stored)),
         ready_ms: record.ready.and_then(millis),
+        usage: record.usage.map(usage_report),
         end,
         exit_code,
         signal,
@@ -165,5 +183,40 @@ fn report(stored: &StoredRecord) -> RunReport {
         spawned: record.spawned.clone(),
         writer: stored.writer,
         version: stored.version.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// Each number reads differently from the rest, so a field filled from the wrong one shows.
+    /// Catches two swapped counters or CPU times.
+    #[test]
+    fn each_field_of_a_usage_report_comes_from_its_own_figure() {
+        let report = usage_report(Usage {
+            cpu_user: Duration::from_micros(1),
+            cpu_system: Duration::from_micros(2),
+            peak_rss_bytes: 3,
+            minor_faults: 4,
+            major_faults: 5,
+            block_input: 6,
+            block_output: 7,
+        });
+
+        assert_eq!(
+            report,
+            UsageReport {
+                cpu_user_us: 1,
+                cpu_system_us: 2,
+                peak_rss_bytes: 3,
+                minor_faults: 4,
+                major_faults: 5,
+                block_input: 6,
+                block_output: 7,
+            }
+        );
     }
 }
