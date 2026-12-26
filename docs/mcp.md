@@ -28,7 +28,7 @@ written to stderr or to `--log-file`. Never redirect stdout when invoking
 
 | Tool | Args | Purpose |
 |------|------|---------|
-| `zaz_status` | (none) | Daemon state, all groups and processes (pid, exit code, duration), with when each last started and finished. See [Freshness](#freshness). |
+| `zaz_status` | (none) | Daemon state, all groups and processes (pid, exit code, duration), with when each last started and finished. A process owed a restart has `restart_owed`. See [Freshness](#freshness). |
 | `zaz_list_groups` | (none) | Slim group listing: name, status, task and service counts. |
 | `zaz_logs` | `name?`, `offset?`, `limit?`, `search?` | Paginated log lines for one process, or `*` for all. Includes silenced lines, marked by `silenced`. |
 | `zaz_env` | `project?`, `group?` | Environment variable names the running config loaded, and the source of each. Never values. |
@@ -72,6 +72,9 @@ A process reports these fields:
   built. A reload, an environment refresh, or a setting change rebuilds a group and carries each
   process's last finished run across by name. The marker covers the finish, the exit code, and the
   duration. The result can describe the previous definition until the process finishes a new run.
+- `restart_owed` says in words what an owed restart waits for, such as
+  `waits until the service is ready`. A process with no owed restart leaves the key out, unlike an
+  unknown time, which is `null`. See [`zaz status`](cli.md#zaz-status) for every text.
 
 `duration_ms` counts only the time the machine was awake, so it can be shorter than the gap between
 the start and the finish.
@@ -109,6 +112,9 @@ buffer at the moment of the request. The request shape
 identical across both modes. See
 [user-configuration.md#log_storage](user-configuration.md#log_storage)
 for backend selection and the retention contract.
+
+A service's log also says when `restart_hold` holds a restart, and why the hold
+ended. See [What ends a hold](configuration.md#what-ends-a-hold).
 
 Each entry reports `silenced` beside `output_kind`. It is true when the
 process's `silence` setting hides the line from displays. `zaz_logs` still

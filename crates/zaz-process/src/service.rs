@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use zaz_config::{ServiceCommand, Silence};
+use zaz_config::{RestartHold, ServiceCommand, Silence};
 
 /// A service's `silence`, shared by everything that reads it.
 ///
@@ -544,6 +544,11 @@ impl Service {
             .ready_timeout
             .map(|t| t.as_duration())
             .unwrap_or(DEFAULT_READY_TIMEOUT)
+    }
+
+    /// Whether a restart of the service waits while it is still starting.
+    pub fn restart_hold(&self) -> &RestartHold {
+        self.config.restart_hold()
     }
 
     /// Get the log suppression level in force for this service.

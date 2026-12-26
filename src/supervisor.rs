@@ -1974,6 +1974,7 @@ mod tests {
                 last_started_at: Some(EpochMillis::from_millis(1_000)),
                 last_finished_at: Some(EpochMillis::from_millis(2_000)),
                 last_finish_carried: true,
+                restart_owed: Some("waits for 'db'".to_string()),
                 ..Default::default()
             }],
             services: Vec::new(),
@@ -2011,6 +2012,7 @@ mod tests {
         );
         assert!(process.last_finish_carried);
         assert_eq!(process.duration_ms, Some(120));
+        assert_eq!(process.restart_owed.as_deref(), Some("waits for 'db'"));
 
         assert_eq!(state.daemon_started_at, None);
         let json = serde_json::to_value(&state).unwrap();

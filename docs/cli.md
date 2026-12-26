@@ -627,6 +627,33 @@ year passes 9999, shows its age alone. The flag belongs to `status` and no other
 Every time is in daemon memory, so a daemon restart resets them. A process that has not run since the
 restart shows no age, and `Daemon started:` says when the reset happened. Exit codes do not change.
 
+A process that is owed a restart ends its line with `restart owed:` and what the restart waits for:
+
+```text
+[service] web - Starting (pid 86724), spawned 1s ago, restart owed: waits until the service is ready
+```
+
+A restart is owed when [`restart_hold`](configuration.md#holding-a-restart-during-a-boot) holds it,
+or when it waits for a [dependency](configuration.md#dependency-order). Services carry the clause.
+In a group without services, each startup task carries it. The clause stays until the respawn, or
+until the run of a group without services begins. It also goes when a task run takes the place of a
+save's restart. A dependency's restart stays marked through a respawn while that dependency is
+restarting or has failed.
+
+| Text | The restart waits for |
+|------|-----------------------|
+| `waits until the service is ready` | The hold to end. Under a duration it adds `, for at most 5s`. |
+| `waits for 'db'` | A dependency to be `Ready`. Several names are joined with `and`. |
+| `waits for 'db', which failed` | A failed or skipped dependency to recover. |
+| `waits for the group's task run` | A task of the group that is running or queued. |
+| `waits for the run to start` | The run of a group without services, which has not begun yet. |
+| `waits for the old process to exit` | The process that was told to stop. |
+| `waits for the respawn` | The new process. The restart is on its way. |
+
+The log of each service says when a restart is held, and why the hold ended. See
+[What ends a hold](configuration.md#what-ends-a-hold). A wait on a dependency is logged as
+[Dependency order](configuration.md#dependency-order) describes.
+
 <!-- BEGIN: zaz status -->
 **Flags**
 
@@ -695,6 +722,11 @@ Restarting one group also restarts the groups behind it through `depends_on`.
 Each restarts once, after every dependency of its own that is restarting is
 `Ready` again. See
 [Dependency order](configuration.md#dependency-order).
+
+A restart by name skips
+[`restart_hold`](configuration.md#which-restarts-skip-the-hold) for the group
+it names, and `zaz restart` with no group names every group. The restart of a
+group behind a named group can still be held.
 
 Exits `1` when no daemon is running on the resolved socket, when the named
 group does not exist, or when the daemon API returns an error.

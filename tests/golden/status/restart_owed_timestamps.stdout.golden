@@ -1,0 +1,8 @@
+Daemon Status: Running
+Groups:
+  app (Running)
+    [service] db - Starting (pid 99), spawned 2026-12-12 09:59:58 -08:00; 2s ago, restart owed: waits until the service is ready, for at most 5s
+    [service] server - Running (pid 4242), since 2026-12-12 09:59:00 -08:00; 1m ago, restart owed: waits for the old process to exit
+  jobs (Ready)
+    [task] seed - Success (300ms), finished 2026-12-12 09:58:30 -08:00; 1m ago, restart owed: waits for 'app' and 'web', which failed
+    [task] lint - Pending

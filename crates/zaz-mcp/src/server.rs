@@ -79,7 +79,7 @@ impl ZazMcpServer {
     #[tool(
         name = "zaz_status",
         annotations(read_only_hint = true),
-        description = "Get the current state of the zaz daemon, including all groups, their processes (tasks and services), PIDs, and recent file-change activity. Use this to answer 'is the daemon running?' and 'is process X up?'. Every time is an RFC 3339 UTC string beside an age in milliseconds, and every age is as of the report's `now`, so an age you read earlier is stale. A group has no time of its own: its freshness is its processes' times. A process shows the start of its current or latest run beside the finish, exit code, and duration of its last finished run. A reload keeps that finished run, so a process with `last_finish_carried` set can describe its previous definition, even when the run finished after the rebuild. That result is stale until the process finishes a new run. All times reset when the daemon restarts, and `daemon_started_at` shows when it did. A workspace has no top-level `daemon_started_at`: its `members` list gives each member's own start, and a member has null when it failed to attach or collided, never replied, or is too old to report one. A time is null when unknown."
+        description = "Get the current state of the zaz daemon, including all groups, their processes (tasks and services), PIDs, and recent file-change activity. Use this to answer 'is the daemon running?' and 'is process X up?'. Every time is an RFC 3339 UTC string beside an age in milliseconds, and every age is as of the report's `now`, so an age you read earlier is stale. A group has no time of its own: its freshness is its processes' times. A process shows the start of its current or latest run beside the finish, exit code, and duration of its last finished run. A reload keeps that finished run, so a process with `last_finish_carried` set can describe its previous definition, even when the run finished after the rebuild. That result is stale until the process finishes a new run. A process with `restart_owed` set has a restart that has not happened yet, and the field says in words what it waits for. It is left out when no restart is owed. All times reset when the daemon restarts, and `daemon_started_at` shows when it did. A workspace has no top-level `daemon_started_at`: its `members` list gives each member's own start, and a member has null when it failed to attach or collided, never replied, or is too old to report one. A time is null when unknown."
     )]
     async fn zaz_status(&self) -> Result<Json<StatusReport>, ErrorData> {
         let state = client::fetch_status(&self.socket_path)
@@ -348,9 +348,34 @@ mod tests {
             "even when the run finished after the rebuild",
             "reset when the daemon restarts",
             "`members` list gives each member's own start",
+            "`restart_owed`",
         ] {
             assert!(description.contains(phrase), "missing {phrase:?}");
         }
+    }
+
+    /// A process that owes no restart leaves the key out, so a schema must not require it.
+    #[test]
+    fn the_status_schema_offers_an_owed_restart_without_requiring_it() {
+        let router = ZazMcpServer::tool_router();
+        let tools = router.list_all();
+        let schema = tools
+            .iter()
+            .find(|t| t.name.as_ref() == "zaz_status")
+            .and_then(|t| t.output_schema.as_ref())
+            .expect("zaz_status declares an output schema");
+
+        let process = &serde_json::Value::Object((**schema).clone())["$defs"]["ProcessReport"];
+        assert!(
+            process["properties"]["restart_owed"].is_object(),
+            "{process}"
+        );
+
+        let required = process["required"].as_array().expect("required keys");
+        assert!(
+            !required.iter().any(|key| key == "restart_owed"),
+            "{process}"
+        );
     }
 
     #[test]

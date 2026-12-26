@@ -35,6 +35,21 @@ The two styles differ in their focus model:
   cycles backward, and arrow keys (or `h`/`l`) move within the grid. `j`/`k`
   scroll the focused pane's logs by a single line.
 
+## Owed restarts
+
+A process can be owed a restart that has not happened yet, such as one that
+[`restart_hold`](configuration.md#holding-a-restart-during-a-boot) holds.
+Both styles say so in words.
+
+- **Full** adds `restart owed` to the process's row in the group tree. When that
+  process is selected, the logs title reads `<name> restart owed:` and what the
+  restart waits for.
+- **Multi-Pane** puts `restart owed:` and what it waits for in the pane title,
+  after the process name.
+
+[`zaz status`](cli.md#zaz-status) lists the texts. A long title is cut at its
+end.
+
 ## Status bar
 
 Both styles carry a connection indicator: a green `●` while the daemon
