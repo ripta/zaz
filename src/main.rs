@@ -30,7 +30,7 @@ use lifeline::Lifeline;
 use logfmt::WithPid;
 use signals::{ShutdownSignal, ShutdownSignals};
 use startup::{
-    check_daemon_availability, is_already_running, lock_socket, print_load_error,
+    busy_note, check_daemon_availability, is_already_running, lock_socket, print_load_error,
     shut_down_spawned, wait_for_first_reply, wait_for_holder_exit, wait_for_startup,
     wait_for_winner, wait_on_existing, DaemonAvailability, Existing, FirstReply, StartupOutcome,
     StartupWait, ALREADY_RUNNING_EXIT, DAEMON_READY_ATTEMPTS, DAEMON_READY_INTERVAL, WINNER_WAIT,
@@ -723,10 +723,11 @@ async fn try_main() -> Result<()> {
                             status,
                             daemon_output_log.display()
                         ),
-                        FirstReply::Timeout => {
+                        FirstReply::Timeout { busy } => {
                             let _ = handle.kill();
                             bail!(
-                                "daemon did not become ready in time; see {} for details",
+                                "daemon did not become ready in time{}; see {} for details",
+                                busy_note(busy),
                                 daemon_output_log.display()
                             )
                         }
@@ -1333,11 +1334,12 @@ async fn start_daemon_command(
             status,
             daemon_output_log.display()
         ),
-        StartupOutcome::Hung => {
+        StartupOutcome::Hung { busy } => {
             let _ = handle.kill();
             bail!(
-                "daemon did not become ready: it stopped answering for {}s; see {} for details",
+                "daemon did not become ready: it stopped answering for {}s{}; see {} for details",
                 wait.hang_after.as_secs(),
+                busy_note(busy),
                 daemon_output_log.display()
             )
         }
@@ -1365,10 +1367,11 @@ async fn report_existing_daemon(
                 error.code
             )
         }
-        Existing::Hung => bail!(
-            "daemon at {} stopped answering for {}s while starting",
+        Existing::Hung { busy } => bail!(
+            "daemon at {} stopped answering for {}s while starting{}",
             socket_path.display(),
-            wait.hang_after.as_secs()
+            wait.hang_after.as_secs(),
+            busy_note(busy)
         ),
     }
 }
@@ -1459,10 +1462,11 @@ async fn report_existing_supervisor(
             print_load_error(&error);
             bail!("workspace supervisor failed to start [{}]", error.code)
         }
-        Existing::Hung => bail!(
-            "workspace supervisor at {} stopped answering for {}s while starting",
+        Existing::Hung { busy } => bail!(
+            "workspace supervisor at {} stopped answering for {}s while starting{}",
             socket_path.display(),
-            wait.hang_after.as_secs()
+            wait.hang_after.as_secs(),
+            busy_note(busy)
         ),
     }
 }
@@ -1534,14 +1538,15 @@ async fn start_supervisor_command(
             status,
             daemon_output_log.display()
         ),
-        StartupOutcome::Hung => {
+        StartupOutcome::Hung { busy } => {
             // NOTE: nothing reaps the member daemons the wedged supervisor already spawned.
             // Each one shuts itself down once the supervisor is gone, since the kill closes the
             // pipe it watches.
             let _ = handle.kill();
             bail!(
-                "supervisor did not become ready: it stopped answering for {}s; see {} for details",
+                "supervisor did not become ready: it stopped answering for {}s{}; see {} for details",
                 wait.hang_after.as_secs(),
+                busy_note(busy),
                 daemon_output_log.display()
             )
         }
@@ -2230,8 +2235,9 @@ async fn run_tui(
                         status,
                         daemon_output_log.display()
                     ),
-                    Ok(FirstReply::Timeout) => {
+                    Ok(FirstReply::Timeout { busy }) => {
                         tracing::warn!(
+                            server_busy = busy,
                             socket = %socket_path.display(),
                             output_log = %daemon_output_log.display(),
                             "auto-started daemon may not be ready after 2s"

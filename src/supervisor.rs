@@ -32,9 +32,9 @@ use zaz_process::LaunchHandle;
 
 use crate::signals::ShutdownSignals;
 use crate::startup::{
-    check_daemon_availability, lock_socket, reap_spawned, request_shutdown, shut_down_spawned,
-    wait_for_first_reply, wait_for_winner, DaemonAvailability, FirstReply, DAEMON_READY_ATTEMPTS,
-    DAEMON_READY_INTERVAL, WINNER_WAIT,
+    busy_note, check_daemon_availability, lock_socket, reap_spawned, request_shutdown,
+    shut_down_spawned, wait_for_first_reply, wait_for_winner, DaemonAvailability, FirstReply,
+    DAEMON_READY_ATTEMPTS, DAEMON_READY_INTERVAL, WINNER_WAIT,
 };
 
 /// How long the aggregate waits for one member's `Status`. Control verbs are not bounded.
@@ -411,11 +411,12 @@ impl Supervisor {
                 status,
                 output_log.display()
             ),
-            FirstReply::Timeout => {
+            FirstReply::Timeout { busy } => {
                 let _ = handle.kill();
                 bail!(
-                    "member daemon for {} did not become ready in time; see {}",
+                    "member daemon for {} did not become ready in time{}; see {}",
                     config_path.display(),
+                    busy_note(busy),
                     output_log.display()
                 )
             }

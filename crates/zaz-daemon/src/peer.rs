@@ -87,8 +87,8 @@ impl PeerLookup {
 ///
 /// macOS asks for the peer's pid first, which fails then, while the uid is still there to read.
 ///
-/// Without it, a server that accepts and closes at once would read as no server, and a start would
-/// remove its socket.
+/// Without it, another user's server that accepts and closes at once would read as no server, and a
+/// start would remove its socket.
 #[cfg(target_vendor = "apple")]
 fn exited_uid(stream: &UnixStream) -> Option<u32> {
     use std::os::fd::AsRawFd;

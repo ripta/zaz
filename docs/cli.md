@@ -238,6 +238,11 @@ zaz leaves the socket alone and says to run the command again. macOS refuses
 such a connect the same way it does when nothing listens, so zaz cannot tell the
 two apart there.
 
+A command that is waiting for a daemon to start is the exception. A busy server
+is alive, so the command counts it as no answer yet and keeps waiting within its
+usual limit. If that limit ends while the server is still busy, the error says
+so. The check that runs before a daemon starts still refuses a busy server.
+
 No refusal reads as `no daemon running`. `zaz start` and `zaz daemon` leave a
 refused socket in place and exit `1`. `zaz stop` exits `1` too.
 

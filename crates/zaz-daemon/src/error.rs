@@ -216,6 +216,19 @@ impl DaemonError {
         )
     }
 
+    /// Whether a server listens and is too busy to take the connect. That passes on its own, so a
+    /// launcher polling a daemon counts it as no answer yet. A check made before a spawn or a bind
+    /// still treats it as a refusal, so a live socket is never removed.
+    pub fn is_busy_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::SocketRefused {
+                reason: SocketReason::Busy,
+                ..
+            }
+        )
+    }
+
     /// This failure in the form a daemon reports as its `load_error`.
     pub fn to_load_error(&self) -> LoadError {
         let error = LoadError::new(self.code(), self.to_string());
