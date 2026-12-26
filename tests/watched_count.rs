@@ -251,7 +251,9 @@ fn a_save_during_walks_of_a_large_tree_fires() {
     ));
     project.wait_for_count(saved.len());
 
-    // Each new file starts another walk, so the saves fall during walks and between them.
+    // The new files leave the count out of date for as long as the saves go on. Walks start at
+    // least 1 s apart, so only some saves can fall during one. A passing run shows that every save
+    // fired, and not that any particular one met a walk.
     for (i, name) in saved.iter().enumerate() {
         project.write(&format!("tree/1/new{i}.rs"), "x");
         project.write(name, "1");

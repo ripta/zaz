@@ -74,7 +74,13 @@ impl WalkPlan {
                 Err(error) => {
                     let path = error.path().unwrap_or(&root.reported).to_path_buf();
                     let is_root = error.path() == Some(root.reported.as_path());
-                    let source = std::io::Error::from(error);
+
+                    // The original error keeps its raw code and does not name the path again.
+                    // Converting the walk's error would wrap it and lose both. Only a link loop
+                    // has no original, and no link is followed.
+                    let source = error
+                        .into_io_error()
+                        .unwrap_or_else(|| std::io::Error::other("file system loop"));
 
                     if !is_root && is_skippable(&source) {
                         continue;
@@ -362,10 +368,10 @@ mod tests {
         }
     }
 
-    /// Catches a count that fails because a directory was removed between its listing and its
-    /// read. The removal happens from inside the walk, so the race is forced.
-    #[test]
-    fn a_directory_that_vanishes_is_not_a_failure() {
+    /// Counts three sibling directories of one file each. Once the first file is seen, `lose` is
+    /// run on the two directories not yet read, so the race with their reads is forced. Returns
+    /// the number of files seen.
+    fn count_while_losing_directories(lose: impl Fn(&Path)) -> usize {
         let tree = tempfile::tempdir().unwrap();
         for dir in ["one", "two", "three"] {
             write(tree.path(), &format!("{dir}/a.rs"));
@@ -380,11 +386,32 @@ mod tests {
                 let keep = file.parent().unwrap().file_name().unwrap().to_owned();
                 for dir in ["one", "two", "three"] {
                     if keep != *dir {
-                        let _ = fs::remove_dir_all(tree.path().join(dir));
+                        lose(&tree.path().join(dir));
                     }
                 }
             })
             .unwrap();
+
+        seen
+    }
+
+    /// Catches a count that fails because a directory was removed between its listing and its
+    /// read.
+    #[test]
+    fn a_directory_that_vanishes_is_not_a_failure() {
+        let seen = count_while_losing_directories(|dir| fs::remove_dir_all(dir).unwrap());
+
+        assert_eq!(seen, 1);
+    }
+
+    /// Catches a count that fails because a file took a directory's place between its listing and
+    /// its read.
+    #[test]
+    fn a_directory_replaced_by_a_file_is_not_a_failure() {
+        let seen = count_while_losing_directories(|dir| {
+            fs::remove_dir_all(dir).unwrap();
+            fs::write(dir, "x").unwrap();
+        });
 
         assert_eq!(seen, 1);
     }
@@ -398,7 +425,14 @@ mod tests {
         let watcher = watching(&root, vec![set(&["**/*.rs"], &[], &root)]);
 
         fs::remove_dir_all(&root).unwrap();
-        assert!(matches!(count(&watcher), Err(WalkError::Io { .. })));
+        let error = count(&watcher).unwrap_err();
+        assert!(matches!(error, WalkError::Io { .. }), "{error:?}");
+        let message = error.to_string();
+        assert_eq!(
+            message.matches(&root.display().to_string()).count(),
+            1,
+            "{message}"
+        );
 
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();

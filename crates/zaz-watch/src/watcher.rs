@@ -666,6 +666,56 @@ mod tests {
         assert!(marks_a_change(&mut watcher, event));
     }
 
+    /// A moved source directory takes its sources with it, and inotify names only the directory.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_renamed_source_directory_is_noted_as_a_change() {
+        let tree = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside = outside.path().canonicalize().unwrap();
+        let dir = outside.join("secrets");
+        std::fs::create_dir(&dir).unwrap();
+
+        let mut watcher = watcher();
+        watcher.watch(tree.path()).unwrap();
+        assert!(watcher.set_sources(&[dir.join(".env")]).is_empty());
+
+        std::fs::rename(&dir, outside.join("moved")).unwrap();
+        let event = next_event(&mut watcher, &dir, |kind| {
+            matches!(kind, EventKind::Modify(ModifyKind::Name(_)))
+        });
+        assert!(marks_a_change(&mut watcher, event));
+    }
+
+    /// Catches a save that marks the tree, which would walk it on every edit.
+    ///
+    /// FSEvents may report the creation of a file again on a later write, so only Linux can say
+    /// what a write alone does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_content_write_is_not_noted_as_a_change() {
+        let tree = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = tree.path().canonicalize().unwrap();
+        let outside = outside.path().canonicalize().unwrap();
+        let files = [root.join("a.txt"), outside.join(".env")];
+        for file in &files {
+            std::fs::write(file, "x").unwrap();
+        }
+
+        let mut watcher = watcher();
+        watcher.watch(&root).unwrap();
+        assert!(watcher.set_sources(&[files[1].clone()]).is_empty());
+
+        for file in &files {
+            std::fs::write(file, "changed").unwrap();
+            let event = next_event(&mut watcher, file, |kind| {
+                matches!(kind, EventKind::Modify(ModifyKind::Data(_)))
+            });
+            assert!(!marks_a_change(&mut watcher, event), "{file:?}");
+        }
+    }
+
     /// FSEvents restarts its stream for a new watch, and inotify says nothing about a source that
     /// was there before its directory was watched.
     #[test]
