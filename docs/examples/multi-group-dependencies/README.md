@@ -9,7 +9,9 @@ its service is running.
 
 - Two groups, each with its own patterns, ignores, tasks, and service.
 - Per-group `working_dir` so commands stay short and each group operates
-  inside its own subtree.
+  inside its own subtree. It does not move `patterns` or `ignore`. Those are
+  relative to the directory that holds `zaz.toml`, so they start with
+  `backend/` or `frontend/`.
 - Cross-group ordering via `depends_on`.
 - Independent file-watch scopes per group; backend changes do not retrigger
   frontend tasks unless the dependency chain requires it.

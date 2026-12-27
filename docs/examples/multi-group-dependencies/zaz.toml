@@ -2,13 +2,14 @@
 #
 # `frontend` waits for `backend` to finish its tasks (and start its service)
 # before its own tasks run. Per-group `working_dir` lets each side address
-# its own subtree without prefixing every command.
+# its own subtree without prefixing every command. `patterns` and `ignore` stay
+# relative to this file's directory, so they name the subtree.
 
 [[group]]
 name = "backend"
 working_dir = "./backend"
-patterns = ["**/*.go", "go.mod", "go.sum"]
-ignore = ["**/*_test.go", "build/**"]
+patterns = ["backend/**/*.go", "backend/go.mod", "backend/go.sum"]
+ignore = ["**/*_test.go", "backend/build/**"]
 
   [[group.task]]
   name = "build"
@@ -22,8 +23,8 @@ ignore = ["**/*_test.go", "build/**"]
 [[group]]
 name = "frontend"
 working_dir = "./frontend"
-patterns = ["src/**/*.ts", "src/**/*.tsx"]
-ignore = ["**/*.test.ts", "dist/**", "node_modules/**"]
+patterns = ["frontend/src/**/*.ts", "frontend/src/**/*.tsx"]
+ignore = ["**/*.test.ts", "frontend/dist/**", "frontend/node_modules/**"]
 depends_on = ["backend"]
 
   [[group.task]]
