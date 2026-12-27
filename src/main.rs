@@ -339,8 +339,11 @@ fn prune_debug_log_dirs_with_budget(paths: &[PathBuf], budget_bytes: u64) -> Res
 
     let mut by_dir: BTreeMap<PathBuf, HashSet<String>> = BTreeMap::new();
     for path in paths {
-        let Some(parent) = path.parent() else {
-            continue;
+        // A bare file name has an empty parent, which cannot be read as a directory.
+        let parent = match path.parent() {
+            Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+            Some(parent) => parent,
+            None => continue,
         };
         let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
