@@ -3,6 +3,7 @@
 //! Sends desktop notifications for task completion events using the system's
 //! native notification mechanism (D-Bus on Linux, Notification Center on macOS).
 
+use std::sync::Arc;
 use std::time::Duration;
 use zaz_config::NotificationConfig;
 
@@ -30,8 +31,15 @@ pub enum NotifyEvent {
         elapsed: Duration,
         limit: Duration,
     },
-    /// All tasks in a group completed successfully.
-    GroupComplete { group: String },
+    /// A service exited with a failure that zaz did not ask for.
+    ServiceCrashed {
+        service: String,
+        group: String,
+        exit_code: Option<i32>,
+        signal: Option<i32>,
+    },
+    /// Every group is ready, and nothing is left to run.
+    AllReady { groups: Vec<String> },
     /// A group has failed tasks.
     GroupFailed { group: String },
 }
@@ -88,11 +96,24 @@ impl NotifyEvent {
         }
     }
 
-    /// Create a group complete event.
-    pub fn group_complete(group: impl Into<String>) -> Self {
-        Self::GroupComplete {
+    /// Create a service crash event.
+    pub fn service_crashed(
+        service: impl Into<String>,
+        group: impl Into<String>,
+        exit_code: Option<i32>,
+        signal: Option<i32>,
+    ) -> Self {
+        Self::ServiceCrashed {
+            service: service.into(),
             group: group.into(),
+            exit_code,
+            signal,
         }
+    }
+
+    /// Create an event for every group being ready.
+    pub fn all_ready(groups: Vec<String>) -> Self {
+        Self::AllReady { groups }
     }
 
     /// Create a group failed event.
@@ -174,14 +195,35 @@ fn render(config: &NotificationConfig, event: NotifyEvent) -> Option<(String, St
             ))
         }
 
-        NotifyEvent::GroupComplete { group } => {
+        NotifyEvent::ServiceCrashed {
+            service,
+            group,
+            exit_code,
+            signal,
+        } => {
+            if !config.on_failure {
+                return None;
+            }
+            let how = match (exit_code, signal) {
+                (Some(code), _) => format!("exited with code {code}"),
+                (None, Some(signal)) => format!("was killed by signal {signal}"),
+                (None, None) => "ended without an exit status".to_string(),
+            };
+            Some((
+                format!("zaz: {service} crashed"),
+                format!("Service {service} in {group} {how}, and zaz is restarting it"),
+            ))
+        }
+
+        NotifyEvent::AllReady { groups } => {
             if !config.on_group_complete {
                 return None;
             }
-            Some((
-                "zaz: Ready".to_string(),
-                format!("Group {} is ready", group),
-            ))
+            let body = match groups.as_slice() {
+                [group] => format!("Group {group} is ready"),
+                groups => format!("All {} groups are ready", groups.len()),
+            };
+            Some(("zaz: Ready".to_string(), body))
         }
 
         NotifyEvent::GroupFailed { group } => {
@@ -196,22 +238,59 @@ fn render(config: &NotificationConfig, event: NotifyEvent) -> Option<(String, St
     }
 }
 
-/// Send a desktop notification based on configuration and event.
-///
-/// This function checks the notification configuration to determine if the
-/// notification should be shown, then sends it via the system's native
-/// notification mechanism.
-///
-/// Returns silently if notifications are disabled or if sending fails.
-pub fn send_notification(config: &NotificationConfig, event: NotifyEvent) {
-    let Some((title, body)) = render(config, event) else {
-        return;
-    };
+/// Shows a notification with this title and body.
+type Show = dyn Fn(&str, &str) + Send + Sync;
 
-    // Send the notification
+/// Sends the notifications the user config asks for.
+#[derive(Clone)]
+pub struct Notifier {
+    config: NotificationConfig,
+    show: Arc<Show>,
+}
+
+impl Notifier {
+    /// A notifier that shows desktop notifications.
+    pub fn new(config: NotificationConfig) -> Self {
+        Self {
+            config,
+            show: Arc::new(show_on_desktop),
+        }
+    }
+
+    /// A notifier that keeps what it would show, for a test to read.
+    #[cfg(test)]
+    pub(crate) fn recording(config: NotificationConfig) -> (Self, Shown) {
+        let shown = Shown::default();
+        let kept = shown.clone();
+        let notifier = Self {
+            config,
+            show: Arc::new(move |title, body| {
+                kept.lock()
+                    .unwrap()
+                    .push((title.to_string(), body.to_string()));
+            }),
+        };
+
+        (notifier, shown)
+    }
+
+    /// Show a notification of `event`, unless the user config turns it off.
+    pub fn send(&self, event: NotifyEvent) {
+        if let Some((title, body)) = render(&self.config, event) {
+            (self.show)(&title, &body);
+        }
+    }
+}
+
+/// The title and body of each notification a test's notifier was asked to show.
+#[cfg(test)]
+pub(crate) type Shown = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+/// Show a notification through the system's own mechanism. A failure is only logged.
+fn show_on_desktop(title: &str, body: &str) {
     let result = notify_rust::Notification::new()
-        .summary(&title)
-        .body(&body)
+        .summary(title)
+        .body(body)
         .appname("zaz")
         .show();
 
@@ -257,35 +336,26 @@ mod tests {
         }
     }
 
+    /// Catches a setting that is read for the wrong event, or not read at all.
     #[test]
-    fn test_notifications_disabled() {
-        let config = NotificationConfig::default(); // enabled = false by default
-                                                    // This should not panic or error - it just returns early
-        send_notification(&config, NotifyEvent::task_success("test", "group", 100));
-    }
+    fn a_notifier_sends_only_what_the_config_asks_for() {
+        let sent = |enabled, on_failure, on_success| {
+            let (notifier, shown) = Notifier::recording(NotificationConfig {
+                enabled,
+                on_failure,
+                on_success,
+                on_group_complete: true,
+            });
+            notifier.send(NotifyEvent::task_success("ok", "g", 100));
+            notifier.send(NotifyEvent::task_failed("bad", "g", Some(1)));
 
-    #[test]
-    fn test_on_failure_disabled() {
-        let config = NotificationConfig {
-            enabled: true,
-            on_failure: false,
-            on_success: true,
-            on_group_complete: true,
+            let titles: Vec<String> = shown.lock().unwrap().iter().map(|s| s.0.clone()).collect();
+            titles
         };
-        // This should not send (on_failure is false)
-        send_notification(&config, NotifyEvent::task_failed("test", "group", Some(1)));
-    }
 
-    #[test]
-    fn test_on_success_disabled() {
-        let config = NotificationConfig {
-            enabled: true,
-            on_failure: true,
-            on_success: false, // This is the default
-            on_group_complete: true,
-        };
-        // This should not send (on_success is false)
-        send_notification(&config, NotifyEvent::task_success("test", "group", 100));
+        assert!(sent(false, true, true).is_empty());
+        assert_eq!(sent(true, true, false), ["zaz: bad failed"]);
+        assert_eq!(sent(true, false, true), ["zaz: ok complete"]);
     }
 
     fn on_failure(enabled: bool, on_failure: bool) -> NotificationConfig {

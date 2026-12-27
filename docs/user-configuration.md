@@ -141,6 +141,23 @@ A run stopped at its `run_timeout` notifies as a failure, and names the limit:
 A run that a [manual restart](configuration.md#restarting-a-running-task) stops
 sends no notification.
 
+A service that exits by itself with a failure notifies on its first crash. For a
+service `server` in a group `api`:
+
+- Title: `zaz: server crashed`
+- Body: `Service server in api exited with code 1, and zaz is restarting it`
+
+A crash loop sends nothing more. The next notification needs a run of more than
+8 seconds first, which also resets the restart backoff. An exit that a stop, a
+restart, or a reload caused never notifies.
+
+`on_group_complete` sends one notification, not one per group. It goes out when
+every group is ready and nothing is left to run, start, or restart. Each start,
+file change, or restart that runs something can send one more. A service that
+restarts by itself after a crash does not. Nothing is sent while a group is
+failed or skipped, or while a service is in a crash loop. `on_failure` covers
+those.
+
 ## `[log_storage]`
 
 Controls how the daemon stores the API-visible log stream. Two backends

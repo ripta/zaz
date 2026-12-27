@@ -111,6 +111,13 @@ pub(super) fn claim_stop(group: &mut ManagedGroup, idx: usize, stopper: Stopper)
     }
 }
 
+/// Whether zaz stopped the process whose end has not been recorded yet.
+pub(super) fn was_stopped(group: &ManagedGroup, idx: usize) -> bool {
+    group.lifetimes[idx]
+        .as_ref()
+        .is_some_and(|lifetime| lifetime.stopper.is_some())
+}
+
 /// Record the lifetime that `exit` ended, unless something already has.
 pub(super) fn record_end(
     group: &mut ManagedGroup,

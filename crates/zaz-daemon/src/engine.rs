@@ -8,6 +8,7 @@ use crate::env::{self, GroupEnv, ProcessRef};
 use crate::evaluate::{self, EvaluatedEnv, Prepared};
 use crate::log_storage::{LogQuery, LogQueryResult, NumberedRead};
 use crate::log_store::LogSender;
+use crate::notify::Notifier;
 use crate::records::{Record, RecordKind, Recorder, RunEnd, Stopper, TriggerKind};
 use crate::run_record::SpawnLedger;
 use crate::sources::{self, SourceIndex};
@@ -39,6 +40,7 @@ mod group_runs;
 mod holds;
 mod lifetimes;
 mod limits;
+mod notices;
 mod reruns;
 mod restarts;
 mod starts;
@@ -133,7 +135,7 @@ struct TaskExecutionContext {
     /// Set for a `zaz task` run, which prints its warning and words it differently.
     console: Option<Console>,
     /// Where the warning of a long run may also be shown.
-    notification_config: zaz_config::NotificationConfig,
+    notifier: Notifier,
 }
 
 /// Where a running service's output comes from.
@@ -432,15 +434,12 @@ async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> T
                 }
                 let _ = log_tx.send(line).await;
 
-                crate::notify::send_notification(
-                    &ctx.notification_config,
-                    crate::notify::NotifyEvent::task_overdue(
-                        &ctx.task_name,
-                        &ctx.group_name,
-                        warning.elapsed,
-                        warning.limit,
-                    ),
-                );
+                ctx.notifier.send(crate::notify::NotifyEvent::task_overdue(
+                    &ctx.task_name,
+                    &ctx.group_name,
+                    warning.elapsed,
+                    warning.limit,
+                ));
             }
         }
 
@@ -1527,8 +1526,11 @@ pub struct Engine {
     /// Groups whose next task completion should not cascade to dependents.
     suppress_task_completion_cascade: std::collections::HashSet<String>,
 
-    /// Notification configuration from user config.
-    notification_config: zaz_config::NotificationConfig,
+    /// Sends the notifications the user config asks for.
+    notifier: Notifier,
+
+    /// Work was asked for since the last "all ready" notification.
+    ready_notice_owed: bool,
 
     /// The watched sources of the running config, by the path the watcher reports.
     sources: SourceIndex,
@@ -1742,6 +1744,9 @@ struct ManagedGroup {
     /// replaces no boot, so it leaves them. A service that reads `Failed` alone says nothing, since
     /// it still does after a new run of the group has replaced its failed boot.
     failed_boot: Vec<bool>,
+
+    /// Which services, by index, crashed and have not run long since. Each had its notification.
+    crash_told: Vec<bool>,
 
     /// Which build of the group this is. A run records the generation it spawned under, and a
     /// finish from an older generation than the group's current one is a carried result.
@@ -2115,7 +2120,7 @@ impl Engine {
 
         // Load user config for notification settings
         let user_config = zaz_config::load_user_config();
-        let notification_config = user_config.notifications;
+        let notifier = Notifier::new(user_config.notifications);
 
         // Determine the config directory for variable expansion
         let config_dir = config_path.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -2279,7 +2284,8 @@ impl Engine {
             task_completion_tx,
             task_wake: Arc::new(Notify::new()),
             suppress_task_completion_cascade: std::collections::HashSet::new(),
-            notification_config,
+            notifier,
+            ready_notice_owed: true,
             sources,
             refresh_tx: None,
             stale_groups: HashSet::new(),
@@ -3215,6 +3221,8 @@ impl Engine {
         silence: zaz_config::Silence,
         files: &[PathBuf],
     ) {
+        self.ready_notice_owed = true;
+
         let task_id = format!("{}:{}", group_name, task_name);
 
         if self.running_tasks.contains(&task_id) {
@@ -3252,7 +3260,7 @@ impl Engine {
             clock: self.clock.clone(),
             watch,
             console: self.console.clone(),
-            notification_config: self.notification_config.clone(),
+            notifier: self.notifier.clone(),
         };
 
         if let Some(held) = &self.silenced_runs {
@@ -3491,7 +3499,7 @@ impl Engine {
                 // No rerun of it can follow, so none may keep the group from being computed.
                 self.pending_tasks.remove(&completion.task_id);
             } else if let Some(event) = completion_event(&completion, stopped) {
-                crate::notify::send_notification(&self.notification_config, event);
+                self.notifier.send(event);
             }
 
             // The rerun a restart owes settles the group, so this run does not.
@@ -3557,22 +3565,15 @@ impl Engine {
                             .remove(&completion.group_name);
                         let any_failed = new_status == GroupStatus::Failed;
 
-                        // Send notification for group completion
                         if any_failed {
-                            crate::notify::send_notification(
-                                &self.notification_config,
-                                crate::notify::NotifyEvent::group_failed(&completion.group_name),
-                            );
+                            self.notifier.send(crate::notify::NotifyEvent::group_failed(
+                                &completion.group_name,
+                            ));
                             self.fail_group_run(&completion.group_name, &completion.task_id);
 
                             // Queue the failure cascade for this group
                             failed_groups.push(completion.group_name.clone());
                         } else {
-                            crate::notify::send_notification(
-                                &self.notification_config,
-                                crate::notify::NotifyEvent::group_complete(&completion.group_name),
-                            );
-
                             // Queue service action: start if not yet started, signal if already
                             // running. A group without services still queues, so it reaches
                             // `Ready` and releases its dependents.
@@ -3853,6 +3854,7 @@ impl Engine {
 
         self.process_task_completions().await;
         self.drain_task_logs();
+        self.notify_when_settled();
 
         !self
             .groups
@@ -3898,6 +3900,7 @@ impl Engine {
     /// One pass of [`Engine::check_services`] as of `now`.
     async fn check_services_at(&mut self, now: Instant) -> Result<(), DaemonError> {
         self.check_groups(now, Stopping::NONE).await;
+        self.notify_when_settled();
 
         Ok(())
     }
@@ -3907,6 +3910,10 @@ impl Engine {
     /// A group in `stopping` has its exits unrecorded, its starts unspawned, and its readiness
     /// unsettled. The apply that is stopping it owns the group until the commit.
     async fn check_groups(&mut self, now: Instant, stopping: Stopping<'_>) {
+        // A start planned before this pass can spawn within it, and one the pass plans is still
+        // there at its end, so both ends look.
+        self.note_work();
+
         // A dead group's ID can be handed to an unrelated process, so the ledger lets go of it
         // within a second of its death.
         if self.ledger_pruned_at.elapsed() >= LEDGER_PRUNE_CADENCE {
@@ -3920,6 +3927,7 @@ impl Engine {
         self.release_held_restarts(now, stopping);
         self.settle_groups(stopping).await;
         self.release_restarts_and_run(stopping).await;
+        self.note_work();
 
         self.update_state();
     }
@@ -3967,11 +3975,21 @@ impl Engine {
                     continue;
                 }
 
+                if service.has_run_long(now) {
+                    group.crash_told[idx] = false;
+                }
+
                 match service.check() {
                     Some(exit_info) => {
+                        let name = service.name().to_string();
+                        if let Some(event) =
+                            notices::crash_event(group, group_name, idx, &exit_info)
+                        {
+                            self.notifier.send(event);
+                        }
+
                         // The record and the pending start are written in the step that sees
                         // the exit, so a poll cancelled later cannot lose them.
-                        let name = service.name().to_string();
                         let log_msg = starts::record_exit(
                             group,
                             idx,
@@ -4073,10 +4091,8 @@ impl Engine {
         if !all_ready {
             tracing::warn!(group = %group_name, "group failed to become ready");
 
-            crate::notify::send_notification(
-                &self.notification_config,
-                crate::notify::NotifyEvent::group_failed(group_name),
-            );
+            self.notifier
+                .send(crate::notify::NotifyEvent::group_failed(group_name));
             self.cascade_failure(group_name, Failure::Boot, stopping);
 
             return;
@@ -5880,6 +5896,7 @@ fn build_managed_group(
         lifetimes: (0..service_count).map(|_| None).collect(),
         parked_by: None,
         failed_boot: vec![false; service_count],
+        crash_told: vec![false; service_count],
         generation: 0,
         pending_ready: None,
         reached_ready: false,
@@ -12304,7 +12321,7 @@ command = "true"
             clock: clock.clone(),
             watch: RunRecord::new("g", "t", limits::RunLimit::Auto, &[], WARN_AFTER).1,
             console: None,
-            notification_config: engine.notification_config.clone(),
+            notifier: engine.notifier.clone(),
         };
         let log_tx = TaskLogSender {
             tx: engine.log_sender(),

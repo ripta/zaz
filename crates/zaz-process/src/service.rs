@@ -103,6 +103,13 @@ pub struct ServiceExitInfo {
     pub usage: Option<Usage>,
 }
 
+impl ServiceExitInfo {
+    /// Whether the run lasted long enough to reset the crash backoff.
+    pub fn ran_long(&self) -> bool {
+        self.duration > MAX_RESTART_DELAY
+    }
+}
+
 /// State of a service process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceState {
@@ -1342,6 +1349,15 @@ impl Service {
         })
     }
 
+    /// Whether the running process has lasted long enough, as of `now`, to reset the crash
+    /// backoff.
+    pub fn has_run_long(&self, now: Instant) -> bool {
+        self.is_running()
+            && self
+                .last_start
+                .is_some_and(|started| now.saturating_duration_since(started) > MAX_RESTART_DELAY)
+    }
+
     /// Whether this service has ever spawned a process, running now or not.
     ///
     /// A service whose process has exited may still have left something running, such as a
@@ -1355,9 +1371,8 @@ impl Service {
     /// Returns `Some(ServiceExitInfo)` if the service has exited, `None` if still running.
     pub fn check(&mut self) -> Option<ServiceExitInfo> {
         let exit = self.reap()?;
-        let ran_long = exit.duration > MAX_RESTART_DELAY;
 
-        if ran_long || exit.exit_code == Some(0) {
+        if exit.ran_long() || exit.exit_code == Some(0) {
             // Reset backoff on long run or clean exit
             self.restart_delay = MIN_RESTART_DELAY;
         } else if !self.stop_requested {
