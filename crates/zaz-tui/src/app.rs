@@ -1,5 +1,6 @@
 //! Application state and logic.
 
+use crate::colors::LogColors;
 use crate::daemon::{ClientCommand, DaemonConnection, LogEvent, PageKey, ReadMode};
 use crate::logs::LogBuffer;
 use crate::styles::{get_renderer, KeyResult};
@@ -139,6 +140,7 @@ pub struct App {
     pub animation_tick: u8,
     /// User configuration.
     pub user_config: UserConfig,
+    pub(crate) log_colors: LogColors,
 
     // === Lifecycle ===
     /// Whether quitting stops the daemon.
@@ -256,6 +258,7 @@ impl App {
             filter_input: String::new(),
             search_input: String::new(),
             animation_tick: 0,
+            log_colors: LogColors::new(&user_config.log_colors),
             user_config,
             stop_on_exit: false,
             quit: None,

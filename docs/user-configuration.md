@@ -62,15 +62,28 @@ Controls how log lines are colorized in the TUI.
 
 | Field | Type | Default | Notes |
 |-------|------|---------|-------|
-| `preserve_ansi` | bool | `true` | Pass through ANSI escape sequences from commands; disable to rely on `rules`. |
-| `rules` | array of `{ pattern, color }` | four built-ins (below) | Pattern-to-color rules, applied in order. |
-| `parse_json` | bool | `false` | Parse log lines as JSON when possible and pull out structured fields. |
-| `json_level_field` | string | `"level"` | JSON field used to determine severity when `parse_json` is on. |
-| `json_message_field` | string | `"msg"` | JSON field used as the rendered message when `parse_json` is on. |
+| `preserve_ansi` | bool | `true` | Keep the colors a command prints. Disable to rely on `rules` alone. |
+| `rules` | array of `{ pattern, color }` | four built-ins (below) | Pattern-to-color rules, applied in order. See [How rules apply](#how-rules-apply). |
+| `parse_json` | bool | `false` | Not implemented yet, so it has no effect. Neither do the two fields below. |
+| `json_level_field` | string | `"level"` | Reserved for `parse_json`. |
+| `json_message_field` | string | `"msg"` | Reserved for `parse_json`. |
 
 Setting `rules` in user config **replaces** the built-in defaults. To
 keep the defaults and add your own, copy the four entries below into your
 config and append.
+
+### How rules apply
+
+- A rule colors only the text its pattern matches. To color a whole line, match
+  the whole line, as in `^.*fatal.*$`.
+- Where two rules match the same text, the earlier rule wins.
+- Text that a command colored itself keeps its color, unless `preserve_ansi` is
+  `false`.
+- zaz's own `[zaz]` lines are never recolored.
+- A rule with an invalid pattern or an unknown color is skipped. The warning goes
+  to the TUI's `--log-file`.
+
+The TUI reads this table when it starts.
 
 ### Default rules
 
@@ -86,10 +99,7 @@ Recognized color names: `red`, `green`, `yellow`, `blue`, `magenta`,
 
 ```toml
 [log_colors]
-preserve_ansi = true
-parse_json = true
-json_level_field = "severity"
-json_message_field = "message"
+preserve_ansi = false
 
 [[log_colors.rules]]
 pattern = "(?i)\\bfatal\\b"

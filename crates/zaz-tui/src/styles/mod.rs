@@ -202,6 +202,7 @@ mod testing {
 mod tests {
     use super::*;
     use crate::app::TuiStyle;
+    use ratatui::style::Color;
 
     #[test]
     fn test_get_renderer_full() {
@@ -236,5 +237,84 @@ mod tests {
         assert_eq!(selected.group, "backend");
         assert_eq!(selected.process, "server");
         assert!(!selected.is_group);
+    }
+
+    /// The foreground color of the first cell of `text` on the screen a style draws.
+    fn color_of(style: TuiStyle, log_colors: zaz_config::LogColorConfig, text: &str) -> Color {
+        let user_config = zaz_config::UserConfig {
+            log_colors,
+            ..Default::default()
+        };
+        let mut app = App::new(style, user_config, "zaz.toml".to_string());
+        app.state.groups.insert(
+            "g".to_string(),
+            zaz_daemon::GroupState {
+                name: "g".to_string(),
+                services: vec![zaz_daemon::ProcessState {
+                    name: "p".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let line = zaz_daemon::LogLine::stdout("p", "\x1b[34mBLUE\x1b[0m then ERROR here");
+        let numbered = crate::daemon::NumberedLogLine {
+            number: 1,
+            line: line.into(),
+        };
+        app.logs.apply_follow(vec![numbered], 0);
+
+        let backend = ratatui::backend::TestBackend::new(150, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| get_renderer(style).draw(frame, &mut app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+
+        (0..buffer.area.height)
+            .find_map(|y| {
+                let row: Vec<&str> = (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect();
+                let x = (0..row.len()).find(|&x| row[x..].concat().starts_with(text))?;
+
+                Some(buffer[(x as u16, y)].fg)
+            })
+            .unwrap_or_else(|| panic!("{text:?} is not on the {style:?} screen"))
+    }
+
+    /// Catches a style that skips the rules or the ANSI setting, which each style once read for
+    /// itself.
+    #[test]
+    fn every_style_follows_the_log_colors() {
+        for style in [TuiStyle::Full, TuiStyle::MultiPane] {
+            let defaults = zaz_config::LogColorConfig::default;
+            let no_ansi = || zaz_config::LogColorConfig {
+                preserve_ansi: false,
+                ..defaults()
+            };
+
+            assert_eq!(
+                color_of(style, defaults(), "BLUE"),
+                Color::Blue,
+                "{style:?}"
+            );
+            assert_eq!(
+                color_of(style, defaults(), "ERROR"),
+                Color::Red,
+                "{style:?}"
+            );
+            assert_eq!(
+                color_of(style, defaults(), "here"),
+                Color::Reset,
+                "{style:?}"
+            );
+            assert_eq!(
+                color_of(style, no_ansi(), "BLUE"),
+                Color::Reset,
+                "{style:?}"
+            );
+            assert_eq!(color_of(style, no_ansi(), "ERROR"), Color::Red, "{style:?}");
+        }
     }
 }

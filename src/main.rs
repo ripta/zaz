@@ -10,7 +10,8 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use zaz::cli::{Cli, Commands};
 use zaz_config::{
-    load_user_config, read_log_format, ConfigError, LogFormat, TuiStylePreference, UserConfig,
+    load_user_config, read_log_format, ConfigError, LogColorConfig, LogFormat, TuiStylePreference,
+    UserConfig,
 };
 use zaz_daemon::{
     discover_config_upward, resolve_target, resolve_workspace_socket, ApiRequest, ApiResponse,
@@ -45,6 +46,7 @@ pub struct TuiOptions {
     pub no_autostart: bool,
     pub stop_on_exit: bool,
     pub disable_animations: bool,
+    pub log_colors: LogColorConfig,
 }
 
 impl TuiOptions {
@@ -64,6 +66,18 @@ impl TuiOptions {
             no_autostart: cli.no_autostart || user_config.no_autostart,
             stop_on_exit: cli.stop_on_exit,
             disable_animations: user_config.disable_animations,
+            log_colors: user_config.log_colors.clone(),
+        }
+    }
+
+    /// The user config the TUI app runs with, which holds only what the app reads.
+    fn app_config(&self) -> UserConfig {
+        UserConfig {
+            no_autostart: self.no_autostart,
+            disable_animations: self.disable_animations,
+            tui_style: Some(self.style),
+            log_colors: self.log_colors.clone(),
+            ..UserConfig::default()
         }
     }
 }
@@ -2434,14 +2448,7 @@ async fn run_tui(
     // Create TUI app
     use zaz_tui::{App, QuitAction, TuiStyle};
     let style = TuiStyle::from(options.style);
-    let user_config = zaz_config::UserConfig {
-        no_autostart: options.no_autostart,
-        disable_animations: options.disable_animations,
-        tui_style: Some(options.style),
-        log_colors: zaz_config::LogColorConfig::default(),
-        notifications: zaz_config::NotificationConfig::default(),
-        log_storage: zaz_config::LogStorageConfig::default(),
-    };
+    let user_config = options.app_config();
 
     let config_name = config_path
         .file_name()
@@ -2501,6 +2508,20 @@ mod tests {
 
         assert!(Cli::try_parse_from(["zaz", "--timestamps"]).is_err());
         assert!(Cli::try_parse_from(["zaz", "start", "--timestamps"]).is_err());
+    }
+
+    /// Catches a `[log_colors]` table that is parsed and then dropped on the way to the TUI.
+    #[test]
+    fn the_users_log_colors_reach_the_app() {
+        let mut user_config = UserConfig::default();
+        user_config.log_colors.preserve_ansi = false;
+        user_config.log_colors.rules.clear();
+        let options = TuiOptions::from_cli_and_user_config(&parse_cli(&["zaz"]), &user_config);
+
+        let log_colors = options.app_config().log_colors;
+
+        assert!(!log_colors.preserve_ansi);
+        assert!(log_colors.rules.is_empty());
     }
 
     #[test]
