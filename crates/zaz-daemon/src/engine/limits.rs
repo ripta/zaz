@@ -948,7 +948,10 @@ mod tests {
         engine.set_warn_after(Duration::from_millis(100));
         let printed = Printed::default();
         let out: Box<dyn std::io::Write + Send> = Box::new(printed.clone());
-        engine.console = Some(Arc::new(std::sync::Mutex::new(out)));
+        engine.console = Some(crate::engine::Console::new(
+            out,
+            zaz_config::LogFormat::Pretty,
+        ));
         engine.startup().await.unwrap();
 
         assert!(!engine.wait_for_tasks().await);

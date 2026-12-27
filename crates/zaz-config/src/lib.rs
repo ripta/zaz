@@ -115,6 +115,28 @@ pub fn load_unvalidated<P: AsRef<Path>>(path: P) -> Result<Config, ConfigError> 
     }
 }
 
+/// Read `[settings] log_format` alone, apart from the rest of the config.
+///
+/// Logging starts before the config loads, and it has to report a config that does not load. So an
+/// error elsewhere in the file does not change the answer. A file that cannot be read or parsed, or
+/// a value that is not a format, gives the default. The load that follows reports the error itself.
+pub fn read_log_format(path: &Path) -> LogFormat {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return LogFormat::default();
+    };
+
+    let document: Option<serde_json::Value> = match path.extension().and_then(|e| e.to_str()) {
+        Some("toml") => toml::from_str(&contents).ok(),
+        Some("json") => serde_json::from_str(&contents).ok(),
+        _ => None,
+    };
+
+    document
+        .and_then(|document| document.get("settings")?.get("log_format").cloned())
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
 /// Parse TOML configuration.
 ///
 /// Unknown keys are reported as validation errors with their line and column.
@@ -1447,5 +1469,34 @@ env_file = "service.env"
                 "{toml}"
             );
         }
+    }
+
+    /// Catches a read that falls back to the default when another part of the config is wrong. The
+    /// daemon would then report that error in a format its log shipper cannot parse.
+    #[test]
+    fn the_log_format_survives_an_error_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |name: &str, contents: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, contents).unwrap();
+
+            read_log_format(&path)
+        };
+
+        let toml = "[settings]\nlog_format = \"json\"\nno_such_key = 1\n";
+        assert_eq!(read("zaz.toml", toml), LogFormat::Json);
+        let json = r#"{"settings": {"log_format": "plain", "no_such_key": 1}}"#;
+        assert_eq!(read("zaz.json", json), LogFormat::Plain);
+
+        assert_eq!(read("zaz.toml", "[settings]\n"), LogFormat::Pretty);
+        assert_eq!(read("zaz.toml", "not toml"), LogFormat::Pretty);
+        assert_eq!(
+            read("zaz.toml", "[settings]\nlog_format = \"yaml\"\n"),
+            LogFormat::Pretty
+        );
+        assert_eq!(
+            read_log_format(&dir.path().join("missing.toml")),
+            LogFormat::Pretty
+        );
     }
 }

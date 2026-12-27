@@ -226,9 +226,14 @@ pub(super) mod tests {
             fs::write(dir.path().join("a.txt"), "x").unwrap();
 
             let prepared = prepare(&dir.path().join("zaz.toml"));
-            let engine =
-                Engine::from_prepared(prepared, dir.path().join("zaz.toml"), false, task_only)
-                    .unwrap();
+            let engine = Engine::from_prepared(
+                prepared,
+                dir.path().join("zaz.toml"),
+                false,
+                zaz_config::LogFormat::Pretty,
+                task_only,
+            )
+            .unwrap();
 
             Self {
                 engine: KillOnDrop(engine),

@@ -9,6 +9,7 @@
 use crate::api::LogLine;
 use crate::log_store::LogStore;
 use std::collections::{HashMap, VecDeque};
+use zaz_config::LogFormat;
 
 /// What one run silenced.
 #[derive(Debug, Default)]
@@ -98,6 +99,7 @@ impl SilencedRuns {
 /// says nothing. A closed stdout, such as `zaz task | head`, drops the output.
 pub(crate) fn write_failed_run(
     out: &mut impl std::io::Write,
+    format: LogFormat,
     group: &str,
     task: &str,
     run: &HeldRun,
@@ -111,13 +113,18 @@ pub(crate) fn write_failed_run(
         1 => ", the oldest line was dropped".to_string(),
         n => format!(", the oldest {n} lines were dropped"),
     };
-    let _ = writeln!(
-        out,
-        "--- task '{task}' in group '{group}' failed. Its silenced output follows{dropped} ---"
-    );
+    let header =
+        format!("task '{task}' in group '{group}' failed. Its silenced output follows{dropped}");
+
+    if format == LogFormat::Json {
+        let header = LogLine::daemon(task, header).with_group(group);
+        crate::engine::echo_line(out, format, &header);
+    } else {
+        let _ = writeln!(out, "--- {header} ---");
+    }
 
     for line in &run.lines {
-        crate::engine::echo_line(out, line);
+        crate::engine::echo_line(out, format, line);
     }
 }
 
@@ -198,7 +205,7 @@ mod tests {
         run.dropped = 12;
 
         let mut out = Vec::new();
-        write_failed_run(&mut out, "g", "t", &run);
+        write_failed_run(&mut out, LogFormat::Pretty, "g", "t", &run);
         let text = String::from_utf8(out).unwrap();
 
         assert_eq!(
@@ -210,7 +217,7 @@ mod tests {
     #[test]
     fn a_run_that_silenced_nothing_prints_no_header() {
         let mut out = Vec::new();
-        write_failed_run(&mut out, "g", "t", &HeldRun::default());
+        write_failed_run(&mut out, LogFormat::Pretty, "g", "t", &HeldRun::default());
 
         assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
     }
@@ -223,11 +230,34 @@ mod tests {
         };
 
         let mut out = Vec::new();
-        write_failed_run(&mut out, "g", "t", &run);
+        write_failed_run(&mut out, LogFormat::Pretty, "g", "t", &run);
 
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "--- task 't' in group 'g' failed. Its silenced output follows, the oldest 3 lines were dropped ---\n"
         );
+    }
+
+    /// Catches the plain-text header landing in a JSON stream, where no parser can read it.
+    #[test]
+    fn a_json_block_is_json_from_its_header_on() {
+        let mut run = HeldRun::default();
+        run.lines.push_back(line("g", "t", "kept"));
+
+        let mut out = Vec::new();
+        write_failed_run(&mut out, LogFormat::Json, "g", "t", &run);
+        let lines: Vec<serde_json::Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["source"], "zaz");
+        assert_eq!(
+            lines[0]["message"],
+            "task 't' in group 'g' failed. Its silenced output follows"
+        );
+        assert_eq!(lines[1]["message"], "kept");
     }
 }

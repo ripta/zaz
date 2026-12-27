@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Notify};
-use zaz_config::{Config, Group, LogStorageBackend, RestartHold};
+use zaz_config::{Config, Group, LogFormat, LogStorageBackend, RestartHold};
 use zaz_process::{
     describe_signal, CancelHandle, CommandOutput, Executor, ExpiredDeadline, GroupRegistry,
     HookOutputGuard, HookRun, KillAction, LiveSilence, OutputLine, OutputPipes, ProcessError,
@@ -299,14 +299,28 @@ struct TaskLogSender {
 
 /// Where `zaz task` prints the lines of its own that its user has to see. Process output reaches
 /// the console through the log store, which prints no line the daemon writes.
-type Console = Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>>;
+#[derive(Clone)]
+struct Console {
+    out: Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>>,
+    format: LogFormat,
+}
+
+impl Console {
+    fn new(out: Box<dyn std::io::Write + Send>, format: LogFormat) -> Self {
+        Self {
+            out: Arc::new(std::sync::Mutex::new(out)),
+            format,
+        }
+    }
+}
 
 fn print_to(console: &Console, line: &LogLine) {
     let mut out = console
+        .out
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    echo_line(&mut *out, line);
+    echo_line(&mut *out, console.format, line);
 }
 
 type SharedSilencedRuns = Arc<std::sync::Mutex<crate::silenced_runs::SilencedRuns>>;
@@ -328,8 +342,11 @@ impl TaskLogSender {
 
 /// Print a line to the console echo. A closed stdout, such as `zaz task | head`, drops the line.
 /// A drain can run on a reader's thread, where a panic would end the reader and block its child.
-pub(crate) fn echo_line(out: &mut impl std::io::Write, log: &LogLine) {
-    let _ = writeln!(out, "[{}] {}", log.process, log.content);
+pub(crate) fn echo_line(out: &mut impl std::io::Write, format: LogFormat, log: &LogLine) {
+    let _ = match format {
+        LogFormat::Json => writeln!(out, "{}", crate::json_line::JsonLine::log(log).render()),
+        LogFormat::Pretty | LogFormat::Plain => writeln!(out, "[{}] {}", log.process, log.content),
+    };
 }
 
 /// The log line for one line of a task's output, marked by the `silence` the task started with.
@@ -1541,6 +1558,9 @@ pub struct Engine {
     /// failure.
     silenced_runs: Option<SharedSilencedRuns>,
 
+    /// The format of the output this engine echoes to the console.
+    log_format: LogFormat,
+
     /// Whether `zaz task` is stopping the run because it received a signal. A task that exits
     /// non-zero from that signal prints no silenced lines.
     interrupted: bool,
@@ -2005,7 +2025,9 @@ impl Engine {
             &CancelHandle::new(),
         )?;
 
-        Self::from_prepared(prepared, config_path, true, false)
+        let log_format = prepared.config.settings.log_format;
+
+        Self::from_prepared(prepared, config_path, true, log_format, false)
     }
 
     /// Create a task-only engine, awaiting the load and evaluation of its config.
@@ -2032,7 +2054,9 @@ impl Engine {
 
         let prepared = rx.await.unwrap_or(Err(DaemonError::EvaluationPanicked))?;
 
-        Self::from_prepared(prepared, config_path, true, true)
+        let log_format = prepared.config.settings.log_format;
+
+        Self::from_prepared(prepared, config_path, true, log_format, true)
     }
 
     /// Create a new engine from a loaded configuration.
@@ -2050,10 +2074,13 @@ impl Engine {
             &CancelHandle::new(),
         )?;
 
+        let log_format = config.settings.log_format;
+
         Self::from_prepared(
             Prepared { config, evaluated },
             config_path,
             verbose_output,
+            log_format,
             false,
         )
     }
@@ -2062,6 +2089,9 @@ impl Engine {
     ///
     /// `config_path` must be absolute. This does no source reads, so it is quick.
     ///
+    /// `log_format` is the format of the echoed output. The caller passes the one its own log
+    /// lines use, since both go to one console. A reload leaves it as it is.
+    ///
     /// A `task_only` engine holds no services at all. `zaz task` runs tasks only, so no start, no
     /// lifecycle hook, and no shutdown stop can reach a service. A group's dependents count it met
     /// once its tasks pass.
@@ -2069,6 +2099,7 @@ impl Engine {
         prepared: Prepared,
         config_path: PathBuf,
         verbose_output: bool,
+        log_format: LogFormat,
         task_only: bool,
     ) -> Result<Self, DaemonError> {
         let Prepared {
@@ -2165,7 +2196,7 @@ impl Engine {
             if verbose_output {
                 store = store.with_verbose_callback(move |log| {
                     if !log.silenced {
-                        echo_line(&mut std::io::stdout().lock(), log);
+                        echo_line(&mut std::io::stdout().lock(), log_format, log);
                     }
                 });
             }
@@ -2239,11 +2270,7 @@ impl Engine {
             stop_cause: Arc::default(),
             runs: HashMap::new(),
             warn_after: WARN_AFTER,
-            console: task_only.then(|| {
-                let out: Box<dyn std::io::Write + Send> = Box::new(std::io::stdout());
-
-                Arc::new(std::sync::Mutex::new(out))
-            }),
+            console: task_only.then(|| Console::new(Box::new(std::io::stdout()), log_format)),
             ledger,
             ledger_pruned_at: Instant::now(),
             pending_tasks: HashMap::new(),
@@ -2260,6 +2287,7 @@ impl Engine {
             clock,
             last_generation: 0,
             silenced_runs,
+            log_format,
             interrupted: false,
             next_start_id: 0,
             owed_service_actions: VecDeque::new(),
@@ -3276,6 +3304,7 @@ impl Engine {
             if !completion.success && !self.interrupted {
                 crate::silenced_runs::write_failed_run(
                     &mut std::io::stdout().lock(),
+                    self.log_format,
                     &completion.group_name,
                     &completion.task_name,
                     &run,
@@ -6177,8 +6206,14 @@ mod tests {
         .unwrap();
 
         KillOnDrop(
-            Engine::from_prepared(Prepared { config, evaluated }, config_path, false, true)
-                .unwrap(),
+            Engine::from_prepared(
+                Prepared { config, evaluated },
+                config_path,
+                false,
+                LogFormat::Pretty,
+                true,
+            )
+            .unwrap(),
         )
     }
 
@@ -10137,10 +10172,14 @@ stop_timeout = "1s"
             }
         }
 
-        echo_line(&mut Closed, &LogLine::stdout("p", "line"));
+        echo_line(
+            &mut Closed,
+            LogFormat::Pretty,
+            &LogLine::stdout("p", "line"),
+        );
 
         let mut out = Vec::new();
-        echo_line(&mut out, &LogLine::stdout("p", "line"));
+        echo_line(&mut out, LogFormat::Pretty, &LogLine::stdout("p", "line"));
         assert_eq!(out, b"[p] line\n");
     }
 

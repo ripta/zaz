@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
-use zaz_config::Config;
+use zaz_config::{Config, LogFormat};
 use zaz_process::{CancelHandle, TERMINATE_GRACE};
 
 type Waiter = oneshot::Sender<ApiResponse>;
@@ -82,6 +82,7 @@ pub struct RunOutcome {
 pub struct DaemonHost {
     config_path: PathBuf,
     verbose_output: bool,
+    log_format: LogFormat,
     slot: Slot,
     in_flight: Option<InFlight>,
     pending: Option<Pending>,
@@ -113,20 +114,24 @@ pub struct DaemonHost {
 impl DaemonHost {
     /// Create a host for the config at `config_path`.
     ///
+    /// `log_format` is the format the caller's own log lines use, and echoed output follows it.
+    ///
     /// Nothing is read. The returned receiver yields each run's outcome, and the event loop passes
     /// every one to [`DaemonHost::finish_run`]. Call [`DaemonHost::begin_first_load`] once the
     /// socket is bound.
     pub fn new(
         config_path: &Path,
         verbose_output: bool,
+        log_format: LogFormat,
     ) -> Result<(Self, mpsc::UnboundedReceiver<RunOutcome>), DaemonError> {
-        Self::with_clock(config_path, verbose_output, system_clock())
+        Self::with_clock(config_path, verbose_output, log_format, system_clock())
     }
 
     /// Create a host that reads its time from `clock`, so a test can fix the daemon start.
     pub(crate) fn with_clock(
         config_path: &Path,
         verbose_output: bool,
+        log_format: LogFormat,
         clock: SharedClock,
     ) -> Result<(Self, mpsc::UnboundedReceiver<RunOutcome>), DaemonError> {
         let config_path =
@@ -137,6 +142,7 @@ impl DaemonHost {
         let host = Self {
             config_path,
             verbose_output,
+            log_format,
             slot: Slot::Unloaded { error: None },
             in_flight: None,
             pending: None,
@@ -704,6 +710,7 @@ impl DaemonHost {
             prepared,
             self.config_path.clone(),
             self.verbose_output,
+            self.log_format,
             false,
         );
 
@@ -876,8 +883,13 @@ mod tests {
         }
 
         fn at_with_clock(dir: tempfile::TempDir, clock: SharedClock) -> Self {
-            let (host, outcomes) =
-                DaemonHost::with_clock(&dir.path().join("zaz.toml"), false, clock).unwrap();
+            let (host, outcomes) = DaemonHost::with_clock(
+                &dir.path().join("zaz.toml"),
+                false,
+                LogFormat::Pretty,
+                clock,
+            )
+            .unwrap();
 
             let (_commands_tx, commands) = mpsc::channel(8);
 

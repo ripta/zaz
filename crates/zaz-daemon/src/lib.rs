@@ -13,6 +13,7 @@ mod env_report;
 mod error;
 mod evaluate;
 mod host;
+mod json_line;
 mod log_layer;
 mod log_storage;
 mod log_storage_sqlite;
@@ -42,6 +43,7 @@ pub use env_report::{
 };
 pub use error::{DaemonError, LogStorageError, RecordsError};
 pub use host::{DaemonHost, RunOutcome};
+pub use json_line::JsonLine;
 pub use log_layer::DaemonLogLayer;
 pub use log_storage::{LogQuery, LogQueryResult, LogStorage, LogStorageStats};
 pub use peer::SocketReason;

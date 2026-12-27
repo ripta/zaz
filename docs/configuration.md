@@ -1333,6 +1333,39 @@ is `SIGTERM`.
 | `plain` | Plain-text log lines without structured fields. |
 | `json` | Newline-delimited JSON; one event per line. |
 
+The format covers the console of `zaz daemon` and `zaz task`, and their
+`--log-file`. It also covers the `--log-file` of the TUI and of `zaz start`.
+Every other command logs as `pretty`.
+
+zaz reads the format once, when a process starts. Restart the daemon to change
+it. A reload does not. A config that cannot be parsed logs as `pretty`.
+
+Under `json`, process output is JSON too. Each line has these keys, and leaves
+out any that do not apply:
+
+| Key | Value |
+|-----|-------|
+| `timestamp` | RFC 3339 time in UTC. |
+| `pid` | The zaz process that wrote the line. |
+| `source` | `zaz` for zaz's own lines, `process` for the output of a task or service. |
+| `level` | `ERROR`, `WARN`, `INFO`, or `DEBUG`. Only on events zaz logs. |
+| `target` | The zaz module that logged the event. |
+| `group`, `process` | Whose output the line is, or which process it is about. |
+| `stream` | `stdout`, `stderr`, or `combined` for a PTY. Only on process output. |
+| `message` | The text of the line. |
+| `fields` | The structured fields of an event. |
+
+```json
+{"timestamp":"2026-12-27T23:35:21.237Z","pid":4242,"source":"process","group":"api","process":"server","stream":"stdout","message":"listening on :8080"}
+```
+
+Two outputs can still hold other text. An error that ends a command prints to
+stderr as `Error: ...`. Every project's background daemon appends to one
+`daemon-output.log`, so that file mixes the formats of those projects.
+
+A [workspace supervisor](mcp.md#workspace-supervisor) has no config of its own.
+It uses the format that all its members share, and `pretty` when they differ.
+
 ## Duration parsing
 
 Duration-typed fields (`debounce`, `delay`, `stop_timeout`, `kill_timeout`,
