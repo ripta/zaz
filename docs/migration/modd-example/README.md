@@ -1,9 +1,9 @@
 # Worked example: modd → zaz
 
 The end state of the "Complete example" walkthrough in
-[../modd.md](../modd.md). A modd.conf with five blocks (a standalone
-service, Go test/build/server pair, a sqlc generator, and a UI install/dev
-pair) maps to five zaz groups in a single `zaz.toml`.
+[../modd.md](../modd.md). A modd.conf with six blocks (a standalone
+service, a Go test block and a Go build/server block, a sqlc generator, and a
+UI install/dev pair) maps to five zaz groups in a single `zaz.toml`.
 
 ## Features used
 

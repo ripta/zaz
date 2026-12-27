@@ -21,7 +21,7 @@ running.
 
 The subcommands fall into three exit-policy categories:
 
-- **Query** — `status`. Reports state; `0` means running, `3` means not
+- **Query** — `status`, `env`. Report state; `0` means running, `3` means not
   running, `1` means an operational error.
 - **Strict-mutating** — `restart`, `reload`. Require a running daemon; `1`
   on absence or API failure.
@@ -90,8 +90,8 @@ so operators always know where the recovery suggestion lives.
   plain text and substring matchers stay stable. `zaz check`'s validation
   printer follows the same idea, message first and `hint:` on its own line
   beneath, but at its own indent rather than in this column.
-- **Daemon-API verbs share wording.** All four verbs that talk to a
-  running daemon (`status`, `restart`, `stop`, `reload`) render the
+- **Daemon-API verbs share wording.** All five verbs that talk to a
+  running daemon (`status`, `env`, `restart`, `stop`, `reload`) render the
   daemon's reply through `handle_daemon_response` in `src/main.rs`. An API
   error reads `<verb> failed: <message>`, and any other response shape
   reads `<verb> returned unexpected response`. The inner `Error:` prefix
@@ -191,7 +191,7 @@ addresses a daemon:
 
 The upward walk is what lets a command run from anywhere inside a project and
 still reach that project. `zaz`, `zaz task`, `zaz daemon`, `zaz start`,
-`zaz check`, `zaz mcp`, and the four daemon-API verbs all share it. A recovery
+`zaz check`, `zaz mcp`, and the five daemon-API verbs all share it. A recovery
 hint printed from a subdirectory therefore names a command that works from that
 same subdirectory.
 
@@ -533,7 +533,7 @@ Examples:
 zaz                    # open TUI in user-preferred style; autostart daemon
 zaz --full             # force the Full style for this run
 zaz --multi-pane       # force the Multi-Pane style
-zaz --no-autostart     # require an existing daemon; fail if absent
+zaz --no-autostart     # start no daemon; the TUI waits for one to appear
 zaz --stop-on-exit     # stop the daemon when the TUI exits
 ```
 
@@ -657,6 +657,10 @@ Idempotent-mutating: ensures a daemon is running for the resolved config and
 exits. If a daemon is already running on the resolved socket, exits `0`
 without doing anything. The newly started daemon writes
 `daemon-output.log`; see [Log files and rotation](#log-files-and-rotation).
+
+With two or more `--config` flags, `zaz start` launches a workspace supervisor
+instead, with one daemon per config. No other public subcommand accepts more
+than one `--config`. See [Workspace supervisor](mcp.md#workspace-supervisor).
 
 <!-- BEGIN: zaz start -->
 This subcommand takes no arguments or flags.
@@ -920,6 +924,13 @@ Field semantics:
 | `errors[].message` | string | The same message printed in non-JSON mode. |
 | `errors[].hint` | string (optional) | Suggested fix when one is available. |
 | `errors[].code` | string | Stable machine-readable code from the table below. |
+| `not_evaluated` | object (optional) | Environment sources that check did not evaluate. Left out when the config fails to parse or validate. |
+| `not_evaluated.missing` | array | Each `env_file` that does not exist, with its `field` and `path`. |
+| `not_evaluated.not_read` | array | Each `env_file` that is not a regular file, with its `field`, `path`, and `reason`. |
+| `not_evaluated.not_run` | array | Each `env_command`, with its `field` and `command`. |
+
+Nothing in `not_evaluated` affects `valid` or the exit code. See
+[When sources load](configuration.md#when-sources-load).
 
 Validation error codes (from `crates/zaz-config/src/error.rs`):
 

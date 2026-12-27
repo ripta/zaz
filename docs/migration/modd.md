@@ -1,7 +1,7 @@
 # Migrating from modd
 
 A guide for converting [modd](https://github.com/cortesi/modd) configs to
-zaz. zaz cites modd as direct inspiration; phase 9 implemented the
+zaz. zaz cites modd as direct inspiration, and has the
 parity features (`silence`, per-command `working_dir`, `delay`,
 per-group/task/service `env`) that the trickier conversions rely on. The
 guide below walks every modd directive that has a zaz equivalent and ends

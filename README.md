@@ -9,7 +9,8 @@ environments, heavily inspired by `modd`.
 
 zaz watches files, runs tasks, and supervises long-running services. A
 background daemon owns process state and exposes a Unix socket API; the TUI,
-one-shot CLI, and MCP tool server are all clients of that daemon.
+control commands, and MCP tool server are all clients of that daemon. `zaz task`
+runs the tasks once without a daemon.
 
 ## Install
 
