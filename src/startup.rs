@@ -12,8 +12,12 @@
 //! A daemon that finds another daemon already serving its socket exits with
 //! [`ALREADY_RUNNING_EXIT`]. Both waits report that as `Lost`, not as a crash. The launcher then
 //! finds the winner with [`wait_for_winner`], and treats it as a daemon it did not spawn.
+//!
+//! A server too busy to take a connect is alive, and the state passes. Every wait here counts it
+//! as no answer yet, and its usual limit still ends it.
 
 use anyhow::Result;
+use std::future::Future;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::ExitStatus;
@@ -75,6 +79,19 @@ impl DaemonAvailability {
     pub(crate) fn is_responding(&self) -> bool {
         matches!(self, Self::Responding(_))
     }
+
+    fn is_busy(&self) -> bool {
+        matches!(self, Self::Refused(e) if e.is_busy_refusal())
+    }
+}
+
+/// What a launcher adds to its message when the last poll before it gave up met a busy server.
+pub(crate) fn busy_note(busy: bool) -> &'static str {
+    if busy {
+        " (the server was too busy to accept a connection)"
+    } else {
+        ""
+    }
 }
 
 pub(crate) async fn check_daemon_availability(
@@ -135,6 +152,22 @@ pub(crate) async fn check_daemon_availability(
     }
 }
 
+/// Take `socket_path`'s lock.
+///
+/// A lock that another user's daemon holds cannot be opened. So a failure is reported as the
+/// socket's refusal when a connect is refused, and as itself otherwise.
+pub(crate) async fn lock_socket(socket_path: &Path) -> Result<DaemonLock, DaemonError> {
+    let failed = match DaemonLock::acquire(socket_path) {
+        Ok(lock) => return Ok(lock),
+        Err(e) => e,
+    };
+
+    match tokio::time::timeout(Duration::from_secs(1), Client::connect(socket_path)).await {
+        Ok(Err(e)) if e.is_refusal() => Err(e),
+        _ => Err(failed),
+    }
+}
+
 #[cfg(test)]
 pub(crate) async fn is_daemon_responsive(socket_path: &Path, timeout: Duration) -> bool {
     check_daemon_availability(socket_path, timeout)
@@ -148,7 +181,10 @@ pub(crate) enum FirstReply {
     /// The spawned daemon exited because another daemon already serves the socket.
     Lost,
     Crashed(ExitStatus),
-    Timeout,
+    /// The attempts ran out. `busy` says the last one met a server too busy to take the connect.
+    Timeout {
+        busy: bool,
+    },
 }
 
 /// Wait for a daemon this launcher spawned to answer `Status` once, whatever the answer says.
@@ -158,6 +194,17 @@ pub(crate) async fn wait_for_first_reply(
     attempts: usize,
     delay: Duration,
 ) -> Result<FirstReply> {
+    let probe = || check_daemon_availability(socket_path, Duration::from_secs(1));
+    first_reply(probe, handle, attempts, delay).await
+}
+
+async fn first_reply<P: Future<Output = DaemonAvailability>>(
+    mut probe: impl FnMut() -> P,
+    handle: &mut LaunchHandle,
+    attempts: usize,
+    delay: Duration,
+) -> Result<FirstReply> {
+    let mut busy = false;
     for _ in 0..attempts {
         tokio::time::sleep(delay).await;
         if let Some(status) = handle.try_wait()? {
@@ -167,18 +214,23 @@ pub(crate) async fn wait_for_first_reply(
 
             return Ok(FirstReply::Crashed(status));
         }
-        match check_daemon_availability(socket_path, Duration::from_secs(1)).await {
+        let found = probe().await;
+        busy = found.is_busy();
+        match found {
             DaemonAvailability::Responding(state) => return Ok(FirstReply::Replied(state)),
-            DaemonAvailability::Refused(e) => {
-                // Nothing can reach it, so it does not stay up.
+            DaemonAvailability::Refused(e) if !e.is_busy_refusal() => {
+                // A refusal that lasts leaves this launcher unable to use the daemon, so it does
+                // not stay up.
                 let _ = handle.kill();
                 return Err(e.into());
             }
-            DaemonAvailability::StaleSocket | DaemonAvailability::Unreachable => {}
+            DaemonAvailability::Refused(_)
+            | DaemonAvailability::StaleSocket
+            | DaemonAvailability::Unreachable => {}
         }
     }
 
-    Ok(FirstReply::Timeout)
+    Ok(FirstReply::Timeout { busy })
 }
 
 /// How a wait for the outcome of a startup ended.
@@ -197,8 +249,9 @@ pub(crate) enum StartupOutcome {
     /// The process this launcher spawned exited.
     Crashed(ExitStatus),
 
-    /// The daemon stopped answering for the hang budget.
-    Hung,
+    /// The daemon stopped answering for the hang budget. `busy` says the last probe met a server
+    /// too busy to take the connect.
+    Hung { busy: bool },
 }
 
 /// Timing of a wait for the outcome of a startup.
@@ -231,6 +284,15 @@ impl Default for StartupWait {
 /// daemon found already running has no handle.
 pub(crate) async fn wait_for_startup(
     socket_path: &Path,
+    handle: Option<&mut LaunchHandle>,
+    wait: &StartupWait,
+) -> Result<StartupOutcome> {
+    let probe = || check_daemon_availability(socket_path, Duration::from_secs(1));
+    startup_outcome(probe, handle, wait).await
+}
+
+async fn startup_outcome<P: Future<Output = DaemonAvailability>>(
+    mut probe: impl FnMut() -> P,
     mut handle: Option<&mut LaunchHandle>,
     wait: &StartupWait,
 ) -> Result<StartupOutcome> {
@@ -251,7 +313,9 @@ pub(crate) async fn wait_for_startup(
             }
         }
 
-        match check_daemon_availability(socket_path, Duration::from_secs(1)).await {
+        let found = probe().await;
+        let busy = found.is_busy();
+        match found {
             DaemonAvailability::Responding(state) => {
                 last_reply = Instant::now();
 
@@ -270,14 +334,16 @@ pub(crate) async fn wait_for_startup(
                     );
                 }
             }
-            DaemonAvailability::Refused(e) => {
+            DaemonAvailability::Refused(e) if !e.is_busy_refusal() => {
                 if let Some(handle) = handle.as_mut() {
                     let _ = handle.kill();
                 }
 
                 return Err(e.into());
             }
-            _ if last_reply.elapsed() >= wait.hang_after => return Ok(StartupOutcome::Hung),
+            _ if last_reply.elapsed() >= wait.hang_after => {
+                return Ok(StartupOutcome::Hung { busy });
+            }
             _ => {}
         }
     }
@@ -287,24 +353,34 @@ pub(crate) async fn wait_for_startup(
 ///
 /// The winner holds the socket's lock from before its probe, so it can still be binding when the
 /// loser exits. Returns `None` when nothing answers in time, and an error when zaz refuses to
-/// connect.
+/// connect. A busy refusal is that error only when the time runs out on it.
 pub(crate) async fn wait_for_winner(
     socket_path: &Path,
     timeout: Duration,
 ) -> Result<Option<Box<DaemonState>>, DaemonError> {
+    let probe = || check_daemon_availability(socket_path, Duration::from_secs(1));
+    winner_reply(probe, timeout, DAEMON_READY_INTERVAL).await
+}
+
+async fn winner_reply<P: Future<Output = DaemonAvailability>>(
+    mut probe: impl FnMut() -> P,
+    timeout: Duration,
+    interval: Duration,
+) -> Result<Option<Box<DaemonState>>, DaemonError> {
     let deadline = Instant::now() + timeout;
 
     loop {
-        match check_daemon_availability(socket_path, Duration::from_secs(1)).await {
+        let busy = match probe().await {
             DaemonAvailability::Responding(state) => return Ok(Some(state)),
+            DaemonAvailability::Refused(e) if e.is_busy_refusal() => Some(e),
             DaemonAvailability::Refused(e) => return Err(e),
-            DaemonAvailability::StaleSocket | DaemonAvailability::Unreachable => {}
-        }
+            DaemonAvailability::StaleSocket | DaemonAvailability::Unreachable => None,
+        };
         if Instant::now() >= deadline {
-            return Ok(None);
+            return busy.map_or(Ok(None), Err);
         }
 
-        tokio::time::sleep(DAEMON_READY_INTERVAL).await;
+        tokio::time::sleep(interval).await;
     }
 }
 
@@ -423,7 +499,7 @@ pub(crate) async fn shut_down_spawned(socket_path: &Path, handle: &mut LaunchHan
 pub(crate) enum Existing {
     Settled(Box<DaemonState>),
     LoadFailed(LoadError),
-    Hung,
+    Hung { busy: bool },
 }
 
 /// Wait on a daemon a pre-check found, which may still be starting. Never shuts it down.
@@ -442,7 +518,8 @@ pub(crate) async fn wait_on_existing(
     Ok(match wait_for_startup(socket_path, None, wait).await? {
         StartupOutcome::Ready(state) => Existing::Settled(state),
         StartupOutcome::LoadFailed(error) => Existing::LoadFailed(error),
-        StartupOutcome::Hung | StartupOutcome::Lost | StartupOutcome::Crashed(_) => Existing::Hung,
+        StartupOutcome::Hung { busy } => Existing::Hung { busy },
+        StartupOutcome::Lost | StartupOutcome::Crashed(_) => Existing::Hung { busy: false },
     })
 }
 
@@ -450,10 +527,13 @@ pub(crate) async fn wait_on_existing(
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    use std::future::{ready, Ready};
     use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
+    use zaz_daemon::SocketReason;
+    use zaz_process::DaemonLauncher;
 
     fn quick() -> StartupWait {
         StartupWait {
@@ -577,7 +657,7 @@ mod tests {
 
         let outcome = wait_for_startup(&socket, None, &quick()).await.unwrap();
 
-        assert!(matches!(outcome, StartupOutcome::Hung));
+        assert!(matches!(outcome, StartupOutcome::Hung { busy: false }));
     }
 
     #[tokio::test]
@@ -642,6 +722,110 @@ mod tests {
 
         assert!(
             matches!(found, DaemonAvailability::Responding(state) if state.status == DaemonStatus::Starting)
+        );
+    }
+
+    fn busy_reply() -> DaemonAvailability {
+        DaemonAvailability::Refused(DaemonError::SocketRefused {
+            socket: "busy.sock".into(),
+            reason: SocketReason::Busy,
+            advice: "Run the command again".to_string(),
+        })
+    }
+
+    fn running_reply() -> DaemonAvailability {
+        DaemonAvailability::Responding(Box::new(DaemonState {
+            status: DaemonStatus::Running,
+            ..Default::default()
+        }))
+    }
+
+    /// A probe that finds a busy server once, and a running daemon after that.
+    fn busy_once() -> impl FnMut() -> Ready<DaemonAvailability> {
+        let mut replies = VecDeque::from([busy_reply()]);
+        move || ready(replies.pop_front().unwrap_or_else(running_reply))
+    }
+
+    /// A process that stands for a spawned daemon, alive until it is killed.
+    fn spawned_daemon(temp: &TempDir) -> LaunchHandle {
+        let mut launcher = DaemonLauncher::new("/bin/sleep", temp.path().join("output.log"));
+        launcher.args(["30"]);
+        launcher.launch().unwrap()
+    }
+
+    /// Catches a launcher that kills its own healthy daemon on one busy connect.
+    #[tokio::test]
+    async fn a_busy_reply_does_not_end_a_wait_for_the_first_reply() {
+        let temp = TempDir::new().unwrap();
+        let mut handle = spawned_daemon(&temp);
+
+        let reply = first_reply(busy_once(), &mut handle, 2, Duration::ZERO).await;
+
+        let alive = handle.try_wait().unwrap().is_none();
+        let _ = handle.kill();
+        assert!(matches!(reply, Ok(FirstReply::Replied(_))), "{reply:?}");
+        assert!(alive);
+    }
+
+    /// The same for the wait on the outcome, with a spawned daemon and with one found running.
+    #[tokio::test]
+    async fn a_busy_reply_does_not_end_a_wait_for_the_outcome() {
+        let temp = TempDir::new().unwrap();
+        let mut handle = spawned_daemon(&temp);
+        let wait = StartupWait {
+            interval: Duration::ZERO,
+            ..StartupWait::default()
+        };
+
+        let spawned = startup_outcome(busy_once(), Some(&mut handle), &wait).await;
+        let found = startup_outcome(busy_once(), None, &wait).await;
+
+        let alive = handle.try_wait().unwrap().is_none();
+        let _ = handle.kill();
+        assert!(
+            matches!(spawned, Ok(StartupOutcome::Ready(_))),
+            "{spawned:?}"
+        );
+        assert!(matches!(found, Ok(StartupOutcome::Ready(_))), "{found:?}");
+        assert!(alive);
+    }
+
+    #[tokio::test]
+    async fn a_busy_reply_does_not_end_a_wait_for_the_winner() {
+        let reply = winner_reply(busy_once(), Duration::from_secs(10), Duration::ZERO).await;
+
+        assert!(matches!(reply, Ok(Some(_))), "{reply:?}");
+    }
+
+    /// Catches a wait that runs out on a busy server and does not say so, and one that no longer
+    /// ends on it.
+    #[tokio::test]
+    async fn a_wait_that_runs_out_on_a_busy_server_says_so() {
+        let temp = TempDir::new().unwrap();
+        let mut handle = spawned_daemon(&temp);
+        let busy = || ready(busy_reply());
+        let wait = StartupWait {
+            interval: Duration::ZERO,
+            hang_after: Duration::ZERO,
+            ..StartupWait::default()
+        };
+
+        let first = first_reply(busy, &mut handle, 2, Duration::ZERO).await;
+        let outcome = startup_outcome(busy, Some(&mut handle), &wait).await;
+        let winner = winner_reply(busy, Duration::ZERO, Duration::ZERO).await;
+
+        let _ = handle.kill();
+        assert!(
+            matches!(first, Ok(FirstReply::Timeout { busy: true })),
+            "{first:?}"
+        );
+        assert!(
+            matches!(outcome, Ok(StartupOutcome::Hung { busy: true })),
+            "{outcome:?}"
+        );
+        assert!(
+            matches!(&winner, Err(e) if e.is_busy_refusal()),
+            "{winner:?}"
         );
     }
 }

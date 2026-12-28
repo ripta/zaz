@@ -183,15 +183,19 @@ pub fn discover_config(explicit: Option<&Path>, cwd: &Path) -> Result<(PathBuf, 
     Ok((path, config))
 }
 
+/// Whether a connect failed because nothing is there to reach. A server that exited before the
+/// client could ask who it was counts.
+fn is_no_daemon(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::NotConnected
+    )
+}
+
 async fn open_client(socket_path: &Path) -> Result<Client, McpError> {
     match Client::connect(socket_path).await {
         Ok(client) => Ok(client),
-        Err(zaz_daemon::DaemonError::Connect { source, .. })
-            if matches!(
-                source.kind(),
-                ErrorKind::NotFound | ErrorKind::ConnectionRefused
-            ) =>
-        {
+        Err(zaz_daemon::DaemonError::Connect { source, .. }) if is_no_daemon(source.kind()) => {
             Err(McpError::DaemonNotRunning {
                 socket: socket_path.to_path_buf(),
             })
@@ -220,6 +224,19 @@ mod tests {
             }
             other => panic!("expected DaemonNotRunning, got: {:?}", other),
         }
+    }
+
+    /// Catches a server that exited mid-connect reading as some other failure.
+    #[test]
+    fn a_server_that_is_gone_is_no_daemon() {
+        for kind in [
+            ErrorKind::NotFound,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::NotConnected,
+        ] {
+            assert!(is_no_daemon(kind), "{kind:?}");
+        }
+        assert!(!is_no_daemon(ErrorKind::PermissionDenied));
     }
 
     /// A socket file whose daemon is gone refuses the connect. That is no daemon, however the

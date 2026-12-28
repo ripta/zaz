@@ -30,11 +30,11 @@ async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 #[tokio::test]
 async fn a_connection_says_why_it_is_refused_until_the_directory_is_fixed() {
     let temp = TempDir::new().unwrap();
-    let dir = temp.path().join("zaz-t");
+    let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(temp.path()).unwrap());
+    let dir = temp.path().join(format!("zaz-{uid}"));
     std::fs::create_dir(&dir).unwrap();
     set_mode(&dir, 0o777);
     std::env::set_var("ZAZ_TEST_TMP_DIR", temp.path());
-    std::env::set_var("USER", "t");
 
     let connection = DaemonConnection::connect(&dir.join("x.sock")).await;
 

@@ -12,7 +12,7 @@ use zaz::cli::{Cli, Commands};
 use zaz_config::{load_user_config, ConfigError, TuiStylePreference, UserConfig};
 use zaz_daemon::{
     discover_config_upward, resolve_target, resolve_workspace_socket, ApiRequest, ApiResponse,
-    Client, ConfigOrigin, DaemonError, DaemonHost, DaemonLock, DaemonState, DaemonTarget, Engine,
+    Client, ConfigOrigin, DaemonError, DaemonHost, DaemonState, DaemonTarget, Engine,
     EngineCommand, EpochMillis, LockHolder, RunRecord, Server,
 };
 use zaz_mcp::McpError;
@@ -30,10 +30,10 @@ use lifeline::Lifeline;
 use logfmt::WithPid;
 use signals::{ShutdownSignal, ShutdownSignals};
 use startup::{
-    check_daemon_availability, is_already_running, print_load_error, shut_down_spawned,
-    wait_for_first_reply, wait_for_holder_exit, wait_for_startup, wait_for_winner,
-    wait_on_existing, DaemonAvailability, Existing, FirstReply, StartupOutcome, StartupWait,
-    ALREADY_RUNNING_EXIT, DAEMON_READY_ATTEMPTS, DAEMON_READY_INTERVAL, WINNER_WAIT,
+    busy_note, check_daemon_availability, is_already_running, lock_socket, print_load_error,
+    shut_down_spawned, wait_for_first_reply, wait_for_holder_exit, wait_for_startup,
+    wait_for_winner, wait_on_existing, DaemonAvailability, Existing, FirstReply, StartupOutcome,
+    StartupWait, ALREADY_RUNNING_EXIT, DAEMON_READY_ATTEMPTS, DAEMON_READY_INTERVAL, WINNER_WAIT,
 };
 
 /// Effective TUI options after merging CLI flags with user config.
@@ -723,10 +723,11 @@ async fn try_main() -> Result<()> {
                             status,
                             daemon_output_log.display()
                         ),
-                        FirstReply::Timeout => {
+                        FirstReply::Timeout { busy } => {
                             let _ = handle.kill();
                             bail!(
-                                "daemon did not become ready in time; see {} for details",
+                                "daemon did not become ready in time{}; see {} for details",
+                                busy_note(busy),
                                 daemon_output_log.display()
                             )
                         }
@@ -1106,7 +1107,7 @@ async fn run_daemon(
 ) -> Result<()> {
     // Held for the daemon's life. A live daemon holds it however slowly it answers, so a second
     // one on this socket stops here.
-    let lock = DaemonLock::acquire(socket_path)?;
+    let lock = lock_socket(socket_path).await?;
 
     // A daemon from a zaz that takes no lock can still be live on the socket. Only an answer
     // tells it apart from a stale socket file.
@@ -1333,11 +1334,12 @@ async fn start_daemon_command(
             status,
             daemon_output_log.display()
         ),
-        StartupOutcome::Hung => {
+        StartupOutcome::Hung { busy } => {
             let _ = handle.kill();
             bail!(
-                "daemon did not become ready: it stopped answering for {}s; see {} for details",
+                "daemon did not become ready: it stopped answering for {}s{}; see {} for details",
                 wait.hang_after.as_secs(),
+                busy_note(busy),
                 daemon_output_log.display()
             )
         }
@@ -1365,10 +1367,11 @@ async fn report_existing_daemon(
                 error.code
             )
         }
-        Existing::Hung => bail!(
-            "daemon at {} stopped answering for {}s while starting",
+        Existing::Hung { busy } => bail!(
+            "daemon at {} stopped answering for {}s while starting{}",
             socket_path.display(),
-            wait.hang_after.as_secs()
+            wait.hang_after.as_secs(),
+            busy_note(busy)
         ),
     }
 }
@@ -1459,10 +1462,11 @@ async fn report_existing_supervisor(
             print_load_error(&error);
             bail!("workspace supervisor failed to start [{}]", error.code)
         }
-        Existing::Hung => bail!(
-            "workspace supervisor at {} stopped answering for {}s while starting",
+        Existing::Hung { busy } => bail!(
+            "workspace supervisor at {} stopped answering for {}s while starting{}",
             socket_path.display(),
-            wait.hang_after.as_secs()
+            wait.hang_after.as_secs(),
+            busy_note(busy)
         ),
     }
 }
@@ -1534,14 +1538,15 @@ async fn start_supervisor_command(
             status,
             daemon_output_log.display()
         ),
-        StartupOutcome::Hung => {
+        StartupOutcome::Hung { busy } => {
             // NOTE: nothing reaps the member daemons the wedged supervisor already spawned.
             // Each one shuts itself down once the supervisor is gone, since the kill closes the
             // pipe it watches.
             let _ = handle.kill();
             bail!(
-                "supervisor did not become ready: it stopped answering for {}s; see {} for details",
+                "supervisor did not become ready: it stopped answering for {}s{}; see {} for details",
                 wait.hang_after.as_secs(),
+                busy_note(busy),
                 daemon_output_log.display()
             )
         }
@@ -2230,8 +2235,9 @@ async fn run_tui(
                         status,
                         daemon_output_log.display()
                     ),
-                    Ok(FirstReply::Timeout) => {
+                    Ok(FirstReply::Timeout { busy }) => {
                         tracing::warn!(
+                            server_busy = busy,
                             socket = %socket_path.display(),
                             output_log = %daemon_output_log.display(),
                             "auto-started daemon may not be ready after 2s"

@@ -64,11 +64,16 @@ state:
 | `Reconnected` | yellow | Reconnected, waiting for state to resync. |
 | `Refused` | red | zaz will not connect. A box over the screen says why. |
 
-`Refused` is not a missing daemon. It means the socket is in a
-[`/tmp` fallback](cli.md#the-tmp-fallback) that zaz will not use. The box names
-the directory and says what to do. The TUI keeps retrying, so both clear once
-the directory is fixed. A TUI that is refused at launch does not open. It prints
-the reason and exits `1`.
+`Refused` is not a missing daemon. The socket is in a
+[`/tmp` fallback](cli.md#the-tmp-fallback) that zaz will not use, or it is a
+[refused socket](cli.md#who-can-connect). The box says why and what to do.
+
+The TUI keeps retrying, so both clear once the cause is fixed. There is one
+exception. The TUI stops retrying when its connect succeeds and another user
+turns out to serve the socket. Restart it then, once the path is yours. Another
+user's zaz daemon usually denies the connect instead, and the TUI keeps retrying.
+A TUI that is refused at launch does not open. It prints the reason and exits
+`1`.
 
 The status bar is the only place a missing daemon shows up. The TUI never
 fails to open because one is absent. It connects in the background and retries

@@ -12,13 +12,16 @@
 
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 use zaz_daemon::{
-    is_unknown_request_error, ApiRequest, ApiResponse, LogLine, NumberedForm, NumberedLine,
+    is_unknown_request_error, ApiRequest, ApiResponse, DaemonLock, LockHolder, LogLine,
+    NumberedForm, NumberedLine,
 };
 
 pub fn zaz_bin() -> &'static str {
@@ -62,6 +65,86 @@ pub fn wait_for_socket_gone(socket: &Path, timeout: Duration) -> bool {
         thread::sleep(Duration::from_millis(25));
     }
     false
+}
+
+/// The uid the tests run as, read off a file they made.
+pub fn own_uid() -> u32 {
+    let made = tempfile::NamedTempFile::new().expect("make a file");
+    std::fs::metadata(made.path()).expect("stat it").uid()
+}
+
+/// How long a command that is expected to return may run.
+const COMMAND_BOUND: Duration = Duration::from_secs(60);
+
+/// Run `command` to its end, and panic rather than hang when it does not end. A `zaz daemon` that
+/// wrongly starts would otherwise run until the test run is killed.
+pub fn run_bounded(command: &mut Command) -> Output {
+    let child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run zaz");
+    let pid = child.id();
+    let (done, output) = mpsc::channel();
+    thread::spawn(move || done.send(child.wait_with_output()));
+
+    match output.recv_timeout(COMMAND_BOUND) {
+        Ok(output) => output.expect("wait for zaz"),
+        Err(_) => {
+            // SIGTERM first, so a daemon stops what it started.
+            signal("-TERM", pid);
+            if output.recv_timeout(Duration::from_secs(10)).is_err() {
+                signal("-KILL", pid);
+            }
+            panic!("{command:?} did not exit within {COMMAND_BOUND:?}");
+        }
+    }
+}
+
+fn signal(name: &str, pid: u32) {
+    let _ = Command::new("kill")
+        .args([name, &pid.to_string()])
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Stop every daemon and supervisor whose lock file is under `root`, and wait for each to exit.
+///
+/// Call it when a fixture drops. It finds daemons by the lock each one holds, so it also reaches
+/// one that a test did not mean to start.
+pub fn reap_daemons(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            reap_daemons(&path);
+            continue;
+        }
+        if !path.extension().is_some_and(|ext| ext == "lock") {
+            continue;
+        }
+
+        let socket = path.with_extension("");
+        let Some(holder) = LockHolder::read(&socket) else {
+            continue;
+        };
+        if !DaemonLock::is_held(&socket) || holder.pid == std::process::id() {
+            continue;
+        }
+
+        signal("-TERM", holder.pid);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while DaemonLock::is_held(&socket) {
+            if Instant::now() >= deadline {
+                signal("-KILL", holder.pid);
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
 }
 
 /// A daemon started via the real `zaz start` command, torn down automatically

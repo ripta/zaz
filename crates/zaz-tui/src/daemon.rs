@@ -290,6 +290,9 @@ impl DaemonConnection {
 
     /// Why the last attempt to connect was refused, while it still is. The task keeps trying,
     /// since the user can fix the cause while the TUI runs.
+    ///
+    /// It stops only when a connect succeeds and the check names another user. A connect that is
+    /// denied is tried again, whoever owns the socket.
     pub fn refusal(&self) -> Option<String> {
         self.refusal
             .lock()
@@ -817,6 +820,20 @@ async fn background_task(
                             let _ = state_tx.send(state).await;
                         }
                     }
+                }
+                // Another user's server is not waited out. A later one on this path would be taken
+                // up with nobody deciding to, so only a new TUI tries again.
+                Err(e) if e.is_peer_refusal() => {
+                    tracing::warn!(
+                        socket = %socket_path.display(),
+                        error = %e,
+                        "another user serves the daemon socket, not retrying"
+                    );
+                    connected.store(false, Ordering::Relaxed);
+
+                    // Commands are still taken, so the app does not queue them again each poll.
+                    while command_rx.recv().await.is_some() {}
+                    return;
                 }
                 Err(e) => {
                     tracing::debug!(

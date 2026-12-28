@@ -1,5 +1,6 @@
 //! Error types for the daemon.
 
+use crate::peer::SocketReason;
 use crate::state::LoadError;
 use crate::state_dir::RefusalReason;
 use std::path::PathBuf;
@@ -38,6 +39,15 @@ pub enum DaemonError {
         reason.advice()
     )]
     FallbackRefused { dir: PathBuf, reason: RefusalReason },
+
+    /// zaz will not use a socket, because of who serves it, or because the connect was denied or
+    /// found the server too busy. The advice is part of the message, as for the fallback.
+    #[error("{}. {advice}", reason.statement(socket))]
+    SocketRefused {
+        socket: PathBuf,
+        reason: SocketReason,
+        advice: String,
+    },
 
     /// Another live daemon already serves the socket.
     #[error("daemon already running (socket {} is held by another daemon)", socket.display())]
@@ -177,6 +187,7 @@ impl DaemonError {
             Self::Watch(_) => "watch_error",
             Self::LogStorage(_) => "log_storage_error",
             Self::FallbackRefused { .. } => "fallback_refused",
+            Self::SocketRefused { .. } => "socket_refused",
             _ => "load_failed",
         }
     }
@@ -184,7 +195,38 @@ impl DaemonError {
     /// Whether zaz refused to go on, as opposed to finding no daemon. A client must report a
     /// refusal as itself, since starting a daemon would fail for the same reason.
     pub fn is_refusal(&self) -> bool {
-        matches!(self, Self::FallbackRefused { .. })
+        matches!(
+            self,
+            Self::FallbackRefused { .. } | Self::SocketRefused { .. }
+        )
+    }
+
+    /// Whether a connect succeeded and found another user serving the socket. Nothing this user
+    /// does while a client runs makes that server theirs, unlike the other refusals.
+    ///
+    /// Another user's zaz daemon keeps its socket to its owner, so a connect to one is usually
+    /// denied, and that refusal does not count.
+    pub fn is_peer_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::SocketRefused {
+                reason: SocketReason::OtherUser { .. },
+                ..
+            }
+        )
+    }
+
+    /// Whether a server listens and is too busy to take the connect. That passes on its own, so a
+    /// launcher polling a daemon counts it as no answer yet. A check made before a spawn or a bind
+    /// still treats it as a refusal, so a live socket is never removed.
+    pub fn is_busy_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::SocketRefused {
+                reason: SocketReason::Busy,
+                ..
+            }
+        )
     }
 
     /// This failure in the form a daemon reports as its `load_error`.

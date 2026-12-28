@@ -100,8 +100,8 @@ so operators always know where the recovery suggestion lives.
   daemon splits two ways: `restart` and `reload` raise it through
   `connect_or_no_daemon`, while `status` and `stop` call `print_no_daemon`
   themselves so the same block reaches stdout. A refused
-  [`/tmp` fallback](#the-tmp-fallback) is not an absent daemon. All of them
-  raise it as an error.
+  [`/tmp` fallback](#the-tmp-fallback) is not an absent daemon, and neither is
+  a [refused socket](#who-can-connect). All of them raise it as an error.
 
 The absent-daemon block carries the most annotation:
 
@@ -184,8 +184,8 @@ addresses a daemon:
    otherwise it is derived deterministically from the canonical config path
    via a hash (`~/.local/state/zaz/<hash>.sock`), so two different project
    directories never share a socket by accident. When `HOME` is unset, empty,
-   or relative, the socket is `/tmp/zaz-<user>/<hash>.sock`. See
-   [The `/tmp` fallback](#the-tmp-fallback).
+   or relative, the socket is `/tmp/zaz-<uid>/<hash>.sock`, where `<uid>` is
+   your numeric user id. See [The `/tmp` fallback](#the-tmp-fallback).
 4. If no config is found and no `--socket` is given, the command errors with
    an actionable message rather than falling back to a global default.
 
@@ -211,6 +211,40 @@ other user with an error that names both uids, and it ignores the request. Root
 gets no exception, so `sudo zaz stop` does not stop your daemon. Changing the
 socket's mode does not let another user in. A workspace supervisor follows the
 same rule.
+
+A client checks the other end too. After every connect it asks the system which
+user serves the socket, and it refuses any user but its own, root included.
+That holds for every socket: a `--socket` path, a project's
+`.zaz/daemon.sock`, and a supervisor's connects to its members. It checks the
+process, not the path. The command exits `1`:
+
+```text
+Error: /srv/proj/.zaz/daemon.sock is served by uid 502, and this command runs as uid 501, so zaz will not use it. Stop that server first, then remove it to take the path over, or pass another path with --socket
+```
+
+The advice depends on what you can do. Where you cannot remove the socket, it
+says to pass another path. Where the other user's daemon left a lock file beside
+the socket, it names that file too, since a start fails on it. Stop that server
+before you remove anything. A daemon removes its socket path as it exits, and
+that can take your new socket with it. Under `sudo`, the other user is often you,
+with your own daemon still running.
+
+A connect that the system denies is refused in the same way. The error names the
+socket file's owner when it can, or says that a directory above it cannot be
+searched. So is a socket whose server the system will not name.
+
+On Linux, a server whose queue of pending connections is full is refused too.
+zaz leaves the socket alone and says to run the command again. macOS refuses
+such a connect the same way it does when nothing listens, so zaz cannot tell the
+two apart there.
+
+A command that is waiting for a daemon to start is the exception. A busy server
+is alive, so the command counts it as no answer yet and keeps waiting within its
+usual limit. If that limit ends while the server is still busy, the error says
+so. The check that runs before a daemon starts still refuses a busy server.
+
+No refusal reads as `no daemon running`. `zaz start` and `zaz daemon` leave a
+refused socket in place and exit `1`. `zaz stop` exits `1` too.
 
 ## Exit codes
 
@@ -244,7 +278,7 @@ Mapping to subcommands:
 zaz writes daemon log files under `$XDG_STATE_HOME/zaz/` when set, otherwise
 `~/.local/state/zaz/`. Only an absolute path counts: an empty or relative
 `XDG_STATE_HOME` is passed over for `HOME`. With neither, the files go to
-`/tmp/zaz-<user>/`. See [The `/tmp` fallback](#the-tmp-fallback). The default
+`/tmp/zaz-<uid>/`. See [The `/tmp` fallback](#the-tmp-fallback). The default
 file set:
 
 - `daemon-output.log` — always written for daemons launched via TUI
@@ -268,7 +302,9 @@ Oldest rotated files are pruned first when the budget is exceeded.
 ### The `/tmp` fallback
 
 A process with no usable `HOME` keeps its socket and its log files in
-`/tmp/zaz-<user>/`. Everyone can write to `/tmp`, so zaz uses that directory
+`/tmp/zaz-<uid>/`, where `<uid>` is your numeric user id, as `id -u` prints it.
+`USER` plays no part, so a daemon and a client with different values of it use
+the same socket. Everyone can write to `/tmp`, so zaz uses that directory
 only when it is a real directory that you own and nobody else can write. zaz
 creates it with mode `0700`, and sets that mode on one it finds more open.
 
@@ -277,7 +313,7 @@ others can write. It also refuses one it cannot check. The command then exits
 `1` with an error that names the directory and says what to do:
 
 ```text
-Error: /tmp/zaz-alice can be written by other users, so zaz will not use it. Remove it, or set HOME to an absolute path
+Error: /tmp/zaz-501 can be written by other users, so zaz will not use it. Remove it, or set HOME to an absolute path
 ```
 
 You cannot remove another user's directory from `/tmp`, so for that reason the
@@ -291,12 +327,37 @@ socket that is merely missing still reads as `no daemon running`.
   reconnect, and keeps trying until the directory is fixed.
 - A `zaz mcp` tool returns the error.
 - A workspace supervisor names the member it is refused from. It leaves that
-  member's daemon running, and starts no other in its place.
+  member's daemon running, and starts no other in its place. The same holds for
+  a [refused socket](#who-can-connect).
 
 The check follows the path, not its spelling. A `--socket` or `--log-file` path
 that reaches the directory is checked too. It may get there through a symlinked
 parent such as macOS `/private/tmp`, a relative path, `..`, or a symlink that
 points into it. A path that reaches any other directory is used as given.
+
+#### A daemon left by an older zaz
+
+Older builds named the directory `/tmp/zaz-<user>/`, from `USER`, or
+`/tmp/zaz-unknown/` with no `USER`. A newer client does not look there, and an
+older client does not look in `/tmp/zaz-<uid>/`. So a daemon that keeps running
+across the upgrade is not found, and `zaz start` starts a second one for the
+same config.
+
+Stop the older daemon with the older build, or with the newer one:
+
+```sh
+ls /tmp/zaz-<user>/*.sock
+zaz --socket /tmp/zaz-<user>/<hash>.sock stop
+```
+
+The file name is a hash of the config's path. It is usually the same file name
+as in the `socket:` line that `zaz status` prints now when nothing runs. With
+several sockets and no match, `zaz --socket <path> status` lists each daemon's
+groups.
+
+zaz no longer treats the old directory as its fallback, so a `--socket` path
+into it works whatever its mode. The directory and its log files stay until you
+remove them.
 
 ### Shutdown diagnostics
 

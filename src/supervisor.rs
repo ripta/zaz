@@ -24,7 +24,7 @@ use anyhow::{bail, Context, Result};
 use tokio::sync::{mpsc, oneshot};
 
 use zaz_daemon::{
-    socket_path_for_config, ApiRequest, ApiResponse, Client, DaemonError, DaemonLock, DaemonState,
+    socket_path_for_config, ApiRequest, ApiResponse, Client, DaemonError, DaemonState,
     DaemonStatus, EngineCommand, GroupState, GroupStatus, LoadError, MemberError, MemberState,
     Server,
 };
@@ -32,9 +32,9 @@ use zaz_process::LaunchHandle;
 
 use crate::signals::ShutdownSignals;
 use crate::startup::{
-    check_daemon_availability, reap_spawned, request_shutdown, shut_down_spawned,
-    wait_for_first_reply, wait_for_winner, DaemonAvailability, FirstReply, DAEMON_READY_ATTEMPTS,
-    DAEMON_READY_INTERVAL, WINNER_WAIT,
+    busy_note, check_daemon_availability, lock_socket, reap_spawned, request_shutdown,
+    shut_down_spawned, wait_for_first_reply, wait_for_winner, DaemonAvailability, FirstReply,
+    DAEMON_READY_ATTEMPTS, DAEMON_READY_INTERVAL, WINNER_WAIT,
 };
 
 /// How long the aggregate waits for one member's `Status`. Control verbs are not bounded.
@@ -67,6 +67,12 @@ struct Member {
 
 impl Member {
     fn failed_to_attach(config_path: PathBuf, socket_path: PathBuf, error: &anyhow::Error) -> Self {
+        // A refused member may well be running, so it keeps the refusal's own code.
+        let code = error
+            .downcast_ref::<DaemonError>()
+            .filter(|e| e.is_refusal())
+            .map_or("workspace_attach_failed", DaemonError::code);
+
         Self {
             config_path,
             socket_path,
@@ -75,10 +81,7 @@ impl Member {
             attached: false,
             token: String::new(),
             provisional: false,
-            failure: Some(LoadError::new(
-                "workspace_attach_failed",
-                format!("{error:#}"),
-            )),
+            failure: Some(LoadError::new(code, format!("{error:#}"))),
         }
     }
 
@@ -408,11 +411,12 @@ impl Supervisor {
                 status,
                 output_log.display()
             ),
-            FirstReply::Timeout => {
+            FirstReply::Timeout { busy } => {
                 let _ = handle.kill();
                 bail!(
-                    "member daemon for {} did not become ready in time; see {}",
+                    "member daemon for {} did not become ready in time{}; see {}",
                     config_path.display(),
+                    busy_note(busy),
                     output_log.display()
                 )
             }
@@ -1144,7 +1148,8 @@ impl Supervisor {
                     .iter()
                     .any(|(path, result)| *path == member.config_path && result.is_ok());
 
-            if counted_ok && failure.code != "workspace_attach_failed" {
+            // A member with no token never attached, and its failure is already listed.
+            if counted_ok && !member.token.is_empty() {
                 ok = ok.saturating_sub(1);
                 failures.push(format!(
                     "{}: [{}] {}",
@@ -1294,7 +1299,7 @@ pub(crate) async fn run_supervisor(
 ) -> Result<()> {
     // Held for the supervisor's life, as a daemon holds its own. A live supervisor holds it however
     // slowly it answers.
-    let lock = match DaemonLock::acquire(socket_path) {
+    let lock = match lock_socket(socket_path).await {
         Ok(lock) => lock,
         Err(e @ DaemonError::AlreadyRunning { .. }) => {
             return Err(e).context("workspace supervisor already running")

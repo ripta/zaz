@@ -22,7 +22,7 @@ const REFUSAL_LINGER: Duration = Duration::from_secs(1);
 ///
 /// 1. If `.zaz/` directory exists in the config's parent directory, uses `.zaz/daemon.sock`
 /// 2. Otherwise, uses `~/.local/state/zaz/<hash>.sock` where hash is based on config path
-/// 3. With no absolute `HOME`, uses `/tmp/zaz-<user>/<hash>.sock`. Whoever binds or connects
+/// 3. With no absolute `HOME`, uses `/tmp/zaz-<uid>/<hash>.sock`. Whoever binds or connects
 ///    there first checks that directory with [`secure_fallback`](crate::secure_fallback).
 pub fn socket_path_for_config(config_path: &Path) -> PathBuf {
     // Canonicalize the config path for consistent hashing
@@ -169,34 +169,6 @@ pub fn resolve_workspace_socket(
     })?;
 
     Ok(root.join(".zaz").join("daemon.sock"))
-}
-
-/// Default socket path (legacy, for when no config is known).
-///
-/// Uses `$XDG_RUNTIME_DIR/zaz.sock` if available (preferred).
-/// Falls back to `~/.local/state/zaz/zaz.sock` for user-specific access.
-/// As a last resort, uses `/tmp/zaz-<username>.sock`.
-#[cfg_attr(not(test), allow(dead_code))]
-fn default_socket_path() -> PathBuf {
-    // Prefer XDG_RUNTIME_DIR (e.g., /run/user/1000/) - already user-private
-    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
-        if runtime_dir.is_absolute() {
-            return runtime_dir.join("zaz.sock");
-        }
-    }
-
-    // Fall back to user's state directory (user-private via home directory permissions)
-    let state_dir = crate::state_dir::socket_dir();
-    if !crate::state_dir::is_fallback(&state_dir) {
-        if !state_dir.exists() && std::fs::create_dir_all(&state_dir).is_ok() {
-            let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
-        }
-        return state_dir.join("zaz.sock");
-    }
-
-    // Last resort: /tmp with username to avoid conflicts (less secure)
-    let user = std::env::var("USER").unwrap_or_else(|_| "unknown".to_string());
-    PathBuf::from(format!("/tmp/zaz-{}.sock", user))
 }
 
 /// Unix socket server for the daemon API.
@@ -404,22 +376,28 @@ pub struct Client {
 
 impl Client {
     /// Connect to the daemon at the given socket path.
+    ///
+    /// The server must run as this process's effective user. One that does not, and a connect the
+    /// system denies, are a [`DaemonError::SocketRefused`].
     pub async fn connect(path: impl AsRef<Path>) -> Result<Self, DaemonError> {
-        // A socket in the shared fallback is trusted only when the directory is this user's.
-        let unreached = |source| DaemonError::Connect {
-            socket: path.as_ref().to_path_buf(),
-            source,
-        };
+        Self::connect_as(path.as_ref(), nix::unistd::geteuid().as_raw()).await
+    }
 
-        crate::state_dir::secure_fallback(path.as_ref(), false).map_err(|e| match e {
+    async fn connect_as(path: &Path, own_uid: u32) -> Result<Self, DaemonError> {
+        // A socket in the shared fallback is trusted only when the directory is this user's.
+        crate::state_dir::secure_fallback(path, false).map_err(|e| match e {
             // A missing fallback is a socket that cannot be reached, as any missing directory is.
-            DaemonError::Directory { source, .. } => unreached(source),
+            DaemonError::Directory { source, .. } => DaemonError::Connect {
+                socket: path.to_path_buf(),
+                source,
+            },
             other => other,
         })?;
 
-        let stream = UnixStream::connect(path.as_ref())
+        let stream = UnixStream::connect(path)
             .await
-            .map_err(unreached)?;
+            .map_err(|source| crate::peer::connect_error(path, source, own_uid))?;
+        crate::peer::check_server(&stream, path, own_uid)?;
         let (reader, writer) = stream.into_split();
         Ok(Self {
             reader: BufReader::new(reader),
@@ -455,6 +433,28 @@ mod tests {
     use super::*;
     use crate::ApiRequest;
     use tempfile::TempDir;
+
+    /// Catches a client that trusts whoever answers. The listener is this user's, so a client
+    /// with another uid sees another user's server.
+    #[tokio::test]
+    async fn a_server_of_another_user_is_refused_and_named() {
+        let temp = TempDir::new().unwrap();
+        let socket = temp.path().join("x.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let own = nix::unistd::geteuid().as_raw();
+        let client = own.wrapping_add(1);
+
+        let Err(error) = Client::connect_as(&socket, client).await else {
+            panic!("the server runs as another user");
+        };
+
+        assert!(error.is_peer_refusal(), "{error:?}");
+        let expected = format!(
+            "{} is served by uid {own}, and this command runs as uid {client}",
+            socket.display()
+        );
+        assert!(error.to_string().starts_with(&expected), "{error}");
+    }
 
     /// Catches a client failure worded as the daemon's own failure to bind.
     #[tokio::test]
@@ -640,17 +640,6 @@ mod tests {
         assert!(shutdown_rx.try_recv().is_err());
 
         server_handle.abort();
-    }
-
-    #[tokio::test]
-    async fn test_default_socket_path() {
-        let path = default_socket_path();
-        // Should return a valid path ending in zaz.sock or zaz-<pid>.sock
-        let filename = path.file_name().unwrap().to_str().unwrap();
-        assert!(
-            filename.starts_with("zaz"),
-            "socket filename should start with 'zaz'"
-        );
     }
 
     #[test]
