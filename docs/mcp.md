@@ -36,7 +36,7 @@ written to stderr or to `--log-file`. Never redirect stdout when invoking
 | `zaz_env` | `project?`, `group?` | Environment variable names the running config loaded, and the source of each. Never values. |
 | `zaz_config` | (none) | Parsed config: settings, variables, groups, tasks, services. |
 | `zaz_restart_group` | `name` | Restart one group. An idle `on_change_only` task does not run. |
-| `zaz_restart_process` | `group`, `process` | Restart a single task or service. |
+| `zaz_restart_process` | `group`, `process` | Restart a single task or service. A service whose group has not started its services is an error that says why. |
 | `zaz_restart_all` | (none) | Restart every group, respecting `depends_on`. |
 | `zaz_reload_config` | (none) | Re-read `zaz.toml`/`zaz.json` from disk and apply diffs. |
 

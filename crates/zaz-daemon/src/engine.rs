@@ -5042,6 +5042,10 @@ impl Engine {
             .enumerate()
             .find(|(_, d)| d.name() == process_name)
         {
+            if let Some(reason) = self.services_not_started(group_name, service_idx) {
+                return Err(DaemonError::ServicesNotStarted { reason });
+            }
+
             tracing::info!(
                 group = group_name,
                 service = process_name,
@@ -6241,6 +6245,70 @@ mod tests {
                 "failed to restart 'nope' in group 'web': process 'nope' not found in group 'web'"
             ),
             other => panic!("expected Error, got {:?}", other),
+        }
+    }
+
+    /// Catches a restart that reports success for a service it did not start, one that starts a
+    /// service ahead of its dependency, and a refusal that does not say what is in the way.
+    #[tokio::test]
+    async fn restarting_a_service_its_group_has_not_started_says_why_and_starts_nothing() {
+        let behind = |command: &str| {
+            let mut group = test_service_group("b", "sleep 30");
+            group.depends_on = vec!["a".to_string()];
+            vec![test_group_with_command("a", &["t"], command), group]
+        };
+        let own_task = |command: &str| {
+            let mut group = test_service_group("b", "sleep 30");
+            group.tasks = vec![TaskCommand::new("build", command)];
+            vec![group]
+        };
+
+        for (groups, settled, reason) in [
+            (
+                behind("sleep 30"),
+                GroupStatus::Waiting,
+                "it is waiting for group 'a'",
+            ),
+            (
+                behind("false"),
+                GroupStatus::Skipped,
+                "it was skipped because group 'a' failed or was skipped",
+            ),
+            (
+                own_task("sleep 30"),
+                GroupStatus::Running,
+                "its tasks have not finished",
+            ),
+            (
+                own_task("false"),
+                GroupStatus::Failed,
+                "one of its tasks failed",
+            ),
+        ] {
+            let mut engine = create_test_engine(groups);
+            engine.restart_all().await.unwrap();
+            assert_eq!(pump_until_group(&mut engine, "b", settled).await, settled);
+
+            let request = ApiRequest::RestartProcess {
+                group: "b".to_string(),
+                process: "service".to_string(),
+                project: None,
+            };
+            let ApiResponse::Error { message } = engine.handle_request(request).await else {
+                panic!("{settled:?}: the restart was accepted");
+            };
+
+            assert_eq!(
+                message,
+                format!(
+                    "failed to restart 'service' in group 'b': the group has not started its \
+                     services: {reason}. To start it anyway, restart the whole group, as \
+                     `zaz restart-group` does"
+                )
+            );
+            assert_eq!(group_status(&engine, "b"), settled);
+            assert!(!engine.groups["b"].services[0].is_running(), "{settled:?}");
+            engine.shutdown().await.unwrap();
         }
     }
 

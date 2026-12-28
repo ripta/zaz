@@ -41,7 +41,7 @@ pub use env_command::{EnvCommandError, EnvCommandErrorKind};
 pub use env_report::{
     EnvLevel, EnvReport, EnvSourceKind, EnvSourceReport, EnvStart, GroupEnvReport, ProcessEnvReport,
 };
-pub use error::{DaemonError, LogStorageError, RecordsError};
+pub use error::{DaemonError, LogStorageError, NotStarted, RecordsError};
 pub use host::{DaemonHost, RunOutcome};
 pub use json_line::JsonLine;
 pub use log_layer::DaemonLogLayer;

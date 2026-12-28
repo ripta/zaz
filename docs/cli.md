@@ -294,7 +294,7 @@ Mapping to subcommands:
 | `show-env` | report printed | operational error | not running |
 | `restart` | a new daemon is running | config check, stop, or start failed, or a workspace member failed | — |
 | `restart-group` | restart succeeded | no daemon, unknown group or project, `--project` outside a workspace, or API error | — |
-| `restart-process` | restart succeeded | no daemon, unknown project, group, or process, `--project` outside a workspace, or API error | — |
+| `restart-process` | restart succeeded | no daemon, unknown project, group, or process, a group that has not started its services, `--project` outside a workspace, or API error | — |
 | `reload` | reload succeeded | no daemon, or API error | — |
 | `start` | running with its config loaded (already or just started) | start or config load failed, the daemon stopped answering while loading, or a workspace member failed | — |
 | `stop` | stopped (already or just stopped) | stop failed | — |
@@ -1029,9 +1029,16 @@ restarts the groups behind its group through
 Against a workspace supervisor, name the group as `<project>/<group>` or with
 `--project`. See [Workspace projects](#workspace-projects).
 
+A service whose group has not started its services yet is refused, and nothing
+restarts. That is a group that waits for its [`depends_on`
+groups](configuration.md#dependency-order), was skipped because one of them
+failed, or whose own tasks have not passed. The error says which. To start the
+services anyway, run [`zaz restart-group`](#zaz-restart-group) on the group.
+
 Exits `1` when no daemon is running on the resolved socket, when the project,
-group, or process does not exist, when `--project` is given outside a
-workspace, or when the daemon API returns an error.
+group, or process does not exist, when the group has not started its services,
+when `--project` is given outside a workspace, or when the daemon API returns an
+error.
 
 <!-- BEGIN: zaz restart-process -->
 Alias: `rp`
