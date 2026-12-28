@@ -12,32 +12,33 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::signal::unix::{signal, Signal as UnixSignal, SignalKind};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-/// How long a finished command's output readers get to reach EOF before the run gives up on
-/// them and returns what it has.
+/// How long a finished command's output readers get to reach EOF before they are told to take what
+/// is left in the pipes and stop.
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(250);
+
+/// How long a reader waits for more once it has been told to stop at what is left in its pipe.
+const LAST_READ_WAIT: Duration = Duration::from_millis(20);
+
+/// How many lines of output wait for whoever takes them. A command that prints faster than that
+/// blocks on its full pipe, as a service does.
+const OUTPUT_QUEUE_LINES: usize = 1024;
 
 /// How often a run whose leader has exited looks for a stop of its registry.
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-/// How much of the output of a process that outlived its run is thrown away at a time. A pipe holds
-/// no more than this on the systems zaz runs on.
-const DISCARD_CHUNK: usize = 64 * 1024;
+/// The most a pipe holds on the systems zaz runs on.
+const PIPE_CAPACITY: usize = 64 * 1024;
 
-/// How long to wait between two chunks. It bounds what a process that prints without pause costs.
+/// How long to wait between two reads of the output of a process that outlived its run. It bounds
+/// what a process that prints without pause costs.
 const DISCARD_PAUSE: Duration = Duration::from_millis(10);
 
-/// Output from a command execution.
+/// How a command ended.
 #[derive(Debug, Clone)]
-pub struct CommandOutput {
-    /// Standard output lines.
-    pub stdout: Vec<String>,
-
-    /// Standard error lines.
-    pub stderr: Vec<String>,
-
+pub struct CommandEnd {
     /// Exit code (if process exited normally).
     pub exit_code: Option<i32>,
 
@@ -50,6 +51,28 @@ pub struct CommandOutput {
 
     /// What the command used. Absent when it was not measured, which is not zero.
     pub usage: Option<Usage>,
+}
+
+/// Everything a command printed, and how it ended.
+///
+/// The output is held in memory in full, so this is for commands known to print little.
+#[derive(Debug, Clone)]
+pub struct CommandOutput {
+    /// Standard output lines.
+    pub stdout: Vec<String>,
+
+    /// Standard error lines.
+    pub stderr: Vec<String>,
+
+    /// How the command ended.
+    pub end: CommandEnd,
+}
+
+/// The bounded queue a run streams its output through.
+///
+/// The receiver has to be read until the run ends, or be dropped. A run waits on a full queue.
+pub fn output_channel() -> (mpsc::Sender<OutputLine>, mpsc::Receiver<OutputLine>) {
+    mpsc::channel(OUTPUT_QUEUE_LINES)
 }
 
 /// Names a signal number for a message, such as `9 (SIGKILL)`. A number nix does not know stays
@@ -191,39 +214,19 @@ impl Executor {
     ///
     /// Note: This always runs without PTY since we need to capture stdout/stderr separately.
     pub async fn run(&self, command: &str) -> Result<CommandOutput, ProcessError> {
-        self.run_with_callback(command, |_| {}).await
+        self.spawn_streaming(command)?.collect().await
     }
 
-    /// Run a command, streaming output through an unbounded channel as it arrives.
-    ///
-    /// Lines are sent to the channel immediately as they're produced, allowing
-    /// real-time output display. Uses unbounded channel to avoid dropping lines
-    /// when callback can't be async. The final CommandOutput is still returned
-    /// for exit code checking.
+    /// Run a command, streaming its output through `output_tx` as it arrives.
     pub async fn run_streaming(
         &self,
         command: &str,
-        output_tx: mpsc::UnboundedSender<OutputLine>,
-    ) -> Result<CommandOutput, ProcessError> {
+        output_tx: mpsc::Sender<OutputLine>,
+    ) -> Result<CommandEnd, ProcessError> {
         tracing::debug!(command = %command, "run_streaming: starting");
         let result = self.spawn_streaming(command)?.stream(output_tx).await;
         tracing::debug!(command = %command, success = %result.is_ok(), "run_streaming: completed");
         result
-    }
-
-    /// Run a command to completion, streaming output to a callback.
-    ///
-    /// The callback is called for each line of stdout/stderr as it arrives.
-    /// Lines are also collected and returned in the final output.
-    pub async fn run_with_callback<F>(
-        &self,
-        command: &str,
-        on_output: F,
-    ) -> Result<CommandOutput, ProcessError>
-    where
-        F: Fn(OutputLine) + Send + 'static,
-    {
-        self.spawn_streaming(command)?.drive(on_output).await
     }
 
     /// Spawn a run-to-completion command without driving it.
@@ -276,38 +279,45 @@ impl StreamingRun {
     /// The run ends once the output closes or the registry has sent SIGKILL.
     ///
     /// A leader still alive [`KILL_GRACE`] after the SIGKILL is given up on. The run then ends with
-    /// [`CommandOutput::outlived_kill`] set, and [`crate::reap_abandoned`] reaps the leader if it
+    /// [`CommandEnd::outlived_kill`] set, and [`crate::reap_abandoned`] reaps the leader if it
     /// ever exits.
     pub fn tracked_in(mut self, registry: &GroupRegistry) -> Self {
         self.tracked = self.pgid.map(|pgid| registry.track(pgid));
         self
     }
 
-    /// Drive the command to completion, streaming output through an unbounded channel.
+    /// Drive the command to completion, and return all it printed.
+    pub async fn collect(self) -> Result<CommandOutput, ProcessError> {
+        let (output_tx, mut output_rx) = output_channel();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let collected = async {
+            while let Some(line) = output_rx.recv().await {
+                match line {
+                    OutputLine::Stdout(line) => stdout.push(line),
+                    OutputLine::Stderr(line) => stderr.push(line),
+                }
+            }
+        };
+        let (end, ()) = tokio::join!(self.stream(output_tx), collected);
+
+        Ok(CommandOutput {
+            stdout,
+            stderr,
+            end: end?,
+        })
+    }
+
+    /// Drive the command to completion, streaming its output through `output_tx`.
+    ///
+    /// The run keeps none of the output. It waits on a full queue, and so does the command once
+    /// its pipe is full too. The queue has to be read while this is awaited. After its receiver is
+    /// dropped, the output is still read, and goes nowhere.
     pub async fn stream(
         self,
-        output_tx: mpsc::UnboundedSender<OutputLine>,
-    ) -> Result<CommandOutput, ProcessError> {
-        self.drive(move |line| {
-            // Unbounded send never blocks and only fails if receiver dropped
-            let _ = output_tx.send(line);
-        })
-        .await
-    }
-
-    /// Drive the command to completion, discarding output as it arrives.
-    ///
-    /// The output still comes back collected in `CommandOutput`, so a caller that only wants
-    /// it after the fact does not have to wire up a channel it will never read.
-    pub async fn collect(self) -> Result<CommandOutput, ProcessError> {
-        self.drive(|_| {}).await
-    }
-
-    /// Drive the command to completion, streaming output to a callback.
-    async fn drive<F>(self, on_output: F) -> Result<CommandOutput, ProcessError>
-    where
-        F: Fn(OutputLine) + Send + 'static,
-    {
+        output_tx: mpsc::Sender<OutputLine>,
+    ) -> Result<CommandEnd, ProcessError> {
         let mut child = self.child;
         let pgid = self.pgid;
         let mut tracked = self.tracked;
@@ -317,35 +327,36 @@ impl StreamingRun {
             None => (None, None),
         };
 
-        // Use unbounded channels to prevent deadlock when child produces lots of output
-        let (stdout_tx, mut stdout_rx) = mpsc::unbounded_channel();
-        let (stderr_tx, mut stderr_rx) = mpsc::unbounded_channel();
+        // Dropping `closing` tells the readers that the run is over, however it ends. Each reader
+        // drops its `finished` once it has sent its last line.
+        let (closing, closing_rx) = watch::channel(false);
+        let (finished, mut readers) = mpsc::channel::<()>(1);
 
-        // Spawn tasks to read stdout/stderr
-        // Important: if not spawning a reader, drop the sender so recv() returns None
         if let Some(stdout) = stdout {
-            tokio::spawn(read_lines(stdout, stdout_tx));
-        } else {
-            drop(stdout_tx);
+            tokio::spawn(read_output(
+                stdout,
+                OutputLine::Stdout,
+                output_tx.clone(),
+                closing_rx.clone(),
+                finished.clone(),
+            ));
         }
 
         if let Some(stderr) = stderr {
-            tokio::spawn(read_lines(stderr, stderr_tx));
-        } else {
-            drop(stderr_tx);
+            tokio::spawn(read_output(
+                stderr,
+                OutputLine::Stderr,
+                output_tx.clone(),
+                closing_rx,
+                finished.clone(),
+            ));
         }
 
-        // Wrap callback in Arc for sharing
-        let on_output = std::sync::Arc::new(on_output);
-
-        // Collect output while streaming to callback
-        let mut stdout_lines = Vec::new();
-        let mut stderr_lines = Vec::new();
+        drop(output_tx);
+        drop(finished);
 
         let mut children = signal(SignalKind::child()).map_err(ProcessError::Spawn)?;
 
-        // Process output as it arrives
-        tracing::debug!("streaming run: entering select loop");
         {
             let exited = leader_exit(&child, &mut children);
             tokio::pin!(exited);
@@ -359,57 +370,29 @@ impl StreamingRun {
             };
             tokio::pin!(given_up);
 
-            let mut looked_at = Instant::now();
-
-            loop {
-                // A line that is always ready keeps the exit below from ever being polled. It is
-                // looked for here too, so something that prints without pause cannot hold the run
-                // open past its leader.
-                if looked_at.elapsed() >= STOP_POLL_INTERVAL {
-                    if child.has_exited() {
-                        break;
-                    }
-                    looked_at = Instant::now();
-                }
-
-                tokio::select! {
-                    biased;  // Prefer earlier branches to ensure we drain output before checking wait
-
-                    // Ahead of the output, which a leader that lives on may print without pause.
-                    _ = &mut given_up => break,
-
-                    Some(line) = stdout_rx.recv() => {
-                        on_output(OutputLine::Stdout(line.clone()));
-                        stdout_lines.push(line);
-                    }
-                    Some(line) = stderr_rx.recv() => {
-                        on_output(OutputLine::Stderr(line.clone()));
-                        stderr_lines.push(line);
-                    }
-                    _ = &mut exited => break,
-                }
+            tokio::select! {
+                _ = &mut given_up => {}
+                _ = &mut exited => {}
             }
         }
         let outlived_kill = !child.has_exited();
         tracing::debug!(outlived_kill, "streaming run: done waiting for the leader");
 
         // The child is gone, but its readers may still be working through what it left in the
-        // pipes. Each closes its sender at EOF, which is what ends this drain, so a command that
-        // exits the instant it prints still reports what it printed.
+        // pipes. A command that exits the instant it prints still reports what it printed.
         //
-        // The wait is bounded because a grandchild that inherited the pipe holds it open past the
-        // child's own exit. A command that backgrounds something must not hang the run that
-        // started it.
+        // The wait for EOF is bounded because a grandchild that inherited the pipe holds it open
+        // past the child's own exit. A command that backgrounds something must not hang the run
+        // that started it. A reader told to stop still takes what the child left in the pipe,
+        // however long the queue kept it waiting.
         //
         // A stop of the run's registry lifts the bound until the stop has sent SIGKILL. Whatever
         // holds the pipe may be a member of the group that ignored SIGTERM, and the run has to
         // keep the leader unreaped until that last signal is sent.
         let exited_at = Instant::now();
         let mut killed_at = None;
-        let mut stdout_open = true;
-        let mut stderr_open = true;
 
-        while stdout_open || stderr_open {
+        loop {
             let now = Instant::now();
 
             let give_up_at = match tracked.as_ref().and_then(GroupGuard::stop) {
@@ -420,41 +403,13 @@ impl StreamingRun {
 
             if give_up_at.is_some_and(|at| now >= at) {
                 tracing::debug!("streaming run: output drain timed out, pipe still held");
-
-                // What the readers have already taken off the pipes is kept. Something still
-                // printing adds to it without end, so only what is queued now is taken.
-                for _ in 0..stdout_rx.len() {
-                    if let Ok(line) = stdout_rx.try_recv() {
-                        on_output(OutputLine::Stdout(line.clone()));
-                        stdout_lines.push(line);
-                    }
-                }
-                for _ in 0..stderr_rx.len() {
-                    if let Ok(line) = stderr_rx.try_recv() {
-                        on_output(OutputLine::Stderr(line.clone()));
-                        stderr_lines.push(line);
-                    }
-                }
+                closing.send_replace(true);
+                readers.recv().await;
                 break;
             }
 
             tokio::select! {
-                biased;
-
-                line = stdout_rx.recv(), if stdout_open => match line {
-                    Some(line) => {
-                        on_output(OutputLine::Stdout(line.clone()));
-                        stdout_lines.push(line);
-                    }
-                    None => stdout_open = false,
-                },
-                line = stderr_rx.recv(), if stderr_open => match line {
-                    Some(line) => {
-                        on_output(OutputLine::Stderr(line.clone()));
-                        stderr_lines.push(line);
-                    }
-                    None => stderr_open = false,
-                },
+                _ = readers.recv() => break,
                 _ = tokio::time::sleep(STOP_POLL_INTERVAL) => {}
             }
         }
@@ -483,11 +438,7 @@ impl StreamingRun {
         let exit_code = status.and_then(|status| status.code());
 
         tracing::debug!(?exit_code, "streaming run: returning");
-        // Always return output, even on non-zero exit.
-        // Caller can check exit_code to determine success/failure.
-        Ok(CommandOutput {
-            stdout: stdout_lines,
-            stderr: stderr_lines,
+        Ok(CommandEnd {
             exit_code,
             signal: status
                 .and_then(|status| std::os::unix::process::ExitStatusExt::signal(&status)),
@@ -499,41 +450,96 @@ impl StreamingRun {
 
 /// Read one pipe of a command to its end, sending each line on until the run is over.
 ///
-/// The run is over once the receiver is gone. The end of the run is looked for during a line too,
-/// since a process left behind may never end the one it is printing.
+/// The end of the run is looked for during a line, and while the queue is full. A process left
+/// behind may never end the line it is printing.
+async fn read_output(
+    pipe: impl AsyncRead + Unpin,
+    kind: fn(String) -> OutputLine,
+    lines: mpsc::Sender<OutputLine>,
+    closing: watch::Receiver<bool>,
+    finished: mpsc::Sender<()>,
+) {
+    let mut reader = BufReader::new(pipe);
+    let mut run = closing.clone();
+    let run_over = async { while run.changed().await.is_ok() {} };
+
+    tokio::select! {
+        biased;
+
+        _ = run_over => {}
+        _ = forward_lines(&mut reader, kind, lines, closing) => {}
+    }
+
+    drop(finished);
+    discard(reader.into_inner()).await;
+}
+
+/// Send each line of a pipe on, until the pipe ends.
+///
+/// Once `closing` is set, only what the pipe can already hold is taken. Something the command left
+/// behind may hold the pipe open, and print to it without end.
 ///
 /// Bytes that are not UTF-8 are replaced, not treated as an error. A reader that stopped at them
 /// would close the pipe, and the command would die at its next write.
-async fn read_lines(pipe: impl AsyncRead + Unpin, lines: mpsc::UnboundedSender<String>) {
-    let mut reader = BufReader::new(pipe);
+async fn forward_lines<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    kind: fn(String) -> OutputLine,
+    lines: mpsc::Sender<OutputLine>,
+    mut closing: watch::Receiver<bool>,
+) {
     let mut line = Vec::new();
+    let mut left = None;
 
-    loop {
-        line.clear();
+    while left != Some(0) {
+        if left.is_none() && *closing.borrow() {
+            left = Some(reader.buffer().len() + PIPE_CAPACITY);
+        }
 
         let read = tokio::select! {
             biased;
 
-            _ = lines.closed() => break,
-            read = reader.read_until(b'\n', &mut line) => read,
+            read = reader.fill_buf() => read,
+            told = closing.changed(), if left.is_none() => match told {
+                Ok(()) => continue,
+                Err(_) => break,
+            },
+            _ = tokio::time::sleep(LAST_READ_WAIT), if left.is_some() => break,
         };
 
-        match read {
-            Ok(0) => return,
-            Ok(_) => {}
+        let held = match read {
+            Ok([]) => break,
+            Ok(held) => held,
             Err(e) => {
                 tracing::debug!(error = %e, "could not read a command's output");
-                return;
+                break;
             }
-        }
+        };
 
-        let text = line.strip_suffix(b"\n").unwrap_or(&line);
-        let text = text.strip_suffix(b"\r").unwrap_or(text);
-        let _ = lines.send(String::from_utf8_lossy(text).into_owned());
+        let held = &held[..held.len().min(left.unwrap_or(usize::MAX))];
+        let newline = held.iter().position(|byte| *byte == b'\n');
+        let taken = newline.map_or(held.len(), |at| at + 1);
+
+        line.extend_from_slice(&held[..taken]);
+        reader.consume(taken);
+        left = left.map(|left| left - taken);
+
+        if newline.is_some() {
+            let _ = lines.send(kind(line_text(&line))).await;
+            line.clear();
+        }
     }
 
-    drop(line);
-    discard(reader.into_inner()).await;
+    if !line.is_empty() {
+        let _ = lines.send(kind(line_text(&line))).await;
+    }
+}
+
+/// The text of a line without its line ending.
+fn line_text(line: &[u8]) -> String {
+    let text = line.strip_suffix(b"\n").unwrap_or(line);
+    let text = text.strip_suffix(b"\r").unwrap_or(text);
+
+    String::from_utf8_lossy(text).into_owned()
 }
 
 /// Read a pipe to its end and keep nothing.
@@ -541,7 +547,7 @@ async fn read_lines(pipe: impl AsyncRead + Unpin, lines: mpsc::UnboundedSender<S
 /// A process the run left behind may still hold the pipe. Closing it would kill that process at its
 /// next write, and leaving it unread would block the process once the pipe is full.
 async fn discard(mut pipe: impl AsyncRead + Unpin) {
-    let mut chunk = vec![0; DISCARD_CHUNK];
+    let mut chunk = vec![0; PIPE_CAPACITY];
 
     while let Ok(1..) = pipe.read(&mut chunk).await {
         tokio::time::sleep(DISCARD_PAUSE).await;
@@ -823,24 +829,28 @@ pub(super) mod tests {
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "ff61fe");
     }
 
-    /// Catches output already read off the pipes being dropped when the drain gives up, which a
-    /// reader slower than the command reaches with nothing still holding the pipes.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn lines_still_queued_when_the_drain_gives_up_are_kept() {
-        let run = Executor::new(None).spawn_streaming("seq 100").unwrap();
-        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let count = Arc::clone(&seen);
-
-        let output = run
-            .drive(move |_| {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-            .await
+    /// Catches a run that gives up on output its command printed because the queue was full past the
+    /// drain's grace. The process left behind keeps the pipe from ending, so only the grace ends
+    /// the run.
+    #[tokio::test]
+    async fn output_held_back_past_the_grace_is_kept_to_the_last_line() {
+        let run = Executor::new(Some("/bin/sh".to_string()))
+            .spawn_streaming("sleep 30 & seq 5000; printf end")
             .unwrap();
+        let _group = KillGroup(run.pgid().unwrap());
+        let (tx, mut rx) = output_channel();
+        let run = tokio::spawn(run.stream(tx));
 
-        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 100);
-        assert_eq!(output.stdout.len(), 100);
+        tokio::time::sleep(OUTPUT_DRAIN_GRACE * 3).await;
+        let mut seen = Vec::new();
+        while let Some(OutputLine::Stdout(line)) = rx.recv().await {
+            seen.push(line);
+        }
+
+        assert_eq!(run.await.unwrap().unwrap().exit_code, Some(0));
+        let mut expected: Vec<_> = (1..=5000).map(|n| n.to_string()).collect();
+        expected.push("end".to_string());
+        assert_eq!(seen, expected);
     }
 
     /// Catches a reader that stops at the first byte that is not UTF-8. The rest of the output is
@@ -852,7 +862,7 @@ pub(super) mod tests {
             .await
             .unwrap();
 
-        assert_eq!((output.exit_code, output.signal), (Some(0), None));
+        assert_eq!((output.end.exit_code, output.end.signal), (Some(0), None));
         let expected = ["a\u{fffd}b", "more", "", "end"];
         assert_eq!(output.stdout, expected);
         assert_eq!(output.stderr, expected);
@@ -876,14 +886,19 @@ pub(super) mod tests {
             .spawn_streaming("while :; do echo y; sleep 0.005; done & sleep 0.3")
             .unwrap();
         let _group = KillGroup(run.pgid().unwrap());
-        let slow = |_| std::thread::sleep(std::time::Duration::from_millis(10));
+        let (tx, mut rx) = output_channel();
+        tokio::spawn(async move {
+            while rx.recv().await.is_some() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
 
-        let output = tokio::time::timeout(std::time::Duration::from_secs(5), run.drive(slow))
+        let end = tokio::time::timeout(Duration::from_secs(5), run.stream(tx))
             .await
             .expect("the leader's exit was never seen")
             .unwrap();
 
-        assert_eq!(output.exit_code, Some(0));
+        assert_eq!(end.exit_code, Some(0));
     }
 
     /// The stop signals a decoy, so the leader outlives its SIGKILL as one stuck in the kernel does.
@@ -903,21 +918,22 @@ pub(super) mod tests {
             let registry = GroupRegistry::new();
             run.tracked = Some(registry.track(decoy.id().unwrap()));
             let stop = run.stopper().unwrap();
-            let (printed, mut first_line) = mpsc::unbounded_channel();
+            let (printed, mut lines) = output_channel();
             let run = tokio::spawn(run.stream(printed));
-            first_line.recv().await.unwrap();
+            let first = lines.recv().await.unwrap();
+            assert!(matches!(first, OutputLine::Stdout(line) if line == "hi"));
+            tokio::spawn(async move { while lines.recv().await.is_some() {} });
             stop.kill();
 
-            let output = tokio::time::timeout(Duration::from_secs(10), run)
+            let end = tokio::time::timeout(Duration::from_secs(10), run)
                 .await
                 .expect("the run never ended")
                 .unwrap()
                 .unwrap();
 
             assert!(SignalHandler::is_alive(leader as i32), "the leader died");
-            assert!(output.outlived_kill);
-            assert_eq!((output.exit_code, output.signal), (None, None));
-            assert_eq!(output.stdout[0], "hi");
+            assert!(end.outlived_kill);
+            assert_eq!((end.exit_code, end.signal), (None, None));
             assert!(registry.is_empty());
             reaped(&mut decoy).await;
         }
@@ -932,11 +948,15 @@ pub(super) mod tests {
         let pid = nix::unistd::Pid::from_raw(run.pgid().unwrap() as i32);
         nix::sys::wait::waitpid(pid, None).unwrap();
 
-        let output = run.collect().await.expect("a lost status is not an error");
+        let end = run
+            .collect()
+            .await
+            .expect("a lost status is not an error")
+            .end;
 
-        assert_eq!((output.exit_code, output.signal), (None, None));
-        assert!(!output.outlived_kill);
-        assert_eq!(output.usage, None);
+        assert_eq!((end.exit_code, end.signal), (None, None));
+        assert!(!end.outlived_kill);
+        assert_eq!(end.usage, None);
     }
 
     /// Catches a reaper that loses a status or a usage to another run's.
@@ -951,9 +971,9 @@ pub(super) mod tests {
             .collect();
 
         for run in runs {
-            let output = run.await.unwrap().unwrap();
-            assert_eq!(output.exit_code, Some(3));
-            assert!(output.usage.is_some());
+            let end = run.await.unwrap().unwrap().end;
+            assert_eq!(end.exit_code, Some(3));
+            assert!(end.usage.is_some());
         }
     }
 
@@ -966,8 +986,12 @@ pub(super) mod tests {
             .await
             .unwrap();
 
-        assert_eq!(output.exit_code, Some(0));
-        let peak = output.usage.expect("a reaped run has usage").peak_rss_bytes;
+        assert_eq!(output.end.exit_code, Some(0));
+        let peak = output
+            .end
+            .usage
+            .expect("a reaped run has usage")
+            .peak_rss_bytes;
         assert!((64 << 20..1 << 30).contains(&peak), "{peak}");
     }
 }

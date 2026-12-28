@@ -8,7 +8,7 @@ use std::time::Duration;
 use nix::errno::Errno;
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
-use zaz_process::{reap_abandoned, Executor, StreamingRun};
+use zaz_process::{output_channel, reap_abandoned, Executor, StreamingRun};
 
 fn spawn(executor: &Executor) -> (StreamingRun, Pid) {
     let run = executor.spawn_streaming("sleep 30").unwrap();
@@ -50,7 +50,7 @@ async fn a_dropped_run_is_reaped_by_zaz_and_by_nothing_else() {
     only_zaz_reaps(&executor, pid, "dropped before it was driven").await;
 
     let (run, pid) = spawn(&executor);
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = output_channel();
     let driver = tokio::spawn(run.stream(tx));
     tokio::time::sleep(Duration::from_millis(50)).await;
     driver.abort();

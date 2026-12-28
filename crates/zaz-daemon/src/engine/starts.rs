@@ -668,7 +668,7 @@ fn spawn_cleanup_driver(driver: CleanupDriver, log_tx: LogSender) {
             silence,
         } = driver;
 
-        let (output_tx, output_rx) = mpsc::unbounded_channel::<OutputLine>();
+        let (output_tx, output_rx) = zaz_process::output_channel();
         let streamed = run.stream(output_tx);
 
         drive_hook(

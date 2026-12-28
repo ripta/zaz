@@ -32,7 +32,7 @@ async fn no_command_on_pipes_forks_whether_the_shell_is_a_path_or_a_bare_name() 
 
         let before = FORKS.load(Ordering::SeqCst);
         let output = executor.run("true").await.unwrap();
-        assert_eq!(output.exit_code, Some(0));
+        assert_eq!(output.end.exit_code, Some(0));
         if FORKS.load(Ordering::SeqCst) != before {
             forked.push(format!("a task under {shell}"));
         }

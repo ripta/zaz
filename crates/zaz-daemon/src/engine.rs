@@ -27,9 +27,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Notify};
 use zaz_config::{Config, Group, LogFormat, LogStorageBackend, RestartHold, TaskCommand};
 use zaz_process::{
-    describe_signal, CancelHandle, CommandOutput, Executor, ExpiredDeadline, GroupRegistry,
-    HookOutputGuard, HookRun, KillAction, LiveSilence, OutputLine, OutputPipes, ProcessError,
-    ReadyPoll, Reservation, RunStop, Service, StopEscalation, KILL_GRACE, TERMINATE_GRACE,
+    describe_signal, output_channel, CancelHandle, CommandEnd, Executor, ExpiredDeadline,
+    GroupRegistry, HookOutputGuard, HookRun, KillAction, LiveSilence, OutputLine, OutputPipes,
+    ProcessError, ReadyPoll, Reservation, RunStop, Service, StopEscalation, KILL_GRACE,
+    TERMINATE_GRACE,
 };
 use zaz_vars::Context;
 use zaz_watch::{FileEvent, PatternSet, Watcher, WatcherConfig};
@@ -272,7 +273,7 @@ fn completion_event(
 
 /// The footer for a task that did not exit 0. A process killed by a signal has no exit code, so
 /// the signal is named instead of printing a made-up status.
-fn describe_task_failure(output: &CommandOutput) -> String {
+fn describe_task_failure(output: &CommandEnd) -> String {
     if output.outlived_kill {
         return "failed: process survived SIGKILL".to_string();
     }
@@ -397,7 +398,7 @@ async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> T
     }
 
     // Create channel for streaming output
-    let (output_tx, mut output_rx) = mpsc::unbounded_channel::<OutputLine>();
+    let (output_tx, mut output_rx) = output_channel();
 
     // Run command with streaming. The group is recorded from spawn to completion so an interrupt
     // can reach it. A task that reaches its spawn after a stop never starts. One whose stop lands
@@ -464,8 +465,8 @@ async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> T
             sleep.as_mut().reset(at);
         }
 
-        // A command that prints without pause uses up the task's poll budget on every poll, so
-        // whatever is polled after it never gets a turn. The command comes last for that reason.
+        // The command comes ahead of its output. Something it left behind can print without pause,
+        // and would hide the end of the run behind a line that is always ready.
         tokio::select! {
             biased;
 
@@ -474,11 +475,6 @@ async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> T
             Ok(()) = ctx.watch.restart.changed() => {}
 
             _ = &mut sleep, if wake.is_some() => {}
-
-            Some(line) = output_rx.recv() => {
-                let line = task_output_line(&ctx.task_name, &ctx.group_name, ctx.silence, line);
-                let _ = log_tx.send(line).await;
-            }
 
             result = &mut command_future => {
                 let duration = start.elapsed();
@@ -514,6 +510,11 @@ async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> T
                     let _ = log_tx.send(line).await;
                 }
                 break (result, duration, finished_at);
+            }
+
+            Some(line) = output_rx.recv() => {
+                let line = task_output_line(&ctx.task_name, &ctx.group_name, ctx.silence, line);
+                let _ = log_tx.send(line).await;
             }
         }
     };
@@ -618,7 +619,7 @@ async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> T
 
 /// What a run record says of a task's end. None for a run that was never attempted.
 fn observed_end(
-    result: &Result<Option<CommandOutput>, ProcessError>,
+    result: &Result<Option<CommandEnd>, ProcessError>,
     spawn_failed: bool,
 ) -> Option<RunEnd> {
     Some(match result {
@@ -1008,7 +1009,7 @@ fn spawn_hook_driver(
     let progress = hook.output_guard();
 
     tokio::spawn(async move {
-        let (output_tx, output_rx) = mpsc::unbounded_channel::<OutputLine>();
+        let (output_tx, output_rx) = output_channel();
         let run = hook.stream(output_tx);
 
         drive_hook(
@@ -1164,8 +1165,8 @@ async fn start_ready_probe(
 #[allow(clippy::too_many_arguments)]
 async fn drive_hook(
     kind: HookKind,
-    run: impl Future<Output = Result<CommandOutput, ProcessError>>,
-    mut output_rx: mpsc::UnboundedReceiver<OutputLine>,
+    run: impl Future<Output = Result<CommandEnd, ProcessError>>,
+    mut output_rx: mpsc::Receiver<OutputLine>,
     name: &str,
     group_name: &str,
     silence: &LiveSilence,
@@ -6159,9 +6160,7 @@ mod tests {
     /// A task killed by a signal reports the signal, never a made-up status such as -1.
     #[test]
     fn task_failure_footer_names_the_signal_for_a_missing_exit_code() {
-        let output = |exit_code, signal| CommandOutput {
-            stdout: Vec::new(),
-            stderr: Vec::new(),
+        let output = |exit_code, signal| CommandEnd {
             exit_code,
             signal,
             outlived_kill: false,
@@ -6185,9 +6184,7 @@ mod tests {
     /// Catches a process that is still alive reported, or recorded, as one whose end was lost.
     #[test]
     fn a_task_that_outlived_its_kill_is_not_reported_as_ended() {
-        let output = CommandOutput {
-            stdout: Vec::new(),
-            stderr: Vec::new(),
+        let output = CommandEnd {
             exit_code: None,
             signal: None,
             outlived_kill: true,
