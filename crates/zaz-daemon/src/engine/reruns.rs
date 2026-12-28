@@ -743,6 +743,60 @@ mod tests {
         }
     }
 
+    /// A restart of one task in a skipped group does not settle the group while another task is owed
+    /// a rerun, whether the restarted task passes or fails. The group settles on its next run, which
+    /// starts the owed rerun. Catches services started after a task that was cut short.
+    #[tokio::test]
+    async fn a_task_restart_never_settles_a_skipped_group_that_owes_another_rerun() {
+        for fails in [false, true] {
+            let probes = Probes::new();
+            let gate = probes.dir.path().join("gate");
+            touch(&gate);
+            let mut b = service_group("b", &["a"]);
+            b.tasks = vec![probes.task("cut"), probes.task("other")];
+            probes.touch("cut", "die");
+            probes.touch("other", "go");
+            let mut engine = started_engine(vec![gated_a(&gate), b]).await;
+            probes.started(&mut engine, "cut", 1).await;
+            drained(&mut engine, "b:other").await;
+
+            remove(&gate);
+            engine.restart_all().await.unwrap();
+            drained(&mut engine, "b:cut").await;
+            expire(&mut engine, "a").await;
+            assert_eq!(group_status(&engine, "b"), GroupStatus::Skipped);
+
+            if fails {
+                probes.touch("other", "fail");
+            }
+            engine.restart_process("b", "other").await.unwrap();
+            drained(&mut engine, "b:other").await;
+            tick(&mut engine, 5).await;
+
+            let ended = if fails {
+                ProcessStatus::Failed
+            } else {
+                ProcessStatus::Success
+            };
+            assert_eq!(task_state(&engine, "b", "other").status, ended);
+            assert_eq!(group_status(&engine, "b"), GroupStatus::Skipped);
+            assert!(pid(&engine, "b").is_none(), "fails={fails}");
+            assert_eq!(owed(&engine, "b"), ["cut"]);
+
+            if fails {
+                probes.remove("other", "fail");
+            }
+            probes.touch("cut", "go");
+            touch(&gate);
+            engine.restart_group("a").await.unwrap();
+            settle(&mut engine, &["a", "b"]).await;
+            assert_eq!(probes.runs("cut").len(), 2, "fails={fails}");
+            assert!(pid(&engine, "b").is_some(), "fails={fails}");
+
+            engine.shutdown().await.unwrap();
+        }
+    }
+
     /// A restart of a waiting group runs what it is owed, and leaves the change that waits.
     #[tokio::test]
     async fn a_restart_of_a_waiting_group_keeps_its_waiting_change() {

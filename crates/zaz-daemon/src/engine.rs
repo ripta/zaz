@@ -3540,9 +3540,6 @@ impl Engine {
                 self.notifier.send(event);
             }
 
-            // The rerun a restart owes settles the group, so this run does not.
-            let owes_rerun = self.owes_rerun(&completion.group_name, &completion.task_name);
-
             // Update task state and recalculate group status. The result lands on the task of
             // this name, never on the one at the index it had when it spawned. A reload that
             // rebuilt the group in between may have reordered, renamed, or dropped it.
@@ -3582,8 +3579,12 @@ impl Engine {
                 // running, and no rerun of that task is queued behind it. A group that is
                 // waiting, or held short of its first run, never settles on a result it did not
                 // earn, since that would start it past the gate its dependencies hold.
+                //
+                // The reruns a restart owes settle the group, so no run does before them. That
+                // holds for a run of any other task too, or services would start after a task that
+                // the restart cut short.
                 let settles = group.state.status != GroupStatus::Waiting
-                    && !owes_rerun
+                    && group.restart.reruns.is_empty()
                     && (!stale
                         || (group.state.status == GroupStatus::Running
                             && group.pending_ready.is_none()
