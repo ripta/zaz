@@ -32,7 +32,7 @@ its service is running.
 zaz check
 zaz                           # TUI shows both groups side by side
 zaz status                    # snapshot of every group, task, and service
-zaz reload                    # re-read this config without dropping services
+zaz reload                    # restart only the groups that changed
 ```
 
 ## See also

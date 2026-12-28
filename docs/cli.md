@@ -695,6 +695,8 @@ Idempotent-mutating: ensures a daemon is running for the resolved config and
 exits. If a daemon is already running on the resolved socket, exits `0`
 without doing anything. The newly started daemon writes
 `daemon-output.log`; see [Log files and rotation](#log-files-and-rotation).
+To run the daemon in the foreground, use
+[`zaz run-daemon`](#zaz-run-daemon).
 
 With two or more `--config` flags, `zaz start` launches a workspace supervisor
 instead, with one daemon per config. Of the other public subcommands, only
@@ -712,6 +714,11 @@ Idempotent-mutating: ensures no daemon is running for the resolved socket.
 Exits `0` whether the daemon was running and was stopped, or was already
 absent. Operational errors (socket I/O failure, API error during shutdown)
 still exit `1`.
+
+The daemon stops every service and task it started. A workspace supervisor does
+the same for the member daemons it spawned. A member daemon that was already
+running when the supervisor adopted it keeps running, with its services and
+tasks.
 
 `stop` returns once the daemon has stopped its services and released its
 socket, so a `zaz start` right after it finds the socket free. The wait is bounded by the stop budget the daemon
@@ -1016,10 +1023,15 @@ Alias: `rp`
 ### zaz reload
 
 Strict-mutating: tells a running daemon to reread its config file, validate
-it, and apply diffs. Reload preserves the daemon process and its socket;
-running daemons stay up if their definitions did not change. Reload runs
-the startup tasks of each group it adds or rebuilds. Use `zaz restart-group`
-to rerun those of the other groups.
+it, and apply diffs. Reload preserves the daemon process and its socket.
+
+A group keeps running when its definition, its environment, and the variables it
+names are unchanged. A changed group is rebuilt, so all of its services restart.
+A removed group's services stop. A change to any `[settings]` key rebuilds every
+group. A reload does not stop a task that is already running, even in a changed
+or removed group, unless a lowered `run_timeout` applies to it. Reload runs the
+startup tasks of each group it adds or rebuilds. Use `zaz restart-group` to rerun
+those of the other groups.
 
 Reload returns once the services it stopped are gone. A service that ignores
 its stop holds the reload until its `stop_timeout` force kills it. The reply

@@ -199,7 +199,7 @@ pub enum Commands {
     #[command(alias = "task")]
     RunTasks,
 
-    /// Run the daemon in the foreground
+    /// Run the daemon in the foreground until it stops (`zaz start` runs it in the background)
     #[command(alias = "daemon")]
     RunDaemon {
         /// Suppress process output logging
@@ -212,10 +212,10 @@ pub enum Commands {
         exit_when_stdin_closes: bool,
     },
 
-    /// Start the daemon in the background, wait for it to load its configuration, and exit
+    /// Start a background daemon and exit once its config loads (`zaz run-daemon` stays in the foreground)
     Start,
 
-    /// Run a workspace supervisor in the foreground (internal; launched by `start`)
+    /// Run a workspace supervisor in the foreground (internal; launched by `start` and `restart`)
     #[command(hide = true)]
     Supervisor {
         /// Suppress process output logging
@@ -269,7 +269,7 @@ pub enum Commands {
         project: Option<String>,
     },
 
-    /// Restart one task or service in a group
+    /// Restart one task or service. A task also restarts its group's services. Dependent groups follow.
     #[command(visible_alias = "rp")]
     RestartProcess {
         /// Group the process is in
@@ -284,10 +284,10 @@ pub enum Commands {
         project: Option<String>,
     },
 
-    /// Stop the running daemon
+    /// Stop the running daemon and every service and task it started
     Stop,
 
-    /// Reload configuration (requires running daemon)
+    /// Reread the config, restart the groups it changes, and leave the rest running
     Reload,
 
     /// Validate configuration file without starting daemon
@@ -301,7 +301,7 @@ pub enum Commands {
         json: bool,
     },
 
-    /// Show default ignore patterns
+    /// List the built-in ignore patterns, not the project's own
     #[command(alias = "ignores")]
     ListDefaultIgnores,
 
@@ -543,5 +543,68 @@ mod tests {
             cli.command,
             Some(Commands::Check { file: None, .. })
         ));
+    }
+
+    fn about(command: &clap::Command) -> String {
+        command
+            .get_about()
+            .unwrap_or_else(|| panic!("{} has no help", command.get_name()))
+            .to_string()
+    }
+
+    /// Catches a help text that drops an effect of its command, such as `stop` no longer saying
+    /// that services stop. The terms prove only that a fact is mentioned, not that the sentence
+    /// around them is right.
+    #[test]
+    fn command_help_states_what_the_command_does() {
+        let command = Cli::command();
+        for (name, terms) in [
+            ("stop", &["service", "task"][..]),
+            ("reload", &["reread", "restart", "rest running"]),
+            ("run-daemon", &["foreground", "zaz start"]),
+            ("start", &["background", "zaz run-daemon"]),
+            ("list-default-ignores", &["built-in", "not the project's"]),
+            ("restart-process", &["group's services", "dependent groups"]),
+            ("supervisor", &["`start`", "`restart`"]),
+        ] {
+            let sub = command
+                .find_subcommand(name)
+                .unwrap_or_else(|| panic!("no command {name}"));
+            let help = about(sub).to_lowercase();
+
+            for term in terms {
+                assert!(help.contains(term), "{name}: {term:?} is not in {help:?}");
+            }
+        }
+    }
+
+    /// Catches a help text that sends the user to a renamed or hidden command.
+    #[test]
+    fn command_help_names_only_visible_commands() {
+        let command = Cli::command();
+        for sub in command.get_subcommands() {
+            let help = about(sub);
+            for named in help.split("`zaz ").skip(1) {
+                let named = named.split(['`', ' ']).next().unwrap_or_default();
+                let visible = command
+                    .get_subcommands()
+                    .any(|other| other.get_name() == named && !other.is_hide_set());
+
+                assert!(visible, "{}: {help:?} names {named:?}", sub.get_name());
+            }
+        }
+    }
+
+    /// Every help line is one short sentence. A second paragraph in a doc comment becomes
+    /// `long_about`, which `docs/cli.md` says is left unset.
+    #[test]
+    fn command_help_is_one_short_line() {
+        let command = Cli::command();
+        for sub in command.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+            let help = about(sub);
+
+            assert!(sub.get_long_about().is_none(), "{}", sub.get_name());
+            assert!(help.chars().count() <= 100, "{}: {help:?}", sub.get_name());
+        }
     }
 }
