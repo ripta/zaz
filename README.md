@@ -14,7 +14,24 @@ runs the tasks once without a daemon.
 
 ## Install
 
-From a clone of this repo:
+Download the latest release for macOS on Apple Silicon:
+
+```bash
+curl -fLo zaz https://github.com/space-armada/zaz/releases/latest/download/zaz-aarch64-apple-darwin
+chmod +x zaz
+```
+
+Or for Linux on x86-64:
+
+```bash
+curl -fLo zaz https://github.com/space-armada/zaz/releases/latest/download/zaz-x86_64-unknown-linux-gnu
+chmod +x zaz
+```
+
+Then move `zaz` to a directory on your `PATH`. On a Linux with glibc older than 2.39, such as Debian
+12, each command prints a `GLIBC_2.39` warning. zaz still works there.
+
+For any other platform, build from a clone of this repo:
 
 ```bash
 cargo install --locked --path .   # or: make install
