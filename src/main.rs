@@ -102,7 +102,7 @@ fn init_tracing(
     // there carry the pid and no color codes.
     let console_is_terminal = std::io::stdout().is_terminal();
     let console_color =
-        console_is_terminal && std::env::var_os("NO_COLOR").map_or(true, |v| v.is_empty());
+        console_is_terminal && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
     let console_format = || {
         let pretty = WithPid::when(
             !console_is_terminal,

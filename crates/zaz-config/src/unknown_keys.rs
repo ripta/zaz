@@ -9,7 +9,7 @@ use crate::schema::{Config, Group, ServiceCommand, Settings, TaskCommand};
 use crate::toml_spanned::key_span;
 use crate::validate::suggest_similar;
 use serde::de::{self, DeserializeOwned, Deserializer, Visitor};
-use toml_edit::ImDocument;
+use toml_edit::Document;
 
 /// One step in the path to an ignored key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,7 +56,7 @@ pub(crate) fn collect_json(contents: &str) -> Result<Collected, ConfigError> {
 /// Locations come from `doc` when it is available. JSON configs pass `None`.
 pub(crate) fn unknown_key_errors(
     ignored: &[Vec<PathSeg>],
-    doc: Option<&ImDocument<&str>>,
+    doc: Option<&Document<&str>>,
     source: &str,
 ) -> ValidationErrors {
     let mut errors = ValidationErrors::new();

@@ -116,7 +116,7 @@ impl Item<'_> {
     }
 
     fn matches(&self, filter: Option<&Regex>) -> bool {
-        filter.map_or(true, |re| re.is_match(&self.log.content))
+        filter.is_none_or(|re| re.is_match(&self.log.content))
     }
 }
 

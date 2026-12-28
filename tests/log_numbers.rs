@@ -345,7 +345,7 @@ fn assert_silenced_lines_are_kept_marked_and_hidden_on_request(backend: &str) {
     assert!(beyond.lines.is_empty(), "{backend}");
     assert!(beyond.skipped == Some(0), "{backend}");
     assert!(
-        beyond.scanned_to.map_or(true, |n| n <= last),
+        beyond.scanned_to.is_none_or(|n| n <= last),
         "{backend}: scanned_to went past the store"
     );
 

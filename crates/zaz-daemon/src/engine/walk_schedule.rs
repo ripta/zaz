@@ -44,10 +44,7 @@ impl Walk {
 
     /// Whether `at` falls during the walk or in the gap after it.
     fn covers(&self, at: Instant) -> bool {
-        at >= self.started
-            && self
-                .ended
-                .map_or(true, |ended| at <= ended + self.gap(ended))
+        at >= self.started && self.ended.is_none_or(|ended| at <= ended + self.gap(ended))
     }
 }
 
@@ -65,7 +62,7 @@ impl WalkSchedule {
     /// Something was created, deleted, or renamed at `at`.
     pub(super) fn changed(&mut self, at: Instant) {
         // A walk that started later has already seen it.
-        if self.last.map_or(true, |walk| at >= walk.started) {
+        if self.last.is_none_or(|walk| at >= walk.started) {
             self.wanted = true;
         }
     }

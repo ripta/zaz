@@ -65,7 +65,7 @@ pub fn load<P: AsRef<Path>>(path: P) -> Result<Config, ConfigError> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("toml") => {
             let collected = unknown_keys::collect_toml(&contents)?;
-            let doc = toml_edit::ImDocument::parse(contents.as_str()).ok();
+            let doc = toml_edit::Document::parse(contents.as_str()).ok();
             let span_info = doc.as_ref().map(toml_spanned::SpanInfo::from_document);
 
             let mut errors =
@@ -146,7 +146,7 @@ pub fn parse_toml(contents: &str) -> Result<Config, ConfigError> {
         return Ok(collected.config);
     }
 
-    let doc = toml_edit::ImDocument::parse(contents).ok();
+    let doc = toml_edit::Document::parse(contents).ok();
     unknown_keys::unknown_key_errors(&collected.ignored, doc.as_ref(), contents).into_result()?;
 
     Ok(collected.config)

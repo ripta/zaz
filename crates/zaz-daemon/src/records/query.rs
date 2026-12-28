@@ -116,7 +116,7 @@ fn read(
 
     let mut older = records
         .iter()
-        .filter(|record| query.before.map_or(true, |before| record.id < before));
+        .filter(|record| query.before.is_none_or(|before| record.id < before));
     let shown: Vec<RunReport> = older.by_ref().take(query.limit).map(report).collect();
     let next_before = older.next().and(shown.last()).map(|record| record.id);
 

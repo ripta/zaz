@@ -1157,7 +1157,7 @@ impl EnvToolReport {
         let groups: Vec<EnvGroupReport> = report
             .groups
             .iter()
-            .filter(|candidate| group.map_or(true, |name| candidate.name == name))
+            .filter(|candidate| group.is_none_or(|name| candidate.name == name))
             .map(EnvGroupReport::from)
             .collect();
 

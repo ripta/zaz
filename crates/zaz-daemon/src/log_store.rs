@@ -2996,9 +2996,9 @@ mod tests {
             for process in [None, Some("p0"), Some("p3")] {
                 let in_range: Vec<&NumberedLine> = everything
                     .iter()
-                    .filter(|l| process.map_or(true, |p| p == l.line.process))
-                    .filter(|l| after.map_or(true, |a| l.number > a))
-                    .filter(|l| before.map_or(true, |b| l.number < b))
+                    .filter(|l| process.is_none_or(|p| p == l.line.process))
+                    .filter(|l| after.is_none_or(|a| l.number > a))
+                    .filter(|l| before.is_none_or(|b| l.number < b))
                     .collect();
                 let expected: Vec<u64> = if after.is_none() && before.is_some() {
                     let skip = in_range.len().saturating_sub(limit);
@@ -3016,7 +3016,7 @@ mod tests {
                 let first_below = expected.first().copied().unwrap_or(after.unwrap_or(0) + 1);
                 let rows_before = everything
                     .iter()
-                    .filter(|l| process.map_or(true, |p| p == l.line.process))
+                    .filter(|l| process.is_none_or(|p| p == l.line.process))
                     .filter(|l| l.number < first_below)
                     .count();
                 assert_eq!(
@@ -3030,7 +3030,7 @@ mod tests {
                 let newer: Vec<u64> = everything
                     .iter()
                     .map(|l| l.number)
-                    .filter(|n| after.map_or(true, |a| *n > a))
+                    .filter(|n| after.is_none_or(|a| *n > a))
                     .collect();
                 let reply = follow(&store, after, limit);
                 let skip = newer.len().saturating_sub(limit);
@@ -3232,7 +3232,7 @@ mod tests {
                         let low = after.unwrap_or(0);
                         let high = before.unwrap_or(u64::MAX);
                         let in_process =
-                            |l: &&NumberedLine| process.map_or(true, |p| l.line.process == p);
+                            |l: &&NumberedLine| process.is_none_or(|p| l.line.process == p);
                         let candidates: Vec<&NumberedLine> = everything
                             .iter()
                             .filter(kept)

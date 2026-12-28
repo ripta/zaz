@@ -57,7 +57,7 @@ pub(crate) fn render(report: &EnvReport, group: Option<&str>) -> Result<String> 
     let shown: Vec<&GroupEnvReport> = report
         .groups
         .iter()
-        .filter(|candidate| group.map_or(true, |name| candidate.name == name))
+        .filter(|candidate| group.is_none_or(|name| candidate.name == name))
         .collect();
 
     if let Some(name) = group {
