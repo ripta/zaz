@@ -13,7 +13,7 @@ use zaz_config::{load_user_config, ConfigError, TuiStylePreference, UserConfig};
 use zaz_daemon::{
     discover_config_upward, resolve_target, resolve_workspace_socket, ApiRequest, ApiResponse,
     Client, ConfigOrigin, DaemonError, DaemonHost, DaemonState, DaemonTarget, Engine,
-    EngineCommand, EpochMillis, LockHolder, RunRecord, Server,
+    EngineCommand, EpochMillis, LockHolder, Recorder, RunRecord, Server, WriterKind,
 };
 use zaz_mcp::McpError;
 use zaz_process::{CancelHandle, DaemonLauncher, LaunchHandle, KILL_GRACE, TERMINATE_GRACE};
@@ -1018,6 +1018,15 @@ async fn shutdown_or_interrupt(
     }
 }
 
+/// Write out the run records, giving up when a shutdown signal arrives. The exit code is that of
+/// the run, whatever becomes of its records.
+async fn flush_or_interrupt(recorder: &Recorder, signals: &mut ShutdownSignals) {
+    tokio::select! {
+        () = recorder.close() => {}
+        _ = signals.recv() => recorder.warn_cut_off(),
+    }
+}
+
 /// Run the task commands once and exit.
 ///
 /// Ctrl+C, SIGTERM, and SIGHUP are handled for the whole run. A tokio signal handler never
@@ -1052,18 +1061,25 @@ async fn run_tasks(config_path: &Path) -> Result<()> {
         }
     };
 
+    let recorder = Recorder::start(config_path, WriterKind::Task);
+    engine.set_recorder(recorder.clone());
     let task_groups = engine.task_groups();
 
     let outcome = tokio::select! {
         outcome = async {
             engine.startup().await?;
             Ok::<bool, DaemonError>(engine.wait_for_tasks().await)
-        } => Ok(outcome?),
+        } => Ok(outcome),
         signal = signals.recv() => Err(signal),
     };
 
     let success = match outcome {
-        Ok(success) => success,
+        Ok(Ok(success)) => success,
+        Ok(Err(e)) => {
+            flush_or_interrupt(&recorder, &mut signals).await;
+
+            return Err(e.into());
+        }
         Err(signal) => {
             tracing::info!(%signal, "received shutdown signal");
             engine.mark_interrupted();
@@ -1077,7 +1093,10 @@ async fn run_tasks(config_path: &Path) -> Result<()> {
                 let _ = tokio::time::timeout(KILL_GRACE, engine.wait_for_tasks()).await;
             }
 
-            let _ = shutdown_or_interrupt(&mut engine, &mut signals).await;
+            match shutdown_or_interrupt(&mut engine, &mut signals).await {
+                Ok(Some(_)) => recorder.warn_cut_off(),
+                _ => flush_or_interrupt(&recorder, &mut signals).await,
+            }
 
             return Err(Interrupted(signal).into());
         }
@@ -1085,11 +1104,15 @@ async fn run_tasks(config_path: &Path) -> Result<()> {
 
     // Shutdown still performs normal cleanup, even though task-only mode never starts daemons.
     // The signal handlers are still installed, so a second signal has to end the wait itself.
-    if let Some(signal) = shutdown_or_interrupt(&mut engine, &mut signals).await? {
+    let stopped = shutdown_or_interrupt(&mut engine, &mut signals).await;
+    if let Ok(Some(signal)) = stopped {
         task_groups.kill();
+        recorder.warn_cut_off();
 
         return Err(Interrupted(signal).into());
     }
+    flush_or_interrupt(&recorder, &mut signals).await;
+    stopped?;
 
     if !success {
         bail!("one or more tasks failed");
@@ -1191,6 +1214,7 @@ async fn run_daemon(
         ),
     }
 
+    host.record_runs(Recorder::start(config_path, WriterKind::Daemon));
     host.begin_first_load();
 
     tracing::info!("watching for file changes...");
@@ -1500,7 +1524,7 @@ async fn start_supervisor_command(
 
     let exe = resolve_autostart_executable()?;
     let args = build_supervisor_args(config_paths, socket_path, debug, daemon_log_file)?;
-    let mut launcher = DaemonLauncher::new(exe, daemon_output_log);
+    let mut launcher = daemon_launcher(exe, daemon_output_log);
     launcher.args(args);
     let mut handle = launcher.launch()?;
 
@@ -2091,6 +2115,34 @@ pub(crate) fn build_daemon_args(
     Ok(args)
 }
 
+fn daemon_launcher(exe: PathBuf, output_log: &Path) -> DaemonLauncher {
+    let mut launcher = DaemonLauncher::new(exe, output_log);
+    for (key, value) in launch_envs(output_log) {
+        launcher.env(key, value);
+    }
+
+    launcher
+}
+
+/// What a launched daemon gets over the environment it inherits.
+#[cfg(not(test))]
+fn launch_envs(_output_log: &Path) -> Vec<(&'static str, PathBuf)> {
+    Vec::new()
+}
+
+/// A daemon that a unit test launches takes its state and user config from beside its output log,
+/// which is in the test's own temporary directory. It would otherwise read and write those of
+/// whoever runs the suite.
+#[cfg(test)]
+fn launch_envs(output_log: &Path) -> Vec<(&'static str, PathBuf)> {
+    let dir = output_log.parent().unwrap_or(output_log);
+
+    vec![
+        ("XDG_STATE_HOME", dir.join("state")),
+        ("XDG_CONFIG_HOME", dir.join("config")),
+    ]
+}
+
 pub(crate) fn start_daemon_via_launcher(
     config_path: &Path,
     socket_path: &Path,
@@ -2100,7 +2152,7 @@ pub(crate) fn start_daemon_via_launcher(
 ) -> Result<LaunchHandle> {
     let exe = resolve_autostart_executable()?;
     let args = build_daemon_args(config_path, socket_path, debug, log_file)?;
-    let mut launcher = DaemonLauncher::new(exe, output_log);
+    let mut launcher = daemon_launcher(exe, output_log);
     launcher.args(args);
     Ok(launcher.launch()?)
 }
@@ -2120,7 +2172,7 @@ pub(crate) fn start_owned_daemon_via_launcher(
     let mut args = build_daemon_args(config_path, socket_path, debug, None)?;
     args.push(OsString::from("--exit-when-stdin-closes"));
 
-    let mut launcher = DaemonLauncher::new(exe, output_log);
+    let mut launcher = daemon_launcher(exe, output_log);
     launcher.lifeline().args(args);
     Ok(launcher.launch()?)
 }
@@ -2934,9 +2986,7 @@ command = "true"
         }
         assert!(is_daemon_responsive(&socket_path, Duration::from_secs(1)).await);
 
-        let mut client = Client::connect(&socket_path).await.unwrap();
-        let response = client.request(&ApiRequest::Shutdown).await.unwrap();
-        assert!(matches!(response, ApiResponse::Ok { .. }));
+        shut_down(&socket_path).await;
     }
 
     #[tokio::test]
@@ -2990,6 +3040,42 @@ command = "true"
         assert!(matches!(outcome, StartupOutcome::Lost), "{outcome:?}");
     }
 
+    /// Catches a launched daemon that reads the user config of whoever runs the suite, where
+    /// `enabled = false` would fail the test of its record store.
+    #[tokio::test]
+    async fn a_launched_daemon_reads_the_user_config_of_the_test() {
+        let temp = TempDir::new().unwrap();
+        let config_path = temp.path().join("zaz.toml");
+        let socket_path = temp.path().join("daemon.sock");
+        let output_log = temp.path().join("daemon-output.log");
+        std::fs::write(&config_path, "").unwrap();
+        std::fs::create_dir_all(temp.path().join("config/zaz")).unwrap();
+        std::fs::write(temp.path().join("config/zaz/config.toml"), "[records\n").unwrap();
+
+        start_daemon_command(&config_path, &socket_path, false, None, &output_log)
+            .await
+            .unwrap();
+        shut_down(&socket_path).await;
+
+        let log = std::fs::read_to_string(&output_log).unwrap();
+        assert!(log.contains("whether run records are enabled"), "{log}");
+    }
+
+    /// Stop the daemon at `socket_path`, and wait for it to exit as `zaz stop` does, so that it
+    /// writes nothing into a temporary directory that is being removed.
+    async fn shut_down(socket_path: &Path) {
+        let holder = LockHolder::read(socket_path).expect("a daemon holds the socket");
+        let mut client = Client::connect(socket_path).await.unwrap();
+        let response = client.request(&ApiRequest::Shutdown).await.unwrap();
+        let ApiResponse::Ok { stop_budget_ms, .. } = response else {
+            panic!("{response:?}");
+        };
+        let budget = Duration::from_millis(stop_budget_ms.unwrap_or(0));
+        wait_for_holder_exit(socket_path, holder, budget)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn start_daemon_command_launches_responsive_daemon() {
         let temp = TempDir::new().unwrap();
@@ -3020,9 +3106,22 @@ command = "true"
 
         assert!(is_daemon_responsive(&socket_path, Duration::from_secs(1)).await);
 
-        let mut client = Client::connect(&socket_path).await.unwrap();
-        let response = client.request(&ApiRequest::Shutdown).await.unwrap();
-        assert!(matches!(response, ApiResponse::Ok { .. }));
+        // Catches a daemon that records into the state directory of whoever runs the suite.
+        let store = zaz_daemon::store_path(
+            &temp.path().join("state"),
+            &config_path.canonicalize().unwrap(),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !store.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no store at {}",
+                store.display()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        shut_down(&socket_path).await;
     }
 
     #[tokio::test]
@@ -3132,8 +3231,7 @@ command = "true"
         assert_eq!(state.status, DaemonStatus::Running);
         assert!(state.groups.contains_key("fixed"));
 
-        let response = client.request(&ApiRequest::Shutdown).await.unwrap();
-        assert!(matches!(response, ApiResponse::Ok { .. }));
+        shut_down(&socket_path).await;
     }
 
     #[test]

@@ -80,7 +80,6 @@ tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Unix socket / async utilities
-tokio-util = { version = "0.7", features = ["codec"] }
 
 # Desktop notifications
 notify-rust = "4"
@@ -142,4 +141,5 @@ zaz-watch.workspace = true
 
 [dev-dependencies]
 portable-pty.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true

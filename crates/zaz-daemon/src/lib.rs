@@ -19,10 +19,12 @@ mod log_storage_sqlite;
 mod log_store;
 pub mod notify;
 mod peer;
+mod records;
 mod run_record;
 mod server;
 mod silenced_runs;
 mod sources;
+mod sqlite;
 mod state;
 mod state_dir;
 mod target;
@@ -38,11 +40,15 @@ pub use env_command::{EnvCommandError, EnvCommandErrorKind};
 pub use env_report::{
     EnvLevel, EnvReport, EnvSourceKind, EnvSourceReport, EnvStart, GroupEnvReport, ProcessEnvReport,
 };
-pub use error::{DaemonError, LogStorageError};
+pub use error::{DaemonError, LogStorageError, RecordsError};
 pub use host::{DaemonHost, RunOutcome};
 pub use log_layer::DaemonLogLayer;
 pub use log_storage::{LogQuery, LogQueryResult, LogStorage, LogStorageStats};
 pub use peer::SocketReason;
+pub use records::{
+    read_records, store_path, Record, RecordKind, Recorder, RunEnd, SpawnedKind, SpawnedProcess,
+    Stopper, StoredRecord, TriggerKind, WriterKind, FLUSH_BOUND,
+};
 pub use run_record::{RunRecord, SpawnedGroup};
 pub use server::{
     discover_config_upward, discover_workspace_root_upward, resolve_target,

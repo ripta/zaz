@@ -22,6 +22,7 @@ pub struct DaemonLauncher {
     args: Vec<OsString>,
     output_log: PathBuf,
     lifeline: bool,
+    envs: Vec<(OsString, OsString)>,
 }
 
 impl DaemonLauncher {
@@ -32,6 +33,7 @@ impl DaemonLauncher {
             args: Vec::new(),
             output_log: output_log.into(),
             lifeline: false,
+            envs: Vec::new(),
         }
     }
 
@@ -59,6 +61,12 @@ impl DaemonLauncher {
         self
     }
 
+    /// Set a variable in the daemon's environment, over the one it would inherit.
+    pub fn env(&mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> &mut Self {
+        self.envs.push((key.into(), value.into()));
+        self
+    }
+
     /// Spawn the daemon in a new session with output redirected to the log file.
     ///
     /// Returns a [`LaunchHandle`] that can check whether the child has already
@@ -83,6 +91,7 @@ impl DaemonLauncher {
         let mut command = Command::new(&self.exe);
         command
             .args(&self.args)
+            .envs(self.envs.iter().map(|(key, value)| (key, value)))
             .stdout(stdout_file)
             .stderr(log_file);
 

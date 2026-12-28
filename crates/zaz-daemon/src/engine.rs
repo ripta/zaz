@@ -8,6 +8,7 @@ use crate::env::{self, GroupEnv, ProcessRef};
 use crate::evaluate::{self, EvaluatedEnv, Prepared};
 use crate::log_storage::{LogQuery, LogQueryResult, NumberedRead};
 use crate::log_store::LogSender;
+use crate::records::{Record, RecordKind, Recorder, RunEnd, Stopper};
 use crate::run_record::SpawnLedger;
 use crate::sources::{self, SourceIndex};
 use crate::state::{
@@ -20,19 +21,21 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Notify};
 use zaz_config::{Config, Group, LogStorageBackend, RestartHold};
 use zaz_process::{
     describe_signal, CancelHandle, CommandOutput, Executor, ExpiredDeadline, GroupRegistry,
     HookOutputGuard, HookRun, KillAction, LiveSilence, OutputLine, OutputPipes, ProcessError,
-    ReadyPoll, Reservation, Service, StopEscalation, TaskRunner, KILL_GRACE, TERMINATE_GRACE,
+    ReadyPoll, Reservation, RunStop, Service, StopEscalation, TaskRunner, KILL_GRACE,
+    TERMINATE_GRACE,
 };
 use zaz_vars::Context;
 use zaz_watch::{FileEvent, PatternSet, Watcher, WatcherConfig};
 
 mod file_count;
+mod group_runs;
 mod holds;
 mod limits;
 mod reruns;
@@ -41,6 +44,7 @@ mod starts;
 mod walk_schedule;
 
 use file_count::{CountingRules, FileCount};
+use group_runs::{trigger_kind, GroupRun};
 use holds::Hold;
 use limits::{RunRecord, RunWatch, StopReason, WARN_AFTER};
 use restarts::{Failure, RestartState};
@@ -103,6 +107,14 @@ struct TaskExecutionContext {
     generation: u64,
     /// Command to execute.
     command: String,
+    /// The command as the config has it, which is what a run record carries.
+    written: String,
+    /// When the run started, as the task's state has it.
+    started_at: EpochMillis,
+    /// Where the record of the run goes.
+    recorder: Recorder,
+    /// Why the engine stopped the whole registry, once it has.
+    stop_cause: Arc<OnceLock<Stopper>>,
     /// Executor for running commands.
     executor: Executor,
     /// Log suppression level.
@@ -373,6 +385,7 @@ async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> T
         Ok(Some(run)) => run.stopper(),
         _ => None,
     };
+    let spawn_failed = spawned.is_err();
 
     let command_future = async {
         match spawned? {
@@ -385,7 +398,7 @@ async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> T
     let sleep = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(sleep);
 
-    let result = loop {
+    let (result, duration, finished_at) = loop {
         // Acted on before the wait, so a command that never stops printing cannot put it off.
         let mut wake = None;
         if let Some(run) = &stopper {
@@ -434,18 +447,36 @@ async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> T
             }
 
             result = &mut command_future => {
+                let duration = start.elapsed();
+                let finished_at = ctx.clock.now();
+
+                // Ahead of the output still to be forwarded, which a shutdown may not drain in
+                // time.
+                if let Some(end) = observed_end(&result, spawn_failed) {
+                    ctx.recorder.record(Record {
+                        kind: RecordKind::Task,
+                        group: ctx.group_name.clone(),
+                        name: ctx.task_name.clone(),
+                        command: Some(ctx.written.clone()),
+                        started: ctx.started_at,
+                        finished: finished_at,
+                        duration,
+                        end,
+                        stopper: stopper_of(&ctx.watch.marks, stopper.as_ref(), &ctx.stop_cause),
+                        trigger: None,
+                        spawned: Vec::new(),
+                    });
+                }
+
                 // Drain remaining output
                 while let Some(line) = output_rx.recv().await {
                     let line = task_output_line(&ctx.task_name, &ctx.group_name, ctx.silence, line);
                     let _ = log_tx.send(line).await;
                 }
-                break result;
+                break (result, duration, finished_at);
             }
         }
     };
-
-    let duration = start.elapsed();
-    let finished_at = ctx.clock.now();
 
     match result {
         Ok(None) => {
@@ -527,6 +558,49 @@ async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> T
             }
         }
     }
+}
+
+/// A task's command as the config has it, and as it runs.
+struct CommandText {
+    written: String,
+    expanded: String,
+}
+
+/// What a run record says of a task's end. None for a run that was never attempted.
+fn observed_end(
+    result: &Result<Option<CommandOutput>, ProcessError>,
+    spawn_failed: bool,
+) -> Option<RunEnd> {
+    Some(match result {
+        Ok(None) => return None,
+        Ok(Some(output)) => match (output.exit_code, output.signal) {
+            (Some(code), _) => RunEnd::Exited(code),
+            (None, Some(signal)) => RunEnd::Signaled(signal),
+            (None, None) => {
+                RunEnd::Unobserved("the process ended with no exit code or signal".to_string())
+            }
+        },
+        Err(e) if spawn_failed => RunEnd::NeverSpawned(e.to_string()),
+        Err(e) => RunEnd::Unobserved(e.to_string()),
+    })
+}
+
+/// Why zaz decided to stop a task's run, if it did. A stop of this run alone claims it before
+/// its first signal, and no such claim follows a stop of the registry, so it is read first.
+fn stopper_of(
+    marks: &limits::RunMarks,
+    run: Option<&RunStop>,
+    registry_cause: &OnceLock<Stopper>,
+) -> Option<Stopper> {
+    if let Some(reason) = marks.stop_reason.get() {
+        return Some(match reason {
+            StopReason::Limit(_) => Stopper::Limit,
+            StopReason::Restart => Stopper::Restart,
+        });
+    }
+
+    run.is_some_and(RunStop::stopped_by_registry)
+        .then(|| registry_cause.get().copied().unwrap_or(Stopper::Shutdown))
 }
 
 /// Which lifecycle hook a run belongs to. The label prefixes every line the run logs, so an
@@ -1369,6 +1443,15 @@ pub struct Engine {
     running_tasks: std::collections::HashSet<String>,
     task_groups: GroupRegistry,
 
+    /// Where the record of each run goes. The default keeps none.
+    recorder: Recorder,
+
+    /// The group runs that have not ended, by group.
+    group_runs: HashMap<String, GroupRun>,
+
+    /// Why the whole registry is being stopped. The first reason stands.
+    stop_cause: Arc<OnceLock<Stopper>>,
+
     /// The record of each run in flight that has a command, by "group:task" id.
     runs: HashMap<String, RunRecord>,
 
@@ -2117,6 +2200,9 @@ impl Engine {
             log_store,
             running_tasks: std::collections::HashSet::new(),
             task_groups: GroupRegistry::new(),
+            recorder: Recorder::default(),
+            group_runs: HashMap::new(),
+            stop_cause: Arc::default(),
             runs: HashMap::new(),
             warn_after: WARN_AFTER,
             console: task_only.then(|| {
@@ -2595,6 +2681,7 @@ impl Engine {
         for group_name in &waiting {
             let files = self.files_for_group(group_name, &events);
             self.fold_change(group_name, &files);
+            self.cut_group_run(group_name, Stopper::FileChange);
         }
 
         for group_name in targets.iter().filter(|group| !waiting.contains(*group)) {
@@ -2795,6 +2882,7 @@ impl Engine {
                     .map(|group| !group.services_started)
                     .unwrap_or(true);
 
+                self.await_group_run(group_name, trigger_kind(trigger_ctx));
                 self.restart_services(group_name, should_start, trigger_ctx.should_cascade, chain);
                 self.settle_or_hold(group_name, trigger_ctx.should_cascade, Stopping::NONE)
                     .await;
@@ -2808,6 +2896,7 @@ impl Engine {
                 self.settle_owed_restart(group_name);
             }
 
+            self.begin_group_run(group_name, trigger_kind(trigger_ctx));
             self.finish_ready(group_name, trigger_ctx.should_cascade, Stopping::NONE)
                 .await;
         }
@@ -2860,6 +2949,8 @@ impl Engine {
             (group.config.tasks.clone(), executors)
         };
 
+        self.begin_group_run(group_name, trigger_kind(trigger_ctx));
+
         // Spawn each task independently (parallel execution)
         for (idx, task) in tasks.iter().enumerate() {
             // An on_change_only task runs for a change, or for the rerun a restart owes it.
@@ -2871,6 +2962,8 @@ impl Engine {
                 continue;
             }
 
+            self.note_task_in_run(group_name, task.name(), &task.command);
+
             // Expand variables in command
             let (vars, files) = self.start_inputs(group_name, task.name(), trigger_ctx);
             let expander = zaz_vars::Expander::new(&vars);
@@ -2878,7 +2971,13 @@ impl Engine {
             let command = match expander.expand(&task.command) {
                 Ok(cmd) => cmd,
                 Err(e) => {
-                    self.fail_task_start(group_name, task.name(), &e.to_string(), files);
+                    self.fail_task_start(
+                        group_name,
+                        task.name(),
+                        &task.command,
+                        &e.to_string(),
+                        files,
+                    );
                     continue;
                 }
             };
@@ -2886,7 +2985,10 @@ impl Engine {
             self.spawn_task(
                 group_name,
                 task.name(),
-                command,
+                CommandText {
+                    written: task.command.clone(),
+                    expanded: command,
+                },
                 executors[idx].clone(),
                 task.silence,
                 files,
@@ -2896,20 +2998,22 @@ impl Engine {
         self.update_state();
     }
 
-    /// Record that a task run started, and return the build generation of its group.
-    fn mark_task_started(&mut self, group_name: &str, task_name: &str) -> u64 {
+    /// Record that a task run started, and return the build generation of its group and the time
+    /// of the start.
+    fn mark_task_started(&mut self, group_name: &str, task_name: &str) -> (u64, EpochMillis) {
         self.take_held_places(group_name);
 
+        let now = self.clock.now();
         let Some(group) = self.groups.get_mut(group_name) else {
-            return 0;
+            return (0, now);
         };
 
         if let Some(task) = group.state.tasks.iter_mut().find(|t| t.name == task_name) {
             task.status = ProcessStatus::Running;
-            task.last_started_at = Some(self.clock.now());
+            task.last_started_at = Some(now);
         }
 
-        group.generation
+        (group.generation, now)
     }
 
     /// Fail a task whose command did not expand, through the path every failed run takes. The
@@ -2922,6 +3026,7 @@ impl Engine {
         &mut self,
         group_name: &str,
         task_name: &str,
+        written: &str,
         error: &str,
         files: &[PathBuf],
     ) {
@@ -2935,7 +3040,7 @@ impl Engine {
         tracing::error!(task = %task_name, group = %group_name, error = %error, "variable expansion failed");
 
         self.running_tasks.insert(task_id.clone());
-        let generation = self.mark_task_started(group_name, task_name);
+        let (generation, _) = self.mark_task_started(group_name, task_name);
 
         // No worker listens, so a restart finds this run's completion on its way. The record keeps
         // the files for the rerun.
@@ -2961,6 +3066,21 @@ impl Engine {
             format!("failed: variable expansion failed: {error}"),
         )
         .with_group(group_name);
+        let now = self.clock.now();
+        self.recorder.record(Record {
+            kind: RecordKind::Task,
+            group: group_name.to_string(),
+            name: task_name.to_string(),
+            command: Some(written.to_string()),
+            started: now,
+            finished: now,
+            duration: Duration::ZERO,
+            end: RunEnd::NeverSpawned(format!("variable expansion failed: {error}")),
+            stopper: None,
+            trigger: None,
+            spawned: Vec::new(),
+        });
+
         let completion = TaskCompletion {
             task_id,
             group_name: group_name.to_string(),
@@ -2969,7 +3089,7 @@ impl Engine {
             status: ProcessStatus::Failed,
             duration_ms: Some(0),
             exit_code: None,
-            finished_at: self.clock.now(),
+            finished_at: now,
             generation,
         };
 
@@ -3009,7 +3129,7 @@ impl Engine {
         &mut self,
         group_name: &str,
         task_name: &str,
-        command: String,
+        command: CommandText,
         executor: Executor,
         silence: zaz_config::Silence,
         files: &[PathBuf],
@@ -3025,7 +3145,7 @@ impl Engine {
         // code, and duration in place until this run ends.
         self.running_tasks.insert(task_id.clone());
 
-        let generation = self.mark_task_started(group_name, task_name);
+        let (generation, started_at) = self.mark_task_started(group_name, task_name);
 
         let executor =
             executor.with_spawn_hook(self.ledger.hook(format!("{group_name}/{task_name}")));
@@ -3039,7 +3159,11 @@ impl Engine {
             group_name: group_name.to_string(),
             task_name: task_name.to_string(),
             generation,
-            command,
+            command: command.expanded,
+            written: command.written,
+            started_at,
+            recorder: self.recorder.clone(),
+            stop_cause: self.stop_cause.clone(),
             executor,
             silence,
             groups: self.task_groups.clone(),
@@ -3111,6 +3235,13 @@ impl Engine {
     /// that signal prints no silenced lines. Call it before signalling the tasks.
     pub fn mark_interrupted(&mut self) {
         self.interrupted = true;
+        let _ = self.stop_cause.set(Stopper::Interrupt);
+        self.cut_all_group_runs(Stopper::Interrupt);
+    }
+
+    /// Keep a record of each run from now on.
+    pub fn set_recorder(&mut self, recorder: Recorder) {
+        self.recorder = recorder;
     }
 
     /// Process completed task executions and handle pending re-runs.
@@ -3349,6 +3480,8 @@ impl Engine {
                                 &self.notification_config,
                                 crate::notify::NotifyEvent::group_failed(&completion.group_name),
                             );
+                            self.fail_group_run(&completion.group_name, &completion.task_id);
+
                             // Queue the failure cascade for this group
                             failed_groups.push(completion.group_name.clone());
                         } else {
@@ -3431,20 +3564,31 @@ impl Engine {
                     {
                         let context = self.vars_with_files(files.clone());
                         let expander = zaz_vars::Expander::new(&context);
-                        match expander.expand(&task.command) {
+                        let written = task.command.clone();
+                        let silence = task.silence;
+                        match expander.expand(&written) {
                             Ok(command) => {
                                 let task_executor = group.task_executor(task_idx);
                                 self.spawn_task(
                                     group_name,
                                     task_name,
-                                    command,
+                                    CommandText {
+                                        written,
+                                        expanded: command,
+                                    },
                                     task_executor,
-                                    task.silence,
+                                    silence,
                                     &files,
                                 );
                             }
                             Err(e) => {
-                                self.fail_task_start(group_name, task_name, &e.to_string(), &files);
+                                self.fail_task_start(
+                                    group_name,
+                                    task_name,
+                                    &written,
+                                    &e.to_string(),
+                                    &files,
+                                );
                             }
                         }
                     }
@@ -3880,6 +4024,9 @@ impl Engine {
         if !running_tasks.is_empty() {
             tracing::info!(groups = ?running_tasks, "stopping running tasks");
         }
+        let _ = self.stop_cause.set(Stopper::Shutdown);
+        let cause = self.stop_cause.get().copied().unwrap_or(Stopper::Shutdown);
+        self.cut_all_group_runs(cause);
         self.task_groups.terminate();
         let task_deadline = tokio::time::Instant::now() + TERMINATE_GRACE;
 
@@ -4103,10 +4250,14 @@ impl Engine {
     ///
     /// A group stays in the registry after its leader has exited, for as long as a member still
     /// holds the task's output open. Such a member gets the SIGKILL too.
-    async fn wait_for_task_groups(&self, deadline: tokio::time::Instant) {
+    ///
+    /// The log channel is drained while waiting. A task with more output than the channel holds
+    /// could not finish otherwise, and would leave no run record.
+    async fn wait_for_task_groups(&mut self, deadline: tokio::time::Instant) {
         const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
         while !self.task_groups.is_empty() && tokio::time::Instant::now() < deadline {
+            self.drain_task_output();
             tokio::time::sleep(POLL_INTERVAL).await;
         }
 
@@ -4122,7 +4273,14 @@ impl Engine {
 
         let killed_by = tokio::time::Instant::now() + KILL_GRACE;
         while !self.task_groups.is_empty() && tokio::time::Instant::now() < killed_by {
+            self.drain_task_output();
             tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    fn drain_task_output(&mut self) {
+        if let Err(e) = self.process_incoming_logs() {
+            tracing::warn!(error = %e, "failed to drain task output during a stop");
         }
     }
 
@@ -4152,6 +4310,7 @@ impl Engine {
 
         // Ahead of the reset and the parking, so no run goes on against a dependency being rebuilt.
         self.stop_runs_for_restart(&RestartScope::All);
+        self.cut_all_group_runs(Stopper::Restart);
         self.reset_for_rerun();
         let trigger_ctx = self.manual_restart_context(RestartScope::All);
 
@@ -4695,8 +4854,10 @@ impl Engine {
 
             let executor = group.task_executor(task_idx);
             let silence = task_config.silence;
+            let written = task_config.command.clone();
 
             self.stop_runs_for_restart(&scope);
+            self.cut_group_run(group_name, Stopper::Restart);
 
             // A rerun queued behind a running task stays on record. One that starts now takes it.
             let task_id = format!("{group_name}:{process_name}");
@@ -4705,7 +4866,17 @@ impl Engine {
             }
 
             // Spawn task in background (same as restart_group) for proper log streaming
-            self.spawn_task(group_name, process_name, command, executor, silence, &files);
+            self.spawn_task(
+                group_name,
+                process_name,
+                CommandText {
+                    written,
+                    expanded: command,
+                },
+                executor,
+                silence,
+                &files,
+            );
 
             if let Some(group) = self.groups.get_mut(group_name) {
                 group.restart.begin_run(&trigger_ctx);
@@ -4735,6 +4906,8 @@ impl Engine {
             self.push_log(
                 LogLine::daemon(process_name, "restarting").with_group(group_name.to_string()),
             )?;
+
+            self.cut_group_run(group_name, Stopper::Restart);
 
             // The user named this service, so its hold does not apply.
             let trigger_ctx = TriggerContext {
@@ -4914,6 +5087,8 @@ impl Engine {
     /// The group counts as ready to its dependents from here until it fails, is skipped, or is
     /// reset for a rerun.
     fn mark_ready(&mut self, group_name: &str) {
+        self.end_group_run(group_name, RunEnd::Ready);
+
         if let Some(group) = self.groups.get_mut(group_name) {
             group.state.status = GroupStatus::Ready;
             group.clear_failed_boot();
@@ -4983,6 +5158,7 @@ impl Engine {
             }
 
             self.cancel_starts(group_name, false);
+            self.cut_group_run(group_name, Stopper::Reload);
         }
 
         self.recall_unstarted_dependents(Stopping::new(group_names));
@@ -5304,6 +5480,7 @@ impl Engine {
                 self.mark_dependents_owed(group_name, stopping);
             }
 
+            self.begin_group_run(group_name, trigger_kind(trigger_ctx));
             self.reach_ready(group_name, stopping);
         } else {
             let should_start = self
@@ -5311,6 +5488,7 @@ impl Engine {
                 .get(group_name)
                 .map(|group| !group.services_started)
                 .unwrap_or(true);
+            self.await_group_run(group_name, trigger_kind(trigger_ctx));
             self.queue_service_action(group_name, should_start, cascade);
         }
     }
@@ -5331,6 +5509,7 @@ impl Engine {
     /// folding the source into the skip it triggered hides exactly that.
     fn cascade_failure(&mut self, group_name: &str, failure: Failure, stopping: Stopping<'_>) {
         self.mark_blocked(group_name, GroupStatus::Failed);
+        self.end_group_run(group_name, RunEnd::Failed);
 
         // Recorded ahead of the walks below, which read it.
         if failure == Failure::Boot {
@@ -9249,7 +9428,7 @@ command = "{body}"
     /// then run on with no SIGKILL to follow.
     #[tokio::test]
     async fn a_command_still_spawning_at_the_stop_deadline_is_waited_for() {
-        let engine = create_test_engine(vec![]);
+        let mut engine = create_test_engine(vec![]);
         let reservation = engine.task_groups.reserve();
 
         let release = tokio::spawn(async move {
@@ -11849,6 +12028,22 @@ command = "true"
         engine.shutdown().await.unwrap();
     }
 
+    /// A wait that fails after the spawn leaves the end of a process that did run unknown. Catches
+    /// one recorded as a process that never ran.
+    #[test]
+    fn a_failed_wait_is_told_apart_from_a_failed_spawn() {
+        let failed = || Err(ProcessError::Pty("the wait failed".to_string()));
+
+        assert!(matches!(
+            observed_end(&failed(), false),
+            Some(RunEnd::Unobserved(why)) if why.contains("the wait failed")
+        ));
+        assert!(matches!(
+            observed_end(&failed(), true),
+            Some(RunEnd::NeverSpawned(_))
+        ));
+    }
+
     #[tokio::test]
     async fn a_rerun_replaces_the_start_and_the_previous_finish_stays_until_it_ends() {
         let mut engine = create_test_engine(vec![test_group_with_command("g", &["t"], "true")]);
@@ -11943,6 +12138,10 @@ command = "true"
             task_name: "t".to_string(),
             generation: engine.groups["g"].generation,
             command: "true".to_string(),
+            written: "true".to_string(),
+            started_at: EpochMillis::now(),
+            recorder: Recorder::default(),
+            stop_cause: Arc::default(),
             executor: engine.groups["g"].task_executor(0),
             silence: zaz_config::Silence::None,
             _reservation: registry.reserve(),

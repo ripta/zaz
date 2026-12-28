@@ -88,12 +88,21 @@ enum StartFailure {
     Spawn(String),
 }
 
+/// A service that a start just spawned, as a group run lists it.
+struct StartedService {
+    name: String,
+    /// The command as the config has it.
+    command: String,
+    crashed: bool,
+}
+
 /// What advancing starts leaves for the engine to do once its borrow of the groups ends.
 #[derive(Default)]
 struct StartEffects {
     logs: Vec<LogLine>,
     outputs: Vec<ServiceOutput>,
     drivers: Vec<CleanupDriver>,
+    started: Vec<StartedService>,
 }
 
 impl StartEffects {
@@ -473,6 +482,13 @@ fn spawn_start(
                 cx.live.remove(&start.id);
             }
 
+            let service = &group.services[idx];
+            fx.started.push(StartedService {
+                name: service.name().to_string(),
+                command: service.command_template().to_string(),
+                crashed,
+            });
+
             // The new process runs the code on disk. A dependency's restart is settled apart,
             // once every dependency is ready.
             //
@@ -670,6 +686,8 @@ impl Engine {
             logs,
             outputs,
             drivers,
+            // Listed by the caller ahead of this.
+            started: _,
         } = fx;
 
         if let Err(e) = self.process_incoming_logs() {
@@ -727,6 +745,10 @@ impl Engine {
         }
 
         let spawned: Vec<String> = fx.outputs.iter().map(|out| out.process.clone()).collect();
+
+        for service in std::mem::take(&mut fx.started) {
+            self.note_service_in_run(group_name, &service.name, &service.command, service.crashed);
+        }
 
         self.apply_start_effects(fx);
         self.settle_holds_on_spawn(group_name, &spawned);

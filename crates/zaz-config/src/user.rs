@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// User-level configuration preferences.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -335,6 +335,51 @@ pub fn load_user_config_from(path: &PathBuf) -> UserConfig {
     }
 }
 
+/// Whether run records are kept, as the user config says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordsSetting {
+    Enabled,
+    Disabled,
+    /// The setting could not be read, with why. A user who turned recording off must not have it
+    /// turned on again by a broken file, so this records nothing.
+    Unreadable(String),
+}
+
+/// Read `[records] enabled` from the user config, apart from the rest of it, so that an error
+/// elsewhere in the file does not return it to the default.
+pub fn read_records_setting() -> RecordsSetting {
+    read_records_setting_from(&user_config_path())
+}
+
+fn read_records_setting_from(path: &Path) -> RecordsSetting {
+    let unreadable = |why: String| RecordsSetting::Unreadable(format!("{}: {why}", path.display()));
+
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RecordsSetting::Enabled,
+        Err(e) => return unreadable(e.to_string()),
+    };
+    let table = match text.parse::<toml::Table>() {
+        Ok(table) => table,
+        Err(e) => return unreadable(e.to_string()),
+    };
+    let records = match table.get("records") {
+        None => return RecordsSetting::Enabled,
+        Some(toml::Value::Table(records)) => records,
+        Some(_) => return unreadable("`records` is not a table".to_string()),
+    };
+
+    if let Some(key) = records.keys().find(|key| *key != "enabled") {
+        return unreadable(format!("unknown key `{key}` in [records]"));
+    }
+
+    match records.get("enabled") {
+        None | Some(toml::Value::Boolean(true)) => RecordsSetting::Enabled,
+        Some(toml::Value::Boolean(false)) => RecordsSetting::Disabled,
+        Some(_) => unreadable("`records.enabled` is not true or false".to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,6 +474,49 @@ tui_style = "full"
             config_path_from(Some(xdg.clone()), None),
             PathBuf::from(xdg).join("zaz/config.toml")
         );
+    }
+
+    /// Catches a broken or unusual user config turning recording back on for someone who turned
+    /// it off.
+    #[test]
+    fn records_are_kept_only_when_the_setting_can_be_read_as_on() {
+        let dir = std::env::temp_dir().join(format!("zaz-records-setting-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let read = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            read_records_setting_from(&path)
+        };
+
+        assert_eq!(
+            read_records_setting_from(&dir.join("missing.toml")),
+            RecordsSetting::Enabled
+        );
+        for on in ["", "[records]\n", "[records]\nenabled = true\n"] {
+            assert_eq!(read(on), RecordsSetting::Enabled, "{on:?}");
+        }
+        assert_eq!(
+            read("no_autostart = 3\n[records]\nenabled = false\n"),
+            RecordsSetting::Disabled
+        );
+
+        for (broken, names) in [
+            ("[records\n", "TOML parse error"),
+            ("records = false\n", "`records` is not a table"),
+            ("[records]\nenabled = \"false\"\n", "not true or false"),
+            ("[records]\nenable = false\n", "unknown key `enable`"),
+        ] {
+            match read(broken) {
+                RecordsSetting::Unreadable(why) => assert!(why.contains(names), "{why}"),
+                other => panic!("{broken:?} read as {other:?}"),
+            }
+        }
+
+        assert!(matches!(
+            read_records_setting_from(&dir),
+            RecordsSetting::Unreadable(_)
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
