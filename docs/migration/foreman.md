@@ -55,12 +55,13 @@ exits. The validator rejects empty groups, so the services are required.
 | `foreman run CMD` | `zaz task` if the command is one of the configured tasks; otherwise run it directly |
 | `foreman check Procfile` | `zaz check` |
 | `overmind start` | `zaz daemon` |
-| `overmind restart NAME` | `zaz restart NAME` (operates on a group, not an individual service) |
+| `overmind restart NAME` | `zaz restart-process GROUP NAME` for one service, or `zaz restart-group GROUP` for its group |
 | `overmind connect NAME` | not supported; zaz does not expose a per-service TTY connect surface |
 
-`zaz restart` operates on a group, not an individual service. Split
-processes that need independent restart cycles into separate groups
-with no `depends_on` between them.
+`zaz restart-process` restarts one service and leaves the rest of its group
+running. A file change still restarts a whole group. Split processes that
+need independent restart cycles on file changes into separate groups with
+no `depends_on` between them.
 
 ## Environment variables
 

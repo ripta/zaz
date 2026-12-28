@@ -249,7 +249,7 @@ env = { GOFLAGS = "-mod=readonly" }
 `depends_on` orders a restart the way it orders a start. A group behind a
 restarting group restarts once. It does so after every dependency of its own
 that is restarting is `Ready` again. That holds for a file change, for
-`zaz restart <group>`, and for a restart of one service. It holds with or
+`zaz restart-group <group>`, and for a restart of one service. It holds with or
 without tasks or a `ready_check`.
 
 Say `b` depends on `a`, and `c` depends on both. A save restarts `a`. `b`
@@ -257,17 +257,17 @@ restarts once `a` is `Ready`. `c` restarts once, after `b` is `Ready`. A build
 task in `b` does not change that order.
 
 A dependency counts as restarting from the trigger, such as a save or a
-`zaz restart`. So does every group behind it. A group that has not started does
+`zaz restart-group`. So does every group behind it. A group that has not started does
 not start while a group it lists is restarting.
 
-A restart by name is different. `zaz restart <group>` acts at once, whatever
+A restart by name is different. `zaz restart-group <group>` acts at once, whatever
 state the dependencies are in. So does a restart of one service, once its group
 has started its services.
 
 A restart reaches every group that has begun, whatever its status. A group has
 begun once one of its tasks has run or its services have been started. A group
 with neither tasks nor services begins once it reads `Ready`. A restart also
-reaches a group that `zaz restart` with no group skipped while its services
+reaches a group that `zaz restart-group --all` skipped while its services
 still run. A group that was skipped at startup stays skipped.
 
 A restarted group runs its startup tasks and then restarts its services. It
@@ -300,7 +300,7 @@ save that matches a group and a group behind it works the same way.
 
 A dependency can fail to come back. Its tasks fail, its `ready_check` times
 out, or its service cannot spawn. A group that has begun and waits for it is
-not skipped, except under `zaz restart` with no group. That command makes
+not skipped, except under `zaz restart-group --all`. That command makes
 dependent groups wait as at startup, so the failure marks them `Skipped`. Their
 old services keep running, and their restarts stay waiting.
 
@@ -311,17 +311,17 @@ named with the group that failed behind it, as in
 only `which was skipped` once no group behind it is failed.
 
 The restart goes out once the dependency is `Ready` again. A save that fixes
-`b`, a `zaz restart`, or a reload that rebuilds `b` can get it there. If
+`b`, a `zaz restart-group`, or a reload that rebuilds `b` can get it there. If
 `b` reads `Failed` from a task run, its tasks have to pass. Restarting its
 service is not enough.
 
 Once no other dependency is restarting, the waiting group holds up no group
 behind it. A change that was waiting runs then, and later changes run at once.
 
-To restart a waiting group sooner, run `zaz restart <group>`, call the
+To restart a waiting group sooner, run `zaz restart-group <group>`, call the
 `zaz_restart_group` MCP tool, or press `r` on the group in the TUI's Full
-style. For one service, call the `zaz_restart_process` MCP tool, or press `r`
-on the process in the TUI. The CLI has no command for one service. None of
+style. For one service, run `zaz restart-process <group> <service>`, call the
+`zaz_restart_process` MCP tool, or press `r` on the process in the TUI. None of
 these cancels what waits. The waiting restart and any waiting change still
 follow.
 
@@ -484,9 +484,9 @@ change stops nothing. It queues one rerun behind the run.
 
 | Restart | Task runs it stops |
 |---------|--------------------|
-| `zaz restart <group>`, `zaz_restart_group`, or `r` on the group in the TUI's Full style | Every run in that group. |
-| `zaz restart`, `zaz_restart_all`, or `R` | Every run. |
-| `zaz_restart_process`, or `r` on the task in the TUI | That task's run. |
+| `zaz restart-group <group>`, `zaz_restart_group`, or `r` on the group in the TUI's Full style | Every run in that group. |
+| `zaz restart-group --all`, `zaz_restart_all`, or `R` | Every run. |
+| `zaz restart-process`, `zaz_restart_process`, or `r` on the task in the TUI | That task's run. |
 
 That includes a running `on_change_only` task. An idle one still does not run
 on a restart of its group or of every group. The groups behind a restarted
@@ -507,7 +507,7 @@ duration. The group does not settle on the stopped run. It settles when the reru
 services start or restart after that. The rerun's `${zaz:files}` names the
 files of the stopped run, and of any rerun that was queued behind it.
 
-`zaz restart` with no group, `zaz_restart_all`, and `R` stop every run at once.
+`zaz restart-group --all`, `zaz_restart_all`, and `R` stop every run at once.
 A group with a `depends_on` then waits for its dependencies, and reruns its
 stopped tasks when it is released. When the group is skipped instead, such a
 task stays `Pending` until it runs again. A reload that keeps the task keeps
@@ -587,11 +587,11 @@ service spawns when the hook ends. The hook has no timeout. A hook that hangs
 holds its service, and every service chained after it in the same apply, until
 the hook ends. The service's own log says what a held start waits on, for
 example `waiting to start: 'db' in group 'app' is running its cleanup
-command`. A hung hook ends when its start is replaced. `zaz restart <group>`
+command`. A hung hook ends when its start is replaced. `zaz restart-group <group>`
 replaces the starts of every service in the group, which kills the hung hook
 and runs it again. If the hook is still hung, the chain waits behind it again.
-The `zaz_restart_process` MCP tool, and `r` on the selected process in the
-TUI, restart one service. That kills only that service's hook and frees the
+`zaz restart-process`, the `zaz_restart_process` MCP tool, and `r` on the
+selected process in the TUI restart one service. That kills only that service's hook and frees the
 starts chained behind it. A stop, a reload that rebuilds the group, and a
 daemon shutdown also kill the hook.
 
@@ -745,7 +745,7 @@ work. A check that runs out its window makes its group `Failed` and every group
 waiting behind it `Skipped`, unless an owed restart holds that result back, as
 described below. A crash respawn after the group reached `Ready` is covered
 below. A running group that waits to restart behind a
-failed group is not skipped, except under `zaz restart` with no group. That
+failed group is not skipped, except under `zaz restart-group --all`. That
 command marks it `Skipped` while its old services keep running, and its restart
 stays waiting.
 
@@ -906,13 +906,13 @@ ask for by name.
 
 | Restart | CLI | MCP tool | TUI |
 |---------|-----|----------|-----|
-| One group | `zaz restart <group>` | `zaz_restart_group` | `r` on the group, in the Full style |
-| Every group | `zaz restart` | `zaz_restart_all` | `R` |
-| One service | none | `zaz_restart_process` | `r` on the service |
+| One group | `zaz restart-group <group>` | `zaz_restart_group` | `r` on the group, in the Full style |
+| Every group | `zaz restart-group --all` | `zaz_restart_all` | `R` |
+| One service | `zaz restart-process <group> <service>` | `zaz_restart_process` | `r` on the service |
 
-The CLI has no command for one service. A group restart runs the group's startup
-tasks first, with any [rerun it owes](#restarting-a-running-task). The service
-restarts once they pass, without a hold.
+A group restart runs the group's startup tasks first, with any
+[rerun it owes](#restarting-a-running-task). The service restarts once they
+pass, without a hold.
 
 These are held: a restart from a file change, a restart that a dependency
 caused, and the service restart that follows a restart of one task. Restarting a

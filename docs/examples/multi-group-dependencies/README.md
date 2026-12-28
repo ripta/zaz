@@ -39,4 +39,4 @@ zaz reload                    # re-read this config without dropping services
 
 - [../../configuration.md](../../configuration.md) — `depends_on`,
   `working_dir`, and validation rules for cycles and unknown dependencies.
-- [../../cli.md](../../cli.md) — `zaz status`, `zaz restart`, `zaz reload`.
+- [../../cli.md](../../cli.md) — `zaz status`, `zaz restart-group`, `zaz reload`.

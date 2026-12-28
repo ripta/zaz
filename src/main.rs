@@ -708,6 +708,36 @@ async fn try_main() -> Result<()> {
             )?;
             restart(&target, group).await
         }
+        Some(Commands::RestartGroup { group, all: _ }) => {
+            prepare_log_files(&explicit_log_paths)?;
+            _log_guard = init_tracing(
+                cli.debug,
+                false,
+                cli.log_file.as_deref(),
+                LogFormats::default(),
+            );
+            let target = resolve_command_target(
+                &at_most_one_config(&cli.config)?,
+                cli.socket.clone(),
+                &current_dir,
+            )?;
+            restart_group(&target, group).await
+        }
+        Some(Commands::RestartProcess { group, process }) => {
+            prepare_log_files(&explicit_log_paths)?;
+            _log_guard = init_tracing(
+                cli.debug,
+                false,
+                cli.log_file.as_deref(),
+                LogFormats::default(),
+            );
+            let target = resolve_command_target(
+                &at_most_one_config(&cli.config)?,
+                cli.socket.clone(),
+                &current_dir,
+            )?;
+            restart_process(&target, group, process).await
+        }
         Some(Commands::Stop) => {
             prepare_log_files(&explicit_log_paths)?;
             _log_guard = init_tracing(
@@ -1757,18 +1787,38 @@ async fn show_env(
 }
 
 async fn restart(target: &DaemonTarget, group: Option<String>) -> Result<()> {
-    let mut client = connect_or_no_daemon(target).await?;
+    send_restart(target, group_restart_request(group), "restart").await
+}
 
-    let request = match group {
+/// A `group` of `None` stands for `--all`. clap requires exactly one of the two.
+async fn restart_group(target: &DaemonTarget, group: Option<String>) -> Result<()> {
+    send_restart(target, group_restart_request(group), "restart-group").await
+}
+
+async fn restart_process(target: &DaemonTarget, group: String, process: String) -> Result<()> {
+    let request = ApiRequest::RestartProcess {
+        group,
+        process,
+        project: None,
+    };
+    send_restart(target, request, "restart-process").await
+}
+
+/// The request that restarts `group`, or every group when there is none.
+fn group_restart_request(group: Option<String>) -> ApiRequest {
+    match group {
         Some(name) => ApiRequest::RestartGroup {
             name,
             project: None,
         },
         None => ApiRequest::RestartAll,
-    };
+    }
+}
 
+async fn send_restart(target: &DaemonTarget, request: ApiRequest, verb: &str) -> Result<()> {
+    let mut client = connect_or_no_daemon(target).await?;
     let response = client.request(&request).await?;
-    handle_daemon_response(response, "restart", "OK")
+    handle_daemon_response(response, verb, "OK")
 }
 
 async fn stop_daemon(target: &DaemonTarget) -> Result<()> {
@@ -2157,10 +2207,11 @@ fn generate_man(command: Option<&str>) -> Result<()> {
     let (cmd, title) = match command {
         None => (root, bin_name),
         Some(name) => {
-            let title = format!("{bin_name}-{name}");
             let Some(sub) = root.find_subcommand(name) else {
                 bail!("unknown subcommand: {name}");
             };
+            // `name` may be an alias. The page is titled for the command itself.
+            let title = format!("{bin_name}-{}", sub.get_name());
             (sub.clone(), title)
         }
     };

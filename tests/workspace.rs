@@ -790,6 +790,40 @@ fn workspace_restart_group_routes_to_member() {
     cleanup(&ws, &[&ws.ws_socket, &a_sock, &b_sock]);
 }
 
+/// The supervisor routes `restart-group` and `restart-process` by the `project/group` form.
+#[test]
+fn workspace_restart_group_and_process_commands_reach_the_members() {
+    let ws = Workspace::new();
+    let a = ws.member("a", long_running_config());
+    let b = ws.member("b", long_running_config());
+    assert!(ws.start_workspace(&[&a, &b]).status.success());
+
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["restart-group", "a/g"],
+            "restart initiated for group 'a/g'",
+        ),
+        (&["restart-process", "a/g", "d"], "restarted 'a/d'"),
+        (
+            &["restart-group", "--all"],
+            "restart initiated for all groups across 2 project(s)",
+        ),
+    ];
+
+    for (args, expected) in cases {
+        let mut full = vec![OsStr::new("--socket"), ws.ws_socket.as_os_str()];
+        full.extend(args.iter().map(OsStr::new));
+        let out = ws.run(&full);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        assert!(stdout.contains(expected), "{args:?}: {stdout}");
+    }
+
+    cleanup(&ws, &[&ws.ws_socket]);
+}
+
 #[test]
 fn workspace_restart_all_fans_out() {
     let ws = Workspace::new();

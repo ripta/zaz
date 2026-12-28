@@ -102,8 +102,8 @@ fn configs_before_subcommand(args: &[OsString]) -> Result<Vec<PathBuf>, clap::Er
 //   running, exit 3 for "not running" per the LSB/systemctl convention, and
 //   exit 1 for operational errors.
 // - Strict-mutating commands perform an action that requires a running daemon.
-//   `restart` and `reload` exit 1 when no daemon is running or when the daemon
-//   API returns an error.
+//   `restart`, `restart-group`, `restart-process`, and `reload` exit 1 when no
+//   daemon is running or when the daemon API returns an error.
 // - Idempotent-mutating commands ensure a postcondition. `stop` exits 0 when
 //   the daemon is already stopped, `start` exits 0 when the daemon is already
 //   running, and both exit 1 for API/operational errors. `start` with 2+
@@ -161,6 +161,30 @@ pub enum Commands {
     Restart {
         /// Group name to restart (omit for all)
         group: Option<String>,
+    },
+
+    /// Restart a group, or every group, and the groups that depend on it
+    #[command(
+        visible_alias = "rg",
+        group(clap::ArgGroup::new("target").required(true).args(["group", "all"]))
+    )]
+    RestartGroup {
+        /// Group to restart
+        group: Option<String>,
+
+        /// Restart every group
+        #[arg(long)]
+        all: bool,
+    },
+
+    /// Restart one task or service in a group
+    #[command(visible_alias = "rp")]
+    RestartProcess {
+        /// Group the process is in
+        group: String,
+
+        /// Task or service to restart
+        process: String,
     },
 
     /// Stop the running daemon
@@ -232,6 +256,10 @@ mod tests {
             "status",
             "env",
             "restart",
+            "restart-group g",
+            "rg --all",
+            "restart-process g p",
+            "rp g p",
             "stop",
             "reload",
             "check",

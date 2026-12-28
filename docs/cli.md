@@ -23,8 +23,8 @@ The subcommands fall into three exit-policy categories:
 
 - **Query** — `status`, `env`. Report state; `0` means running, `3` means not
   running, `1` means an operational error.
-- **Strict-mutating** — `restart`, `reload`. Require a running daemon; `1`
-  on absence or API failure.
+- **Strict-mutating** — `restart`, `restart-group`, `restart-process`,
+  `reload`. Require a running daemon; `1` on absence or API failure.
 - **Idempotent-mutating** — `start`, `stop`. Ensure a postcondition; `0`
   even when the daemon is already in the desired state.
 
@@ -90,14 +90,14 @@ so operators always know where the recovery suggestion lives.
   plain text and substring matchers stay stable. `zaz check`'s validation
   printer follows the same idea, message first and `hint:` on its own line
   beneath, but at its own indent rather than in this column.
-- **Daemon-API verbs share wording.** All five verbs that talk to a
-  running daemon (`status`, `env`, `restart`, `stop`, `reload`) render the
-  daemon's reply through `handle_daemon_response` in `src/main.rs`. An API
+- **Daemon-API verbs share wording.** The verbs that talk to a running
+  daemon (`status`, `env`, `restart`, `restart-group`, `restart-process`,
+  `stop`, `reload`) render the daemon's reply through `handle_daemon_response` in `src/main.rs`. An API
   error reads `<verb> failed: <message>`, and any other response shape
   reads `<verb> returned unexpected response`. The inner `Error:` prefix
   that earlier versions of zaz emitted is gone; the top-level
   `report_error` printer is the only source of that prefix. An absent
-  daemon splits two ways: `restart` and `reload` raise it through
+  daemon splits two ways: the strict-mutating verbs raise it through
   `connect_or_no_daemon`, while `status` and `stop` call `print_no_daemon`
   themselves so the same block reaches stdout. A refused
   [`/tmp` fallback](#the-tmp-fallback) is not an absent daemon, and neither is
@@ -135,7 +135,7 @@ Where the block lands follows the exit-policy categories:
   above the block. `stop` also drops the `hint:` line: an
   operator who asked to stop a daemon has no use for a suggestion to start
   one.
-- `restart` and `reload` raise it, so it reaches stderr under the `Error:`
+- The strict-mutating verbs raise it, so it reaches stderr under the `Error:`
   prefix with the hint intact.
 
 `DaemonError::SocketResolution` keeps the `--socket <PATH>` mention that the
@@ -273,6 +273,8 @@ Mapping to subcommands:
 | `status` | running | operational error | not running |
 | `env` | report printed | operational error | not running |
 | `restart` | restart succeeded | no daemon, or API error | — |
+| `restart-group` | restart succeeded | no daemon, unknown group, or API error | — |
+| `restart-process` | restart succeeded | no daemon, unknown group or process, or API error | — |
 | `reload` | reload succeeded | no daemon, or API error | — |
 | `start` | running (already or just started) | start failed | — |
 | `stop` | stopped (already or just stopped) | stop failed | — |
@@ -866,29 +868,10 @@ daemon is too old. Restart it with `zaz stop` and `zaz start`.
 
 ### zaz restart
 
-Strict-mutating: tells a running daemon to restart a single group, or every
-group when no name is given. The daemon executes the same startup hook
-chain it ran at boot, so `restart` is the supported way to
-re-run prep tasks without bouncing the daemon itself.
-
-Restarting one group also restarts the groups behind it through `depends_on`.
-Each restarts once, after every dependency of its own that is restarting is
-`Ready` again. See
-[Dependency order](configuration.md#dependency-order).
-
-A restart by name skips
-[`restart_hold`](configuration.md#which-restarts-skip-the-hold) for the group
-it names, and `zaz restart` with no group names every group. The restart of a
-group behind a named group can still be held.
-
-A running task in the named group, or in any group when none is named, is stopped and rerun. It gets
-SIGTERM, and SIGKILL two seconds later if anything remains. That includes a running `on_change_only`
-task, while an idle one still does not run. The task's log reads `stopped for a restart`. A file
-change, by contrast, queues a rerun behind the run. See
-[Restarting a running task](configuration.md#restarting-a-running-task).
-
-Exits `1` when no daemon is running on the resolved socket, when the named
-group does not exist, or when the daemon API returns an error.
+Strict-mutating: restarts one group, or every group when no name is given.
+`zaz restart <group>` does what
+[`zaz restart-group <group>`](#zaz-restart-group) does, and `zaz restart` does
+what `zaz restart-group --all` does.
 
 <!-- BEGIN: zaz restart -->
 **Positional arguments**
@@ -899,13 +882,88 @@ group does not exist, or when the daemon API returns an error.
 
 <!-- END: zaz restart -->
 
+### zaz restart-group
+
+Strict-mutating: tells a running daemon to restart one group, or every group
+with `--all`. Exactly one of the two is required, and anything else is a usage
+error that exits `2`. The daemon executes the same startup hook chain it ran at
+boot, so `restart-group` is the supported way to re-run prep tasks without
+bouncing the daemon itself.
+
+Restarting one group also restarts the groups behind it through `depends_on`.
+Each restarts once, after every dependency of its own that is restarting is
+`Ready` again. See
+[Dependency order](configuration.md#dependency-order).
+
+A restart by name skips
+[`restart_hold`](configuration.md#which-restarts-skip-the-hold) for the group
+it names, and `--all` names every group. The restart of a group behind a named
+group can still be held.
+
+A running task in the named group, or in any group with `--all`, is stopped and
+rerun. It gets SIGTERM, and SIGKILL two seconds later if anything remains. That
+includes a running `on_change_only` task, while an idle one still does not run.
+The task's log reads `stopped for a restart`. A file change, by contrast, queues
+a rerun behind the run. See
+[Restarting a running task](configuration.md#restarting-a-running-task).
+
+Against a workspace supervisor, name the group as `<project>/<group>`. `--all`
+restarts every group of every project.
+
+Exits `1` when no daemon is running on the resolved socket, when the named
+group does not exist, or when the daemon API returns an error.
+
+<!-- BEGIN: zaz restart-group -->
+Alias: `rg`
+
+**Positional arguments**
+
+| Argument | Required | Description |
+|----------|----------|-------------|
+| `GROUP` | no | Group to restart |
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--all` | `false` | Restart every group |
+
+<!-- END: zaz restart-group -->
+
+### zaz restart-process
+
+Strict-mutating: tells a running daemon to restart one task or service of a
+group. A restarted task reruns, and a run of it that is still going is stopped
+first. The services of its group restart once the rerun passes. A restarted
+service restarts without the others of its group, and skips its
+[`restart_hold`](configuration.md#which-restarts-skip-the-hold). Either one also
+restarts the groups behind its group through
+[`depends_on`](configuration.md#dependency-order).
+
+Against a workspace supervisor, name the group as `<project>/<group>`.
+
+Exits `1` when no daemon is running on the resolved socket, when the group or
+the process does not exist, or when the daemon API returns an error.
+
+<!-- BEGIN: zaz restart-process -->
+Alias: `rp`
+
+**Positional arguments**
+
+| Argument | Required | Description |
+|----------|----------|-------------|
+| `GROUP` | yes | Group the process is in |
+| `PROCESS` | yes | Task or service to restart |
+
+<!-- END: zaz restart-process -->
+
 ### zaz reload
 
 Strict-mutating: tells a running daemon to reread its config file, validate
 it, and apply diffs. Reload preserves the daemon process and its socket;
 running daemons stay up if their definitions did not change. Reload runs
-the startup tasks of each group it adds or rebuilds. Use `zaz restart` to
-rerun those of the other groups.
+the startup tasks of each group it adds or rebuilds. Use `zaz restart-group`
+to rerun those of the other groups.
 
 Reload returns once the services it stopped are gone. A service that ignores
 its stop holds the reload until its `stop_timeout` force kills it. The reply

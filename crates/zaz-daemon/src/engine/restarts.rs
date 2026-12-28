@@ -2752,7 +2752,7 @@ pub(super) mod tests {
         engine.shutdown().await.unwrap();
     }
 
-    /// `zaz restart` with no group during a wait leaves one restart of each group.
+    /// `zaz restart-group --all` during a wait leaves one restart of each group.
     #[tokio::test]
     async fn a_restart_of_every_group_during_a_wait_restarts_each_once() {
         let dir = TempDir::new().unwrap();
@@ -3569,9 +3569,9 @@ pub(super) mod tests {
         engine.shutdown().await.unwrap();
     }
 
-    /// A `zaz restart` leaves `b` behind `a`, with its old service still running. That service
-    /// crashes, and `b` still waits for `a`, whether the respawn passes its check or times out. It
-    /// restarts once `a` is `Ready`. Catches a crash that takes a group out of its wait.
+    /// A `zaz restart-group --all` leaves `b` behind `a`, with its old service still running. That
+    /// service crashes, and `b` still waits for `a`, whether the respawn passes its check or times
+    /// out. It restarts once `a` is `Ready`. Catches a crash that takes a group out of its wait.
     #[tokio::test]
     async fn a_crash_respawn_leaves_a_waiting_group_waiting() {
         let dir = TempDir::new().unwrap();

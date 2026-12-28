@@ -39,7 +39,7 @@ pgrep -af 'app.indexer'       # list exactly what the pattern would signal
 ```sh
 zaz check                     # validate the config without running anything
 zaz                           # default mode: TUI with the watcher attached
-zaz restart indexer           # exercises stop_command then cleanup_command
+zaz restart-group indexer     # exercises stop_command then cleanup_command
 ```
 
 Each hook run reports itself in the service's own log: a line naming the

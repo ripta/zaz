@@ -46,7 +46,7 @@ exit code. Watch them in the TUI alongside the service they belong to.
 zaz check                     # validate the config without running anything
 zaz                           # default mode: TUI with the watcher attached
 zaz daemon                    # foreground daemon, no TUI
-zaz restart api               # exercises stop_command then cleanup_command
+zaz restart-group api         # exercises stop_command then cleanup_command
 ```
 
 ## See also

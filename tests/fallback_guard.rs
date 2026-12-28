@@ -102,6 +102,8 @@ const COMMANDS: &[&[&str]] = &[
     &["status"],
     &["env"],
     &["restart"],
+    &["restart-group", "--all"],
+    &["restart-process", "g", "p"],
     &["reload"],
     &["stop"],
     &["start"],
