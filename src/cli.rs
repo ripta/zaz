@@ -4,7 +4,9 @@
 //! `xtask` crate's `docs-cli` generator) can introspect the same `clap`
 //! command tree without depending on the binary's runtime wiring.
 
-use clap::{Parser, Subcommand};
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser, Subcommand};
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -12,15 +14,15 @@ use std::path::PathBuf;
 #[command(author, version, about, long_about = None)]
 pub struct Cli {
     /// Configuration file path (repeatable; 2+ starts a workspace)
-    #[arg(short, long)]
+    #[arg(short, long, global = true)]
     pub config: Vec<PathBuf>,
 
     /// Enable debug logging
-    #[arg(short, long)]
+    #[arg(short, long, global = true)]
     pub debug: bool,
 
     /// Socket path for daemon communication
-    #[arg(short, long)]
+    #[arg(short, long, global = true)]
     pub socket: Option<PathBuf>,
 
     /// Use full TUI style (split panes with group tree)
@@ -40,11 +42,58 @@ pub struct Cli {
     pub stop_on_exit: bool,
 
     /// Write debug logs to a file (works in both TUI and daemon modes)
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", global = true)]
     pub log_file: Option<PathBuf>,
 
     #[command(subcommand)]
     pub command: Option<Commands>,
+}
+
+impl Cli {
+    /// Parses the process arguments, and exits with a usage error when they are wrong.
+    pub fn parse_args() -> Self {
+        Self::try_parse_args(std::env::args_os()).unwrap_or_else(|err| err.exit())
+    }
+
+    /// Parses `args`, and rejects `--config` flags split around the subcommand.
+    ///
+    /// clap lets a shared flag after the subcommand replace the same flag before it. For the
+    /// repeatable `--config`, that would drop a project the user named.
+    pub fn try_parse_args<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString>,
+    {
+        let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+        let cli = Self::try_parse_from(&args)?;
+
+        let leading = configs_before_subcommand(&args)?;
+        if !leading.is_empty() && leading != cli.config {
+            return Err(Self::command().error(
+                ErrorKind::ArgumentConflict,
+                "--config is given both before and after the subcommand; put every --config on one side",
+            ));
+        }
+
+        Ok(cli)
+    }
+}
+
+/// The `--config` values ahead of the subcommand, which a full parse does not report apart from the
+/// ones after it. The parser here has the same root flags and no subcommands of its own, so it takes
+/// the subcommand and everything after it as opaque.
+fn configs_before_subcommand(args: &[OsString]) -> Result<Vec<PathBuf>, clap::Error> {
+    let root = Cli::command();
+    let matches = clap::Command::new("zaz")
+        .args(root.get_arguments())
+        .allow_external_subcommands(true)
+        .try_get_matches_from(args)?;
+
+    Ok(matches
+        .get_many::<PathBuf>("config")
+        .unwrap_or_default()
+        .cloned()
+        .collect())
 }
 
 // CLI exit policy:
@@ -124,7 +173,7 @@ pub enum Commands {
     Check {
         /// Configuration file to check (defaults to zaz.toml or zaz.json)
         #[arg(value_name = "FILE")]
-        config: Option<PathBuf>,
+        file: Option<PathBuf>,
 
         /// Output as JSON for tooling integration
         #[arg(long)]
@@ -154,4 +203,98 @@ pub enum Commands {
         #[arg(value_name = "COMMAND")]
         command: Option<String>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(line: &str) -> Result<Cli, clap::Error> {
+        Cli::try_parse_args(line.split(' '))
+    }
+
+    fn configs(line: &str) -> Vec<PathBuf> {
+        parse(line).unwrap_or_else(|e| panic!("{line}: {e}")).config
+    }
+
+    #[test]
+    fn clap_accepts_the_command_tree() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn shared_flags_work_on_either_side_of_every_subcommand() {
+        for command in [
+            "task",
+            "daemon",
+            "start",
+            "supervisor",
+            "status",
+            "env",
+            "restart",
+            "stop",
+            "reload",
+            "check",
+            "ignores",
+            "mcp",
+            "completions zsh",
+            "man",
+        ] {
+            for line in [
+                format!("zaz -c C -s S -d --log-file L {command}"),
+                format!("zaz {command} -c C -s S -d --log-file L"),
+                format!("zaz -s S -d {command} --config C --log-file L"),
+            ] {
+                let cli = parse(&line).unwrap_or_else(|e| panic!("{line}: {e}"));
+
+                assert_eq!(cli.config, [PathBuf::from("C")], "{line}");
+                assert_eq!(cli.socket, Some(PathBuf::from("S")), "{line}");
+                assert_eq!(cli.log_file, Some(PathBuf::from("L")), "{line}");
+                assert!(cli.debug, "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_config_flags_keep_their_order_on_either_side() {
+        let both = [PathBuf::from("a"), PathBuf::from("b")];
+
+        assert_eq!(configs("zaz -c a -c b start"), both);
+        assert_eq!(configs("zaz start -c a -c b"), both);
+    }
+
+    /// clap keeps only the flags after the subcommand, so a split would start fewer projects than
+    /// the user named.
+    #[test]
+    fn config_flags_on_both_sides_are_rejected() {
+        for line in [
+            "zaz -c a start -c b",
+            "zaz -c a -c b start -c c",
+            "zaz -s S -c a task -c b",
+        ] {
+            let Err(err) = parse(line) else {
+                panic!("{line} was accepted");
+            };
+
+            assert_eq!(err.exit_code(), 2, "{line}");
+            assert!(err.to_string().contains("--config"), "{line}: {err}");
+        }
+    }
+
+    #[test]
+    fn check_reads_its_file_argument_apart_from_the_config_flag() {
+        let cli = parse("zaz -c A check B").unwrap();
+
+        assert_eq!(cli.config, [PathBuf::from("A")]);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Check { file: Some(file), .. }) if file.as_os_str() == "B"
+        ));
+
+        let cli = parse("zaz -c A check").unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Check { file: None, .. })
+        ));
+    }
 }

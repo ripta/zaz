@@ -1,7 +1,6 @@
 //! zaz - A modern file-watching task runner and process manager.
 
 use anyhow::{bail, Result};
-use clap::Parser;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::OpenOptions;
@@ -560,7 +559,7 @@ fn report_error(err: &anyhow::Error) {
 }
 
 async fn try_main() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = Cli::parse_args();
     let current_dir = std::env::current_dir()?;
     let _log_guard;
     let explicit_log_paths = cli.log_file.iter().cloned().collect::<Vec<PathBuf>>();
@@ -739,7 +738,7 @@ async fn try_main() -> Result<()> {
             )?;
             reload_config(&target).await
         }
-        Some(Commands::Check { config, json }) => {
+        Some(Commands::Check { file, json }) => {
             prepare_log_files(&explicit_log_paths)?;
             _log_guard = init_tracing(
                 cli.debug,
@@ -748,7 +747,7 @@ async fn try_main() -> Result<()> {
                 LogFormats::default(),
             );
             let config_path =
-                find_config(&config.or(at_most_one_config(&cli.config)?), &current_dir)?;
+                find_config(&file.or(at_most_one_config(&cli.config)?), &current_dir)?;
             check_config(&config_path, json)
         }
         Some(Commands::Ignores) => {
@@ -2483,6 +2482,7 @@ async fn run_tui(
 mod tests {
     use super::*;
     use anyhow::Result;
+    use clap::Parser;
     use std::path::PathBuf;
     use std::time::Duration;
     use tempfile::TempDir;

@@ -154,10 +154,13 @@ the two helpers above so the wording stays in lockstep.
 
 ## Global flags
 
-The flags below apply to every subcommand:
+The flags below apply to every subcommand. They work before or after it, so
+`zaz --socket X stop` and `zaz stop --socket X` are the same:
 
 - `-c`, `--config <CONFIG>` — path to the project config file. Overrides
   upward discovery (see [Socket and config resolution](#socket-and-config-resolution)).
+  Put every `--config` on the same side of the subcommand. `zaz -c a start -c b`
+  is a usage error. The `FILE` argument of `zaz check` wins over `--config`.
 - `-s`, `--socket <SOCKET>` — explicit daemon socket path. Takes precedence
   over the socket derived from `--config`.
 - `-d`, `--debug` — verbose logging. In TUI mode this also enables
@@ -167,7 +170,7 @@ The flags below apply to every subcommand:
 
 The TUI-only flags `--full`, `--multi-pane`, `--no-autostart`, and
 `--stop-on-exit` apply to the default `zaz` invocation and are documented
-under [zaz (default, TUI mode)](#zaz-default-tui-mode).
+under [zaz (default, TUI mode)](#zaz-default-tui-mode). A subcommand ignores them.
 
 ## Socket and config resolution
 
