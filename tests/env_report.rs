@@ -1,4 +1,4 @@
-//! End-to-end coverage for `zaz show-env` and its old name `env`.
+//! End-to-end coverage for `zaz show-env`.
 //!
 //! The command reads the loaded environment of a running daemon. Every value in these configs
 //! carries the marker `zz-val`, so a test can prove that no value reaches the output.

@@ -1,6 +1,9 @@
-//! The renamed commands, each run under its new name and under the old one that stays as a hidden
-//! alias. Scripts and service manager configs still use the old names, so the two must not differ in
-//! exit code or output.
+//! The renamed commands, whose old names stay as hidden aliases. Scripts and service manager configs
+//! still use the old names, so the two must not differ in exit code or output.
+//!
+//! `run-tasks`, `run-daemon`, and `list-default-ignores` run here under both names. `show-env` does
+//! not, and only its help, man page, and completions are checked here. Its `env` alias is pinned by
+//! `only_the_renamed_and_the_restart_commands_have_an_alias` in `src/cli.rs`.
 
 mod support;
 
