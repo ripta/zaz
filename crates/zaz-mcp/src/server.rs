@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::{Implementation, ProtocolVersion, ServerCapabilities, ServerInfo};
+use rmcp::model::{Implementation, ProtocolVersion, ServerCapabilities, ServerConfig};
 use rmcp::transport::stdio;
 use rmcp::{tool, tool_handler, tool_router, ErrorData, ServerHandler, ServiceExt};
 
@@ -272,8 +272,8 @@ impl ZazMcpServer {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for ZazMcpServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(
                 env!("CARGO_PKG_NAME"),
                 env!("CARGO_PKG_VERSION"),
@@ -503,9 +503,10 @@ mod tests {
                 assert!(description.contains(phrase), "missing {phrase:?}");
             }
 
+            // An unknown count is written as `null`, never left out.
             let required = object["required"].as_array().expect("required keys");
             assert!(
-                !required.iter().any(|key| key == "watched_files"),
+                required.iter().any(|key| key == "watched_files"),
                 "{required:?}"
             );
         }
