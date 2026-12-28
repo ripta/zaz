@@ -203,6 +203,7 @@ impl DaemonHost {
             Slot::Unloaded { error } => DaemonState {
                 status: DaemonStatus::Starting,
                 load_error: error.clone(),
+                daemon_version: Some(crate::VERSION.to_string()),
                 daemon_started_at: Some(self.started_at),
                 ..Default::default()
             },
@@ -794,6 +795,7 @@ fn answer_unloaded(
             state: DaemonState {
                 status: DaemonStatus::Starting,
                 load_error: error.cloned(),
+                daemon_version: Some(crate::VERSION.to_string()),
                 daemon_started_at: Some(started_at),
                 ..Default::default()
             },
@@ -986,7 +988,7 @@ mod tests {
     /// The daemon start is stamped once, when the host is made. The clock moves on afterwards,
     /// and every answer still reports the first reading.
     #[tokio::test]
-    async fn every_answer_reports_the_daemon_start_stamped_at_construction() {
+    async fn every_answer_reports_the_version_and_the_start_stamped_at_construction() {
         let clock = ManualClock::at(1_234);
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("zaz.toml"), CONFIG).unwrap();
@@ -995,12 +997,15 @@ mod tests {
         clock.set(99_999);
 
         let expected = Some(EpochMillis::from_millis(1_234));
+        let version = Some(env!("CARGO_PKG_VERSION").to_string());
         assert_eq!(fixture.host.state().daemon_started_at, expected);
+        assert_eq!(fixture.host.state().daemon_version, version);
 
         let ApiResponse::Status { state } = fixture.request(ApiRequest::Status).await else {
             panic!("expected a status");
         };
         assert_eq!(state.daemon_started_at, expected, "unloaded");
+        assert_eq!(state.daemon_version, version, "unloaded");
 
         std::fs::remove_file(fixture.dir.path().join("slow.env")).unwrap();
         fixture.host.begin_first_load();
@@ -1010,6 +1015,7 @@ mod tests {
         };
         assert!(state.load_error.is_some());
         assert_eq!(state.daemon_started_at, expected, "load_error");
+        assert_eq!(state.daemon_version, version, "load_error");
 
         std::fs::write(fixture.dir.path().join("slow.env"), "A=1\n").unwrap();
         let response = fixture.reload().await;
@@ -1021,6 +1027,7 @@ mod tests {
         };
         assert_eq!(state.status, DaemonStatus::Running);
         assert_eq!(state.daemon_started_at, expected, "loaded");
+        assert_eq!(state.daemon_version, version, "loaded");
         assert_eq!(fixture.host.state().daemon_started_at, expected);
 
         fixture.host.shutdown().await.unwrap();

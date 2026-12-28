@@ -26,6 +26,13 @@ use zaz_daemon::{
 pub struct StatusReport {
     /// Overall lifecycle state of the daemon.
     pub daemon_status: DaemonStatusReport,
+    /// The zaz version of the `zaz mcp` process that made this report.
+    #[serde(default)]
+    pub client_version: String,
+    /// The zaz version of the daemon, or of the supervisor for a workspace. It can differ from
+    /// `client_version` when the daemon started before zaz was upgraded. It is `null` when the
+    /// daemon predates this field, so the daemon is then older than this client.
+    pub daemon_version: Option<String>,
     /// The current time as the `zaz mcp` process read it right after the daemon replied, as an
     /// RFC 3339 UTC string with milliseconds. Every `*_age_ms` field in this report counts from
     /// this moment. It is `null` only when the time cannot be formatted.
@@ -90,12 +97,15 @@ pub struct StatusReport {
     pub members: Vec<MemberReport>,
 }
 
-/// When one workspace member's daemon started, and how many files it watches.
+/// One workspace member's daemon: its version, when it started, and how many files it watches.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct MemberReport {
     /// The member's project token, or its config path when it failed to load, as in
     /// `member_errors`.
     pub member: String,
+    /// The zaz version of the member's daemon. It is `null` when unknown: the member failed to
+    /// attach or collided, did not reply, or predates the field.
+    pub daemon_version: Option<String>,
     /// When the member's daemon process started, as an RFC 3339 UTC string with milliseconds.
     /// Every time of that member's processes resets when its daemon restarts. It is `null` when
     /// unknown: the member failed to attach or collided, did not reply, or predates the field.
@@ -1100,6 +1110,8 @@ impl StatusReport {
 
         Self {
             daemon_status: state.status.into(),
+            client_version: zaz_daemon::VERSION.to_string(),
+            daemon_version: state.daemon_version.clone(),
             now: rfc3339(now),
             watched_files: state.watched_file_count,
             last_change_ms: state.last_change.map(EpochMillis::as_millis),
@@ -1139,6 +1151,7 @@ impl StatusReport {
 
                     MemberReport {
                         member: m.member.clone(),
+                        daemon_version: m.daemon_version.clone(),
                         daemon_started_at,
                         daemon_started_age_ms,
                         watched_files: m.watched_file_count,
@@ -1742,13 +1755,16 @@ mod tests {
     }
 
     #[test]
-    fn a_state_from_an_older_daemon_reports_null_times_that_are_still_keys() {
+    fn a_state_from_an_older_daemon_reports_nulls_that_are_still_keys() {
         let older = r#"{"status":"running","groups":{"app":{"name":"app","status":"ready","tasks":[{"name":"test","status":"success","pid":null,"exit_code":0,"duration_ms":120}],"services":[]}},"watched_files":0,"last_change":null}"#;
         let state: DaemonState = serde_json::from_str(older).unwrap();
 
         let value = serde_json::to_value(StatusReport::from_state(&state, NOW)).unwrap();
 
+        assert_eq!(value["client_version"], env!("CARGO_PKG_VERSION"));
+
         for key in [
+            "daemon_version",
             "watched_files",
             "last_change_at",
             "last_change_age_ms",
@@ -1781,16 +1797,19 @@ mod tests {
             members: vec![
                 zaz_daemon::MemberState {
                     member: "api".to_string(),
+                    daemon_version: Some("1.2.3".to_string()),
                     daemon_started_at: Some(EpochMillis::from_millis(1_700_000_001_000)),
                     watched_file_count: Some(12),
                 },
                 zaz_daemon::MemberState {
                     member: "/repo/web/zaz.toml".to_string(),
+                    daemon_version: None,
                     daemon_started_at: None,
                     watched_file_count: None,
                 },
                 zaz_daemon::MemberState {
                     member: "wild".to_string(),
+                    daemon_version: None,
                     daemon_started_at: Some(EpochMillis::from_millis(u64::MAX)),
                     watched_file_count: Some(0),
                 },
@@ -1807,6 +1826,8 @@ mod tests {
             Some("2023-11-14T22:13:21.000Z")
         );
         assert_eq!(report.members[0].daemon_started_age_ms, Some(4_000));
+        assert_eq!(report.members[0].daemon_version.as_deref(), Some("1.2.3"));
+        assert_eq!(report.members[1].daemon_version, None);
         assert_eq!(report.members[1].daemon_started_at, None);
         assert_eq!(report.members[1].daemon_started_age_ms, None);
         assert_eq!(report.members[2].daemon_started_at, None);

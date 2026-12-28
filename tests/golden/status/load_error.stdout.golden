@@ -1,3 +1,4 @@
+Daemon version: 1.2.3
 Daemon Status: Starting
 Daemon started: 15s ago
 Load error: [config_parse] first load failed, nothing is built

@@ -134,7 +134,10 @@ fn no_daemon_block_explains_nothing_for_an_explicit_socket() {
     assert_eq!(output.status.code(), Some(3));
     assert_eq!(
         stdout,
-        format!("no daemon running at {socket}\n       hint: start one with `zaz start`\n")
+        format!(
+            "Client version: {}\nno daemon running at {socket}\n       hint: start one with `zaz start`\n",
+            env!("CARGO_PKG_VERSION")
+        )
     );
 }
 
@@ -154,7 +157,8 @@ fn no_daemon_block_shows_the_socket_for_a_config_the_operator_named() {
     assert_eq!(
         stdout,
         format!(
-            "no daemon running for {}\n     socket: {}\n       hint: start one with `zaz start`\n",
+            "Client version: {}\nno daemon running for {}\n     socket: {}\n       hint: start one with `zaz start`\n",
+            env!("CARGO_PKG_VERSION"),
             text_of(&project.config),
             text_of(&project.socket)
         )
@@ -173,7 +177,8 @@ fn no_daemon_block_stays_quiet_about_a_config_in_the_current_directory() {
     assert_eq!(
         stdout,
         format!(
-            "no daemon running for {}\n     socket: {}\n       hint: start one with `zaz start`\n",
+            "Client version: {}\nno daemon running for {}\n     socket: {}\n       hint: start one with `zaz start`\n",
+            env!("CARGO_PKG_VERSION"),
             text_of(&project.config),
             text_of(&project.socket)
         )
@@ -193,7 +198,8 @@ fn no_daemon_block_explains_a_config_found_by_the_upward_walk() {
     assert_eq!(
         stdout,
         format!(
-            "no daemon running for {}\n     socket: {}\n     config: found by searching upward from the current directory\n       hint: start one with `zaz start`\n",
+            "Client version: {}\nno daemon running for {}\n     socket: {}\n     config: found by searching upward from the current directory\n       hint: start one with `zaz start`\n",
+            env!("CARGO_PKG_VERSION"),
             text_of(&project.config),
             text_of(&project.socket)
         )

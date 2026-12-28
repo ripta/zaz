@@ -830,7 +830,10 @@ impl Supervisor {
     /// The file count is the plain sum of the members' counts, so a file under two members counts
     /// twice. It is unknown while any member's count is, and while the boot attach runs.
     async fn aggregate_status(&self) -> ApiResponse {
-        let mut merged = DaemonState::default();
+        let mut merged = DaemonState {
+            daemon_version: Some(zaz_daemon::VERSION.to_string()),
+            ..Default::default()
+        };
         let mut starting = self.booting;
 
         // Ask every member at once, each under a bound, so one stuck member cannot hold the
@@ -867,6 +870,7 @@ impl Supervisor {
                 let path = member.config_path.display().to_string();
                 merged.members.push(MemberState {
                     member: path.clone(),
+                    daemon_version: None,
                     daemon_started_at: None,
                     watched_file_count: None,
                 });
@@ -902,6 +906,7 @@ impl Supervisor {
                     merged.last_change = max_option(merged.last_change, state.last_change);
                     merged.members.push(MemberState {
                         member: member.token.clone(),
+                        daemon_version: state.daemon_version,
                         daemon_started_at: state.daemon_started_at,
                         watched_file_count: state.watched_file_count,
                     });
@@ -944,6 +949,7 @@ impl Supervisor {
                     };
                     merged.members.push(MemberState {
                         member: member.token.clone(),
+                        daemon_version: None,
                         daemon_started_at: None,
                         watched_file_count: None,
                     });
@@ -2193,11 +2199,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn aggregate_status_lists_every_member_with_its_daemon_start() {
+    async fn aggregate_status_lists_every_member_with_its_daemon_version_and_start() {
         let temp = tempfile::tempdir().unwrap();
 
         let mut healthy = DaemonState {
             status: DaemonStatus::Running,
+            daemon_version: Some("1.2.3".to_string()),
             daemon_started_at: Some(EpochMillis::from_millis(111)),
             ..Default::default()
         };
@@ -2210,6 +2217,7 @@ mod tests {
 
         let broken = DaemonState {
             status: DaemonStatus::Starting,
+            daemon_version: Some("1.2.4".to_string()),
             daemon_started_at: Some(EpochMillis::from_millis(333)),
             load_error: Some(LoadError::new("config_invalid", "bad config")),
             ..Default::default()
@@ -2243,6 +2251,7 @@ mod tests {
             .map(|m| {
                 (
                     m.member.as_str(),
+                    m.daemon_version.as_deref(),
                     m.daemon_started_at.map(EpochMillis::as_millis),
                     m.watched_file_count,
                 )
@@ -2251,12 +2260,17 @@ mod tests {
         assert_eq!(
             listed,
             [
-                ("healthy", Some(111), Some(12)),
-                ("old", None, None),
-                ("broken", Some(333), None),
-                ("gone", None, None),
-                ("/repo/dup/zaz.toml", None, None),
+                ("healthy", Some("1.2.3"), Some(111), Some(12)),
+                ("old", None, None, None),
+                ("broken", Some("1.2.4"), Some(333), None),
+                ("gone", None, None, None),
+                ("/repo/dup/zaz.toml", None, None, None),
             ]
+        );
+        assert_eq!(
+            state.daemon_version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION")),
+            "the supervisor reports its own version"
         );
         assert_eq!(state.watched_file_count, None);
         assert_eq!(state.watched_files_for_older_clients, 0);

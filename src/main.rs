@@ -1698,14 +1698,15 @@ async fn start_supervisor_command(
 }
 
 /// Connect for a query command. A missing daemon prints on stdout and exits 3, since "not
-/// running" is an answer to a query and not a failure.
-async fn connect_for_query(target: &DaemonTarget) -> Result<Client> {
+/// running" is an answer to a query and not a failure. `preamble` prints before that block.
+async fn connect_for_query(target: &DaemonTarget, preamble: &str) -> Result<Client> {
     match Client::connect(target.socket()).await {
         Ok(client) => Ok(client),
         Err(e) if e.is_refusal() => Err(e.into()),
         Err(_) => {
             // The "no daemon" path lands on stdout per ZAZ-005 query-command semantics, and the
             // process exits 3 via `StatusNotRunning`.
+            print!("{preamble}");
             print_no_daemon(&NoDaemon::new(target), NoDaemonHint::Show);
             Err(StatusNotRunning.into())
         }
@@ -1713,7 +1714,8 @@ async fn connect_for_query(target: &DaemonTarget) -> Result<Client> {
 }
 
 async fn show_status(target: &DaemonTarget, timestamps: bool) -> Result<()> {
-    let mut client = connect_for_query(target).await?;
+    let client_version = status_view::client_version_line(zaz_daemon::VERSION);
+    let mut client = connect_for_query(target, &client_version).await?;
 
     let response = client.request(&ApiRequest::Status).await?;
     match response {
@@ -1721,7 +1723,7 @@ async fn show_status(target: &DaemonTarget, timestamps: bool) -> Result<()> {
             // Stamped after the reply so a slow daemon does not age its own answer.
             let now = EpochMillis::now();
             print!(
-                "{}",
+                "{client_version}{}",
                 status_view::render_status(&state, now, &chrono::Local, timestamps)
             );
             Ok(())
@@ -1736,7 +1738,7 @@ async fn show_env(
     group: Option<&str>,
     project: Option<String>,
 ) -> Result<()> {
-    let mut client = connect_for_query(target).await?;
+    let mut client = connect_for_query(target, "").await?;
 
     match client.request(&ApiRequest::GetEnv { project }).await? {
         ApiResponse::Env { report } => {
