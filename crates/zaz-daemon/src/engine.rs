@@ -273,6 +273,10 @@ fn completion_event(
 /// The footer for a task that did not exit 0. A process killed by a signal has no exit code, so
 /// the signal is named instead of printing a made-up status.
 fn describe_task_failure(output: &CommandOutput) -> String {
+    if output.outlived_kill {
+        return "failed: process survived SIGKILL".to_string();
+    }
+
     match (output.exit_code, output.signal) {
         (Some(code), _) => format!("failed: process exited with status {code}"),
         (None, Some(signal)) => {
@@ -548,6 +552,22 @@ async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> T
                 ProcessStatus::Failed
             };
 
+            if let (true, Some(run)) = (output.outlived_kill, &stopper) {
+                let pid = run.pgid();
+                tracing::warn!(
+                    task = %ctx.task_name,
+                    pid,
+                    "task outlived its force kill and is left running"
+                );
+
+                let line = format!("warning: process {pid} survived SIGKILL and is left running");
+                let line = LogLine::daemon(&ctx.task_name, line).with_group(ctx.group_name.clone());
+                if let Some(console) = &ctx.console {
+                    print_to(console, &line);
+                }
+                let _ = log_tx.send(line).await;
+            }
+
             // Send completion log
             let log_msg = match stopped {
                 Some(reason) => reason.end_line(),
@@ -603,6 +623,9 @@ fn observed_end(
 ) -> Option<RunEnd> {
     Some(match result {
         Ok(None) => return None,
+        Ok(Some(output)) if output.outlived_kill => {
+            RunEnd::Unobserved("the task outlived its force kill".to_string())
+        }
         Ok(Some(output)) => match (output.exit_code, output.signal) {
             (Some(code), _) => RunEnd::Exited(code),
             (None, Some(signal)) => RunEnd::Signaled(signal),
@@ -6141,6 +6164,7 @@ mod tests {
             stderr: Vec::new(),
             exit_code,
             signal,
+            outlived_kill: false,
             usage: None,
         };
 
@@ -6156,6 +6180,28 @@ mod tests {
             describe_task_failure(&output(None, None)),
             "failed: process ended without an exit code"
         );
+    }
+
+    /// Catches a process that is still alive reported, or recorded, as one whose end was lost.
+    #[test]
+    fn a_task_that_outlived_its_kill_is_not_reported_as_ended() {
+        let output = CommandOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            exit_code: None,
+            signal: None,
+            outlived_kill: true,
+            usage: None,
+        };
+
+        assert_eq!(
+            describe_task_failure(&output),
+            "failed: process survived SIGKILL"
+        );
+        assert!(matches!(
+            observed_end(&Ok(Some(output)), false),
+            Some(RunEnd::Unobserved(why)) if why == "the task outlived its force kill"
+        ));
     }
 
     // =========================================================================

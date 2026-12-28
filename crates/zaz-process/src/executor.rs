@@ -1,5 +1,6 @@
 //! Command execution.
 
+use crate::capture::KILL_GRACE;
 use crate::groups::{GroupGuard, GroupRegistry, RunStop};
 use crate::pty::ManagedChild;
 use crate::reaper::Usage;
@@ -35,6 +36,10 @@ pub struct CommandOutput {
 
     /// Signal that killed the process, when it died by one. Such a process has no exit code.
     pub signal: Option<i32>,
+
+    /// The process outlived a stop's SIGKILL, and is left running. Such a process has neither an
+    /// exit code nor a signal.
+    pub outlived_kill: bool,
 
     /// What the command used. Absent when it was not measured, which is not zero.
     pub usage: Option<Usage>,
@@ -262,6 +267,10 @@ impl StreamingRun {
     /// recorded, while a member of the group still holds the command's output open. The stop's
     /// SIGKILL then reaches that member, and the group ID cannot have been recycled by then.
     /// The run ends once the output closes or the registry has sent SIGKILL.
+    ///
+    /// A leader still alive [`KILL_GRACE`] after the SIGKILL is given up on. The run then ends with
+    /// [`CommandOutput::outlived_kill`] set, and [`crate::reap_abandoned`] reaps the leader if it
+    /// ever exits.
     pub fn tracked_in(mut self, registry: &GroupRegistry) -> Self {
         self.tracked = self.pgid.map(|pgid| registry.track(pgid));
         self
@@ -347,6 +356,16 @@ impl StreamingRun {
         {
             let exited = leader_exit(&child, &mut children);
             tokio::pin!(exited);
+
+            let given_up = async {
+                match &tracked {
+                    Some(guard) => guard.killed().await,
+                    None => std::future::pending().await,
+                }
+                tokio::time::sleep(KILL_GRACE).await;
+            };
+            tokio::pin!(given_up);
+
             let mut looked_at = Instant::now();
 
             loop {
@@ -363,6 +382,9 @@ impl StreamingRun {
                 tokio::select! {
                     biased;  // Prefer earlier branches to ensure we drain output before checking wait
 
+                    // Ahead of the output, which a leader that lives on may print without pause.
+                    _ = &mut given_up => break,
+
                     Some(line) = stdout_rx.recv() => {
                         on_output(OutputLine::Stdout(line.clone()));
                         stdout_lines.push(line);
@@ -375,7 +397,8 @@ impl StreamingRun {
                 }
             }
         }
-        tracing::debug!("streaming run: the leader has exited");
+        let outlived_kill = !child.has_exited();
+        tracing::debug!(outlived_kill, "streaming run: done waiting for the leader");
 
         // The child is gone, but its readers may still be working through what it left in the
         // pipes. Each closes its sender at EOF, which is what ends this drain, so a command that
@@ -444,8 +467,8 @@ impl StreamingRun {
         }
 
         // The group leaves the registry before the leader is reaped, so the registry never
-        // signals a group ID that may have been recycled. The leader is still a zombie here, so
-        // the ID is still this run's. A member that closed its output and ignored SIGTERM gets the
+        // signals a group ID that may have been recycled. The leader is unreaped here, so the ID
+        // is still this run's. A member that closed its output and ignored SIGTERM gets the
         // stop's last signal now.
         if let Some(guard) = tracked.take() {
             if let (Some(_), Some(pgid)) = (guard.release(), pgid) {
@@ -453,15 +476,18 @@ impl StreamingRun {
             }
         }
 
-        // The leader has been seen to exit, so the first try takes it. A status that something else
-        // took still counts as reaped, with nothing known.
+        // A leader that has been seen to exit is taken by the first try. A status that something
+        // else took still counts as reaped, with nothing known. A leader that was given up on gets
+        // one try. Dropping `child` leaves it to be reaped later.
         let ended = loop {
-            if let Some(ended) = child.reap() {
+            let ended = child.reap();
+            if ended.is_some() || outlived_kill {
                 break ended;
             }
             tokio::time::sleep(STOP_POLL_INTERVAL).await;
         };
-        let exit_code = ended.status.and_then(|status| status.code());
+        let status = ended.and_then(|ended| ended.status);
+        let exit_code = status.and_then(|status| status.code());
 
         tracing::debug!(?exit_code, "streaming run: returning");
         // Always return output, even on non-zero exit.
@@ -470,10 +496,10 @@ impl StreamingRun {
             stdout: stdout_lines,
             stderr: stderr_lines,
             exit_code,
-            signal: ended
-                .status
+            signal: status
                 .and_then(|status| std::os::unix::process::ExitStatusExt::signal(&status)),
-            usage: ended.usage,
+            outlived_kill: ended.is_none(),
+            usage: ended.and_then(|ended| ended.usage),
         })
     }
 }
@@ -801,6 +827,43 @@ pub(super) mod tests {
         assert_eq!(output.exit_code, Some(0));
     }
 
+    /// The stop signals a decoy, so the leader outlives its SIGKILL as one stuck in the kernel does.
+    /// Catches a run that waits for such a leader without end, whether or not it still prints.
+    #[tokio::test]
+    async fn a_run_whose_leader_survives_the_kill_is_given_up_on() {
+        for command in [
+            "echo hi; exec sleep 30",
+            "echo hi; while :; do echo y; done",
+        ] {
+            let executor = Executor::new(Some("/bin/sh".to_string()));
+            let mut decoy = executor.spawn("exec sleep 30", false).unwrap();
+            let mut run = executor.spawn_streaming(command).unwrap();
+            let leader = run.pgid().unwrap();
+            let _group = KillGroup(leader);
+
+            let registry = GroupRegistry::new();
+            run.tracked = Some(registry.track(decoy.id().unwrap()));
+            let stop = run.stopper().unwrap();
+            let (printed, mut first_line) = mpsc::unbounded_channel();
+            let run = tokio::spawn(run.stream(printed));
+            first_line.recv().await.unwrap();
+            stop.kill();
+
+            let output = tokio::time::timeout(Duration::from_secs(10), run)
+                .await
+                .expect("the run never ended")
+                .unwrap()
+                .unwrap();
+
+            assert!(SignalHandler::is_alive(leader as i32), "the leader died");
+            assert!(output.outlived_kill);
+            assert_eq!((output.exit_code, output.signal), (None, None));
+            assert_eq!(output.stdout[0], "hi");
+            assert!(registry.is_empty());
+            reaped(&mut decoy).await;
+        }
+    }
+
     /// Catches a status taken by another waiter surfacing as a run that could not spawn.
     #[tokio::test]
     async fn a_status_taken_by_another_waiter_is_lost_not_an_error() {
@@ -813,6 +876,7 @@ pub(super) mod tests {
         let output = run.collect().await.expect("a lost status is not an error");
 
         assert_eq!((output.exit_code, output.signal), (None, None));
+        assert!(!output.outlived_kill);
         assert_eq!(output.usage, None);
     }
 
