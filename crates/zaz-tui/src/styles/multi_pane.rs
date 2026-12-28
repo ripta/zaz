@@ -887,6 +887,7 @@ impl MultiPaneStyle {
                 "Reconnected".to_string(),
                 Style::default().fg(Color::Yellow),
             ),
+            ConnectionStatus::Refused => ("Refused".to_string(), Style::default().fg(Color::Red)),
             ConnectionStatus::Initial => (
                 "Connecting...".to_string(),
                 Style::default().fg(Color::DarkGray),

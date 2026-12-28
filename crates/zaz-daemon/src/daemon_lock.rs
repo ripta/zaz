@@ -49,8 +49,8 @@ impl DaemonLock {
         let path = Self::path_for_socket(socket_path);
 
         if let Some(parent) = path.parent() {
-            crate::state_dir::secure_fallback(parent, true)?;
-            std::fs::create_dir_all(parent)?;
+            crate::state_dir::secure_fallback(&path, true)?;
+            std::fs::create_dir_all(parent).map_err(DaemonError::Bind)?;
         }
 
         let file = OpenOptions::new()
@@ -59,7 +59,8 @@ impl DaemonLock {
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .open(&path)?;
+            .open(&path)
+            .map_err(DaemonError::Bind)?;
 
         let give_up = Instant::now() + CONTENDED_RETRY;
         let mut file = file;
@@ -67,8 +68,8 @@ impl DaemonLock {
         loop {
             match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
                 Ok(mut lock) => {
-                    lock.set_len(0)?;
-                    write!(lock, "{}", std::process::id())?;
+                    lock.set_len(0).map_err(DaemonError::Bind)?;
+                    write!(lock, "{}", std::process::id()).map_err(DaemonError::Bind)?;
 
                     return Ok(Self { _lock: lock, path });
                 }

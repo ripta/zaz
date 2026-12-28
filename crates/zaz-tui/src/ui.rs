@@ -9,8 +9,8 @@ use crate::styles::get_renderer;
 use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
-    text::Span,
-    widgets::{Block, Borders, Clear, Paragraph},
+    text::{Line, Span},
+    widgets::{Block, Borders, Clear, Padding, Paragraph},
     Frame,
 };
 use zaz_daemon::{DaemonState, DaemonStatus};
@@ -31,6 +31,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         if let Some(banner) = daemon_banner(&app.state) {
             draw_daemon_banner(frame, &banner);
         }
+    }
+
+    if let Some(reason) = &app.refusal {
+        draw_refusal(frame, reason);
     }
 
     // Draw input overlay if in input mode
@@ -98,6 +102,60 @@ pub fn daemon_banner(state: &DaemonState) -> Option<DaemonBanner> {
             is_error: true,
         }
     })
+}
+
+/// Draw why zaz will not connect, in a box over the middle of the screen. The whole reason has to
+/// show, since its end says what to do.
+fn draw_refusal(frame: &mut Frame, reason: &str) {
+    let screen = frame.area();
+    let width = screen.width.min(72);
+    let text = wrap_words(reason, usize::from(width.saturating_sub(4)));
+    let height = screen.height.min(text.len() as u16 + 2);
+
+    let area = Rect {
+        x: screen.x + (screen.width - width) / 2,
+        y: screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    };
+    let block = Block::default()
+        .title(" Not connected ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Red))
+        .padding(Padding::horizontal(1));
+    let lines: Vec<Line> = text.into_iter().map(Line::from).collect();
+
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// Break `text` into lines of at most `width` characters, at spaces where it can. A word longer
+/// than a line, such as a deep path, is cut.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+
+    for word in text.split_whitespace() {
+        let mut rest: Vec<char> = word.chars().collect();
+
+        if !line.is_empty() && line.chars().count() + 1 + rest.len() > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        while rest.len() > width {
+            lines.push(rest.drain(..width).collect());
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.extend(rest);
+    }
+
+    if !line.is_empty() {
+        lines.push(line);
+    }
+
+    lines
 }
 
 /// Draw the daemon banner on the bottom row.

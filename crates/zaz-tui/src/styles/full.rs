@@ -647,6 +647,9 @@ impl FullStyle {
                     Style::default().fg(Color::Yellow),
                 )]
             }
+            ConnectionStatus::Refused => {
+                vec![Span::styled(" Refused", Style::default().fg(Color::Red))]
+            }
             ConnectionStatus::Initial => {
                 vec![Span::styled(
                     " Connecting...",
@@ -696,10 +699,13 @@ impl FullStyle {
                 ConnectionStatus::Disconnected => "Disconnected".to_string(),
                 ConnectionStatus::Reconnected => "Reconnected".to_string(),
                 ConnectionStatus::Initial => "Connecting...".to_string(),
+                ConnectionStatus::Refused => "Refused".to_string(),
             };
             let text_style = match app.connection_status {
                 ConnectionStatus::Loaded => Style::default(),
-                ConnectionStatus::Disconnected => Style::default().fg(Color::Red),
+                ConnectionStatus::Disconnected | ConnectionStatus::Refused => {
+                    Style::default().fg(Color::Red)
+                }
                 ConnectionStatus::Reconnected => Style::default().fg(Color::Yellow),
                 ConnectionStatus::Initial => Style::default().fg(Color::DarkGray),
             };

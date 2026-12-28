@@ -80,6 +80,8 @@ pub enum ConnectionStatus {
     Disconnected,
     /// Just reconnected, waiting for sync.
     Reconnected,
+    /// zaz will not connect. [`App::refusal`] says why.
+    Refused,
 }
 
 /// Main application state.
@@ -166,6 +168,10 @@ pub struct App {
     // === Connection State ===
     /// Current connection status for display.
     pub connection_status: ConnectionStatus,
+    /// Why zaz will not connect, while it will not.
+    pub refusal: Option<String>,
+    /// Whether any connection succeeded since launch.
+    has_connected: bool,
     /// Previous connection state (to detect transitions).
     was_connected: bool,
 }
@@ -261,6 +267,8 @@ impl App {
             follow_error: None,
             log_dropped: 0,
             connection_status: ConnectionStatus::Initial,
+            refusal: None,
+            has_connected: false,
             was_connected: false,
         }
     }
@@ -485,6 +493,10 @@ impl App {
             }
             self.was_connected = is_connected;
         }
+        self.has_connected |= is_connected;
+
+        let refusal = self.daemon.as_ref().and_then(DaemonConnection::refusal);
+        self.apply_refusal(refusal);
 
         let mut events = Vec::new();
         if let Some(ref mut daemon) = self.daemon {
@@ -515,6 +527,21 @@ impl App {
 
         // Request pages if needed for current scroll position
         self.request_pages_if_needed(Instant::now());
+    }
+
+    /// Show why the connection is refused, or leave the refused state once it no longer is.
+    fn apply_refusal(&mut self, refusal: Option<String>) {
+        if refusal.is_some() {
+            self.connection_status = ConnectionStatus::Refused;
+        } else if self.connection_status == ConnectionStatus::Refused {
+            self.connection_status = if self.has_connected {
+                ConnectionStatus::Disconnected
+            } else {
+                ConnectionStatus::Initial
+            };
+        }
+
+        self.refusal = refusal;
     }
 
     /// Apply one event from the daemon connection.
@@ -1508,6 +1535,40 @@ mod tests {
             app.apply_log_event(LogEvent::Reset, Instant::now());
             assert_eq!(app.dropped_notice(), None);
             assert!(!render(&mut app).contains("dropped"), "{style:?}");
+        }
+    }
+
+    /// The end of the reason says what to do, so none of it may be cut off.
+    #[test]
+    fn a_refusal_shows_whole_in_both_styles_and_clears() {
+        let reason =
+            "/tmp/zaz-u can be written by other users, so zaz will not use it. Remove it, \
+                      or set HOME to an absolute path";
+
+        for style in [TuiStyle::Full, TuiStyle::MultiPane] {
+            let mut app = App {
+                style,
+                ..App::default()
+            };
+
+            app.apply_refusal(Some(reason.to_string()));
+
+            assert_eq!(app.connection_status, ConnectionStatus::Refused);
+            let screen = render(&mut app);
+            assert!(screen.contains("Not connected"), "{screen}");
+            assert!(screen.contains("Refused"), "{screen}");
+            assert!(!screen.contains("Connecting..."), "{screen}");
+            let words: String = screen
+                .split(|c: char| c.is_whitespace() || c == '│')
+                .filter(|word| !word.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(words.contains(reason), "{words}");
+
+            app.apply_refusal(None);
+
+            assert_eq!(app.connection_status, ConnectionStatus::Initial);
+            assert!(!render(&mut app).contains("Not connected"));
         }
     }
 

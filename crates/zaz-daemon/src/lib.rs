@@ -49,6 +49,6 @@ pub use state::{
     DaemonState, DaemonStatus, GroupState, GroupStatus, LoadError, MemberError, MemberState,
     ProcessState, ProcessStatus,
 };
-pub use state_dir::{log_dir, secure_fallback};
+pub use state_dir::{log_dir, secure_fallback, RefusalReason};
 pub use target::{ConfigOrigin, DaemonTarget};
 pub use time::EpochMillis;
