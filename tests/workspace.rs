@@ -242,6 +242,30 @@ command = "sleep 600"
 "#
 }
 
+/// A group named `web/ui` beside a plain one, so a `/` in a name can be told from the separator of
+/// a project.
+fn slashed_group_config() -> &'static str {
+    r#"
+[[group]]
+name = "g"
+patterns = []
+env = { PLAIN_KEY = "x" }
+
+[[group.daemon]]
+name = "d"
+command = "sleep 600"
+
+[[group]]
+name = "web/ui"
+patterns = []
+env = { SLASHED_KEY = "x" }
+
+[[group.daemon]]
+name = "d"
+command = "sleep 600"
+"#
+}
+
 /// A long-running config that pins an explicit `[settings] name` project token.
 fn named_config(name: &str) -> String {
     format!(
@@ -801,35 +825,157 @@ fn workspace_restart_group_routes_to_member() {
     cleanup(&ws, &[&ws.ws_socket, &a_sock, &b_sock]);
 }
 
-/// The supervisor routes `restart-group` and `restart-process` by the `project/group` form.
+/// The supervisor routes `restart-group` and `restart-process` by `project/group` and by
+/// `--project`. Beside `--project` the group is taken as written. Catches a form that one command
+/// takes and another does not, and a `/` in a group name read as the project's separator.
 #[test]
 fn workspace_restart_group_and_process_commands_reach_the_members() {
     let ws = Workspace::new();
-    let a = ws.member("a", long_running_config());
+    let a = ws.member("a", slashed_group_config());
     let b = ws.member("b", long_running_config());
     assert!(ws.start_workspace(&[&a, &b]).status.success());
 
-    let cases: &[(&[&str], &str)] = &[
+    let cases: &[(&[&str], i32, &str)] = &[
         (
             &["restart-group", "a/g"],
+            0,
             "restart initiated for group 'a/g'",
         ),
-        (&["restart-process", "a/g", "d"], "restarted 'a/d'"),
+        (
+            &["restart-group", "g", "--project", "a"],
+            0,
+            "restart initiated for group 'a/g'",
+        ),
+        (
+            &["restart-group", "a/web/ui"],
+            0,
+            "restart initiated for group 'a/web/ui'",
+        ),
+        (
+            &["rg", "--project", "a", "web/ui"],
+            0,
+            "restart initiated for group 'a/web/ui'",
+        ),
+        (
+            &["restart-process", "a/g", "d"],
+            0,
+            "restarted 'd' in group 'a/g'",
+        ),
+        (
+            &["restart-process", "g", "d", "--project", "a"],
+            0,
+            "restarted 'd' in group 'a/g'",
+        ),
+        (
+            &["rp", "--project", "a", "web/ui", "d"],
+            0,
+            "restarted 'd' in group 'a/web/ui'",
+        ),
         (
             &["restart-group", "--all"],
+            0,
             "restart initiated for all groups across 2 project(s)",
+        ),
+        (
+            &["restart-process", "a/web/ui", "d"],
+            0,
+            "restarted 'd' in group 'a/web/ui'",
+        ),
+        (
+            &["restart-group", "g"],
+            1,
+            "expected 'project/group', or name the project apart from the group (set `project`, or pass \
+             --project)",
+        ),
+        (
+            &["restart-process", "g", "d"],
+            1,
+            "expected 'project/group', or name the project apart from the group (set `project`, or pass \
+             --project)",
+        ),
+        (
+            &["restart-group", "g", "--project", "nope"],
+            1,
+            "unknown project 'nope'",
+        ),
+        (
+            &["restart-process", "g", "d", "--project", "nope"],
+            1,
+            "unknown project 'nope'",
         ),
     ];
 
-    for (args, expected) in cases {
+    for (args, code, expected) in cases {
         let mut full = vec![OsStr::new("--socket"), ws.ws_socket.as_os_str()];
         full.extend(args.iter().map(OsStr::new));
         let out = ws.run(&full);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
+        let text = stdout_of(&out) + &stderr_of(&out);
 
-        assert!(out.status.success(), "{args:?}: {stderr}");
-        assert!(stdout.contains(expected), "{args:?}: {stdout}");
+        assert_eq!(out.status.code(), Some(*code), "{args:?}: {text}");
+        assert!(text.contains(expected), "{args:?}: {text}");
+    }
+
+    cleanup(&ws, &[&ws.ws_socket]);
+}
+
+/// `show-env` takes the two forms of a workspace project that the restart commands take. Catches a
+/// `project/group` that the supervisor never sees as one.
+#[test]
+fn workspace_show_env_takes_both_forms_of_a_project() {
+    let ws = Workspace::new();
+    let a = ws.member("a", slashed_group_config());
+    let b = ws.member("b", long_running_config());
+    assert!(ws.start_workspace(&[&a, &b]).status.success());
+    assert!(ws.wait_running(&ws.member_socket(&a), Duration::from_secs(10)));
+
+    let show = |args: &[&str]| {
+        let mut full = vec![
+            OsStr::new("--socket"),
+            ws.ws_socket.as_os_str(),
+            OsStr::new("show-env"),
+        ];
+        full.extend(args.iter().map(OsStr::new));
+        let out = ws.run(&full);
+
+        (out.status.code(), stdout_of(&out), stderr_of(&out))
+    };
+
+    for (flag, qualified, shown, hidden) in [
+        (&["--project", "a", "g"], "a/g", "PLAIN_KEY", "SLASHED_KEY"),
+        (
+            &["--project", "a", "web/ui"],
+            "a/web/ui",
+            "SLASHED_KEY",
+            "PLAIN_KEY",
+        ),
+    ] {
+        let by_flag = show(flag);
+        let (code, stdout, stderr) = &by_flag;
+
+        assert_eq!(*code, Some(0), "{flag:?}: {stderr}");
+        assert!(stdout.contains("Project: a"), "{flag:?}: {stdout}");
+        assert!(stdout.contains(shown), "{flag:?}: {stdout}");
+        assert!(!stdout.contains(hidden), "{flag:?}: {stdout}");
+        assert_eq!(show(&[qualified]), by_flag, "{qualified}");
+    }
+
+    let (code, stdout, stderr) = show(&["--project", "a"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("PLAIN_KEY"), "{stdout}");
+    assert!(stdout.contains("SLASHED_KEY"), "{stdout}");
+
+    for (args, expected) in [
+        (&["g"][..], "`project/group`"),
+        (&["a"], "`project/group`"),
+        (&["nope/g"], "unknown project 'nope'"),
+        (&["--project", "nope"], "unknown project 'nope'"),
+        (&["a/"], "expected 'project/group'"),
+        (&["a/nope"], "no group named 'nope'"),
+    ] {
+        let (code, _, stderr) = show(args);
+
+        assert_eq!(code, Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
     }
 
     cleanup(&ws, &[&ws.ws_socket]);

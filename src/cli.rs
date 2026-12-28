@@ -4,6 +4,7 @@
 //! `xtask` crate's `docs-cli` generator) can introspect the same `clap`
 //! command tree without depending on the binary's runtime wiring.
 
+use clap::builder::NonEmptyStringValueParser;
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{CommandFactory, Parser, Subcommand};
 use std::ffi::OsString;
@@ -235,8 +236,9 @@ pub enum Commands {
         /// Group to show (omit for all)
         group: Option<String>,
 
-        /// Workspace project to show (required against a workspace supervisor)
-        #[arg(long, value_name = "PROJECT")]
+        /// Workspace project to show. A workspace supervisor needs one, given here or as
+        /// `project/group`
+        #[arg(long, value_name = "PROJECT", value_parser = NonEmptyStringValueParser::new())]
         project: Option<String>,
     },
 
@@ -255,6 +257,16 @@ pub enum Commands {
         /// Restart every group
         #[arg(long)]
         all: bool,
+
+        /// Workspace project the group is in. Without it, a workspace supervisor takes the group as
+        /// `project/group`
+        #[arg(
+            long,
+            value_name = "PROJECT",
+            conflicts_with = "all",
+            value_parser = NonEmptyStringValueParser::new()
+        )]
+        project: Option<String>,
     },
 
     /// Restart one task or service in a group
@@ -265,6 +277,11 @@ pub enum Commands {
 
         /// Task or service to restart
         process: String,
+
+        /// Workspace project the group is in. Without it, a workspace supervisor takes the group as
+        /// `project/group`
+        #[arg(long, value_name = "PROJECT", value_parser = NonEmptyStringValueParser::new())]
+        project: Option<String>,
     },
 
     /// Stop the running daemon

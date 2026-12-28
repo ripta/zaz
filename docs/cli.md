@@ -255,6 +255,20 @@ One case exits `4` in place of `1`. A `zaz run-daemon` or `zaz supervisor` that 
 the socket's lock held, and its server busy, reports it as
 [already running](#exit-codes).
 
+### Workspace projects
+
+`zaz show-env`, `zaz restart-group`, and `zaz restart-process` act on one project
+of a [workspace](mcp.md#workspace-supervisor). Name it in either of two ways:
+
+- `<project>/<group>`, such as `api/web`. The name splits at the first `/`.
+- `--project <project>` beside the group, such as `--project api web`. The group
+  is then taken as written, so `--project api web/ui` names the group `web/ui`.
+  `api/web/ui` names the same group.
+
+A daemon outside a workspace serves one project. There `web/ui` is a group of
+that name, and `--project` is an error. The command asks the daemon which kind it
+is before it sends anything else, so a refused `--project` restarts nothing.
+
 ## Exit codes
 
 zaz follows the LSB / `systemctl` convention:
@@ -262,8 +276,8 @@ zaz follows the LSB / `systemctl` convention:
 - `0` — success or idempotent no-op.
 - `1` — operational error (failed to start, API call failed, validation
   failed, I/O error, etc.).
-- `2` — usage error: an unknown command or flag, or a wrong set of arguments.
-  Nothing was done.
+- `2` — usage error: an unknown command or flag, a wrong set of arguments, or an
+  empty `--project`. Nothing was done.
 - `3` — "not running" (queried daemon is absent).
 - `4` — "already running": `zaz run-daemon` found another daemon serving its
   socket. A launcher reads this as a concurrent start, not a crash, and
@@ -276,8 +290,8 @@ Mapping to subcommands:
 | `status` | running | operational error | not running |
 | `show-env` | report printed | operational error | not running |
 | `restart` | a new daemon is running | config check, stop, or start failed | — |
-| `restart-group` | restart succeeded | no daemon, unknown group, or API error | — |
-| `restart-process` | restart succeeded | no daemon, unknown group or process, or API error | — |
+| `restart-group` | restart succeeded | no daemon, unknown group or project, `--project` outside a workspace, or API error | — |
+| `restart-process` | restart succeeded | no daemon, unknown project, group, or process, `--project` outside a workspace, or API error | — |
 | `reload` | reload succeeded | no daemon, or API error | — |
 | `start` | running (already or just started) | start failed | — |
 | `stop` | stopped (already or just stopped) | stop failed | — |
@@ -843,8 +857,9 @@ The keys come from the running config, not from the files on disk. An edit that 
 loaded is not shown. When the last refresh of a watched source failed, the view shows the failure
 above the environment the daemon is still running on. Name a group to show only that group.
 
-Against a workspace supervisor, pass `--project` to select one member. A query is always scoped to
-one member.
+Against a workspace supervisor, name one member, as `--project <project>` or as
+`<project>/<group>`. See [Workspace projects](#workspace-projects). A query is always scoped to one
+member.
 
 A daemon started by an older zaz does not know this query. The command exits `1` and says the
 daemon is too old. Replace it with [`zaz restart`](#zaz-restart).
@@ -852,7 +867,7 @@ daemon is too old. Replace it with [`zaz restart`](#zaz-restart).
 | Exit | Meaning |
 |------|---------|
 | `0` | report printed |
-| `1` | operational error (e.g. unknown group, workspace without `--project`, daemon too old) |
+| `1` | operational error (e.g. unknown group or project, workspace with no project named, `--project` outside a workspace, daemon too old) |
 | `3` | daemon not running |
 
 <!-- BEGIN: zaz show-env -->
@@ -866,7 +881,7 @@ daemon is too old. Replace it with [`zaz restart`](#zaz-restart).
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--project` `<PROJECT>` | — | Workspace project to show (required against a workspace supervisor) |
+| `--project` `<PROJECT>` | — | Workspace project to show. A workspace supervisor needs one, given here or as `project/group` |
 
 <!-- END: zaz show-env -->
 
@@ -937,11 +952,13 @@ The task's log reads `stopped for a restart`. A file change, by contrast, queues
 a rerun behind the run. See
 [Restarting a running task](configuration.md#restarting-a-running-task).
 
-Against a workspace supervisor, name the group as `<project>/<group>`. `--all`
-restarts every group of every project.
+Against a workspace supervisor, name the group as `<project>/<group>` or with
+`--project`. See [Workspace projects](#workspace-projects). `--all` restarts
+every group of every project, so it takes no `--project`.
 
 Exits `1` when no daemon is running on the resolved socket, when the named
-group does not exist, or when the daemon API returns an error.
+group or project does not exist, when `--project` is given outside a workspace,
+or when the daemon API returns an error.
 
 <!-- BEGIN: zaz restart-group -->
 Alias: `rg`
@@ -957,6 +974,7 @@ Alias: `rg`
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--all` | `false` | Restart every group |
+| `--project` `<PROJECT>` | — | Workspace project the group is in. Without it, a workspace supervisor takes the group as `project/group` |
 
 <!-- END: zaz restart-group -->
 
@@ -970,10 +988,12 @@ service restarts without the others of its group, and skips its
 restarts the groups behind its group through
 [`depends_on`](configuration.md#dependency-order).
 
-Against a workspace supervisor, name the group as `<project>/<group>`.
+Against a workspace supervisor, name the group as `<project>/<group>` or with
+`--project`. See [Workspace projects](#workspace-projects).
 
-Exits `1` when no daemon is running on the resolved socket, when the group or
-the process does not exist, or when the daemon API returns an error.
+Exits `1` when no daemon is running on the resolved socket, when the project,
+group, or process does not exist, when `--project` is given outside a
+workspace, or when the daemon API returns an error.
 
 <!-- BEGIN: zaz restart-process -->
 Alias: `rp`
@@ -984,6 +1004,12 @@ Alias: `rp`
 |----------|----------|-------------|
 | `GROUP` | yes | Group the process is in |
 | `PROCESS` | yes | Task or service to restart |
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--project` `<PROJECT>` | — | Workspace project the group is in. Without it, a workspace supervisor takes the group as `project/group` |
 
 <!-- END: zaz restart-process -->
 

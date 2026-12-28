@@ -36,6 +36,15 @@ command = "sleep 60"
 env_command = "printf ''"
 
 [[group]]
+name = "web/ui"
+patterns = []
+env = { SLASHED_KEY = "zz-val-slashed" }
+
+[[group.task]]
+name = "noop"
+command = "true"
+
+[[group]]
 name = "plain"
 patterns = []
 
@@ -139,6 +148,21 @@ fn env_narrows_to_a_group_and_rejects_an_unknown_one() {
     let output = project.env(&["nope"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr_string(&output).contains("no group named 'nope'"));
+}
+
+/// Outside a workspace a `/` is part of a group's name. Catches a client that splits a name before
+/// it knows what daemon it talks to.
+#[test]
+fn env_shows_a_group_whose_name_holds_a_slash() {
+    let project = Project::start();
+
+    let output = project.env(&["web/ui"]);
+    let stdout = stdout_string(&output);
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_string(&output));
+    assert!(stdout.contains("group web/ui"), "{stdout}");
+    assert!(stdout.contains("SLASHED_KEY"), "{stdout}");
+    assert!(!stdout.contains("group api"), "{stdout}");
 }
 
 #[test]

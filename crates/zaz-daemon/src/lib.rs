@@ -33,7 +33,7 @@ mod time;
 
 pub use api::{
     is_unknown_request_error, ApiRequest, ApiResponse, EngineCommand, LogLine, LogSource,
-    NumberedForm, NumberedLine, OutputKind,
+    NumberedForm, NumberedLine, OutputKind, NOT_IN_WORKSPACE_MODE,
 };
 pub use daemon_lock::{DaemonLock, LockHolder, LockProbe};
 pub use engine::Engine;

@@ -23,6 +23,7 @@ use zaz_process::{CancelHandle, DaemonLauncher, LaunchHandle, KILL_GRACE, TERMIN
 mod env_view;
 mod lifeline;
 mod logfmt;
+mod member_target;
 mod signals;
 mod startup;
 mod status_view;
@@ -30,6 +31,7 @@ mod supervisor;
 
 use lifeline::Lifeline;
 use logfmt::{LineFormat, LogFormats, WithPid};
+use member_target::{probe_kind, resolve_member_target, DaemonKind};
 use signals::{ShutdownSignal, ShutdownSignals};
 use startup::{
     busy_note, check_daemon_availability, is_already_running, lock_socket, print_load_error,
@@ -646,14 +648,18 @@ async fn try_main() -> Result<()> {
                 cli.socket.clone(),
                 &current_dir,
             )?;
-            show_env(&target, group.as_deref(), project).await
+            show_env(&target, group, project).await
         }
         Some(Commands::Restart) => {
             let (launch, guard) = prepare_launch(&cli, &current_dir)?;
             _log_guard = guard;
             restart_daemon(&launch).await
         }
-        Some(Commands::RestartGroup { group, all: _ }) => {
+        Some(Commands::RestartGroup {
+            group,
+            all: _,
+            project,
+        }) => {
             prepare_log_files(&explicit_log_paths)?;
             _log_guard = init_tracing(
                 cli.debug,
@@ -666,9 +672,13 @@ async fn try_main() -> Result<()> {
                 cli.socket.clone(),
                 &current_dir,
             )?;
-            restart_group(&target, group).await
+            restart_group(&target, group, project).await
         }
-        Some(Commands::RestartProcess { group, process }) => {
+        Some(Commands::RestartProcess {
+            group,
+            process,
+            project,
+        }) => {
             prepare_log_files(&explicit_log_paths)?;
             _log_guard = init_tracing(
                 cli.debug,
@@ -681,7 +691,7 @@ async fn try_main() -> Result<()> {
                 cli.socket.clone(),
                 &current_dir,
             )?;
-            restart_process(&target, group, process).await
+            restart_process(&target, group, process, project).await
         }
         Some(Commands::Stop) => {
             prepare_log_files(&explicit_log_paths)?;
@@ -1837,14 +1847,40 @@ async fn show_status(target: &DaemonTarget, timestamps: bool) -> Result<()> {
 /// Print the key names the running config loaded, never values.
 async fn show_env(
     target: &DaemonTarget,
-    group: Option<&str>,
+    group: Option<String>,
     project: Option<String>,
 ) -> Result<()> {
+    const VERB: &str = "show-env request";
+
     let mut client = connect_for_query(target, "").await?;
+
+    // Only these two forms read differently in a workspace. Any other is sent as typed, so a daemon
+    // too old to say what it is still answers it.
+    let slashed = group.as_deref().is_some_and(|name| name.contains('/'));
+    let (project, group) = if project.is_some() || slashed {
+        match probe_kind(&mut client).await? {
+            DaemonKind::Single { config_path } => {
+                if project.is_some() {
+                    return Err(project_outside_workspace(target, &config_path, VERB));
+                }
+                (None, group)
+            }
+            DaemonKind::Supervisor => match group {
+                Some(name) => {
+                    let (project, name) = resolve_member_target(project, name)
+                        .map_err(|message| anyhow::anyhow!("{VERB} failed: {message}"))?;
+                    (Some(project), Some(name))
+                }
+                None => (project, None),
+            },
+        }
+    } else {
+        (project, group)
+    };
 
     match client.request(&ApiRequest::GetEnv { project }).await? {
         ApiResponse::Env { report } => {
-            print!("{}", env_view::render(&report, group)?);
+            print!("{}", env_view::render(&report, group.as_deref())?);
             Ok(())
         }
         ApiResponse::Error { message }
@@ -1855,39 +1891,75 @@ async fn show_env(
             }
             .into())
         }
-        other => handle_daemon_response(other, "show-env request", ""),
+        other => handle_daemon_response(other, VERB, ""),
     }
 }
 
-/// A `group` of `None` stands for `--all`. clap requires exactly one of the two.
-async fn restart_group(target: &DaemonTarget, group: Option<String>) -> Result<()> {
-    send_restart(target, group_restart_request(group), "restart-group").await
+/// A `group` of `None` stands for `--all`. clap requires exactly one of the two, and takes no
+/// `project` with `--all`.
+async fn restart_group(
+    target: &DaemonTarget,
+    group: Option<String>,
+    project: Option<String>,
+) -> Result<()> {
+    let scoped = project.is_some();
+    let request = group_restart_request(group, project);
+    send_restart(target, request, scoped, "restart-group").await
 }
 
-async fn restart_process(target: &DaemonTarget, group: String, process: String) -> Result<()> {
+async fn restart_process(
+    target: &DaemonTarget,
+    group: String,
+    process: String,
+    project: Option<String>,
+) -> Result<()> {
+    let scoped = project.is_some();
     let request = ApiRequest::RestartProcess {
         group,
         process,
-        project: None,
+        project,
     };
-    send_restart(target, request, "restart-process").await
+    send_restart(target, request, scoped, "restart-process").await
 }
 
 /// The request that restarts `group`, or every group when there is none.
-fn group_restart_request(group: Option<String>) -> ApiRequest {
+fn group_restart_request(group: Option<String>, project: Option<String>) -> ApiRequest {
     match group {
-        Some(name) => ApiRequest::RestartGroup {
-            name,
-            project: None,
-        },
+        Some(name) => ApiRequest::RestartGroup { name, project },
         None => ApiRequest::RestartAll,
     }
 }
 
-async fn send_restart(target: &DaemonTarget, request: ApiRequest, verb: &str) -> Result<()> {
+/// `scoped` says that `request` names a project. A daemon outside a workspace ignores that field
+/// and would restart its own group of the same name, so such a request is refused before it is sent.
+async fn send_restart(
+    target: &DaemonTarget,
+    request: ApiRequest,
+    scoped: bool,
+    verb: &str,
+) -> Result<()> {
     let mut client = connect_or_no_daemon(target).await?;
+    if scoped {
+        if let DaemonKind::Single { config_path } = probe_kind(&mut client).await? {
+            return Err(project_outside_workspace(target, &config_path, verb));
+        }
+    }
+
     let response = client.request(&request).await?;
     handle_daemon_response(response, verb, "OK")
+}
+
+fn project_outside_workspace(
+    target: &DaemonTarget,
+    config_path: &str,
+    verb: &str,
+) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{verb} failed: --project names a project of a workspace, and the daemon at {} serves only \
+         {config_path}; pass the workspace's socket with --socket. Without --project, this command \
+         acts on {config_path}",
+        target.socket().display()
+    )
 }
 
 /// What a stop found at a socket.

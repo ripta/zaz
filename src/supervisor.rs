@@ -26,10 +26,11 @@ use tokio::sync::{mpsc, oneshot};
 use zaz_daemon::{
     socket_path_for_config, ApiRequest, ApiResponse, Client, DaemonError, DaemonState,
     DaemonStatus, EngineCommand, GroupState, GroupStatus, LoadError, MemberError, MemberState,
-    Server,
+    Server, NOT_IN_WORKSPACE_MODE,
 };
 use zaz_process::LaunchHandle;
 
+use crate::member_target::resolve_member_target;
 use crate::signals::ShutdownSignals;
 use crate::startup::{
     busy_note, check_daemon_availability, lock_socket, reap_spawned, request_shutdown,
@@ -154,29 +155,18 @@ fn collision_error(token: &str, failed: &Path, other: &Path) -> LoadError {
     )
 }
 
-/// Split a `project/group` qualified name on the first `/`. Both halves must be
-/// non-empty; the group half may itself contain `/`.
-fn parse_qualified(qualified: &str) -> Result<(&str, &str), String> {
-    match qualified.split_once('/') {
-        Some((project, rest)) if !project.is_empty() && !rest.is_empty() => Ok((project, rest)),
-        _ => Err(format!(
-            "malformed qualified name '{}': expected 'project/group'",
-            qualified
-        )),
-    }
-}
+/// The target of a restart. A bare name can be a group given without its project, so that error
+/// also says how to name the project apart. MCP clients read it too, so it names the request's
+/// field beside the CLI's flag.
+fn restart_target(project: Option<String>, group: String) -> Result<(String, String), String> {
+    let apart = project.is_some();
 
-/// Resolve a routing target into `(project, bare_name)`. A structured `project`
-/// field wins; otherwise the `field` string is parsed as `project/name` so the
-/// CLI's `project/group` shorthand still routes. The same string thus works
-/// against both a supervisor, which splits it here, and a single daemon, which
-/// treats it literally because it never calls this.
-fn resolve_target(project: Option<String>, field: String) -> Result<(String, String), String> {
-    match project {
-        Some(p) if !p.is_empty() => Ok((p, field)),
-        Some(_) => Err("empty project token".to_string()),
-        None => parse_qualified(&field).map(|(p, rest)| (p.to_string(), rest.to_string())),
-    }
+    resolve_member_target(project, group).map_err(|message| {
+        if apart {
+            return message;
+        }
+        format!("{message}, or name the project apart from the group (set `project`, or pass --project)")
+    })
 }
 
 /// The later of two optional timestamps, preferring whichever is present.
@@ -719,10 +709,9 @@ impl Supervisor {
                 ApiResponse::error("run records are relayed by the supervisor loop"),
                 false,
             ),
-            ApiRequest::Identify | ApiRequest::GetLogsByNumber { .. } => (
-                ApiResponse::error("not supported in workspace mode yet"),
-                false,
-            ),
+            ApiRequest::Identify | ApiRequest::GetLogsByNumber { .. } => {
+                (ApiResponse::error(NOT_IN_WORKSPACE_MODE), false)
+            }
         }
     }
 
@@ -750,7 +739,7 @@ impl Supervisor {
             projects.push_str("; the workspace is still starting");
         }
 
-        let (project, group) = resolve_target(project, group).map_err(|_| {
+        let (project, group) = resolve_member_target(project, group).map_err(|_| {
             format!(
                 "workspace run record query requires a project (set `project`, or use \
                  'project/group' as the group); {projects}"
@@ -988,7 +977,7 @@ impl Supervisor {
     /// Route a group restart to the owning member, returning a response that
     /// re-qualifies the child's bare-name acknowledgement.
     async fn route_restart_group(&self, project: Option<String>, group: String) -> ApiResponse {
-        let (project, group) = match resolve_target(project, group) {
+        let (project, group) = match restart_target(project, group) {
             Ok(parts) => parts,
             Err(message) => return ApiResponse::error(message),
         };
@@ -1022,7 +1011,7 @@ impl Supervisor {
         group: String,
         process: String,
     ) -> ApiResponse {
-        let (project, _group) = match resolve_target(project, group) {
+        let (project, group) = match restart_target(project, group) {
             Ok(parts) => parts,
             Err(message) => return ApiResponse::error(message),
         };
@@ -1032,14 +1021,15 @@ impl Supervisor {
         };
 
         let forwarded = ApiRequest::RestartProcess {
-            group: _group,
+            group: group.clone(),
             process: process.clone(),
             project: None,
         };
         match forward(&member.socket_path, &forwarded).await {
-            Ok(ApiResponse::Ok { .. }) => {
-                ApiResponse::ok_with_message(format!("restarted '{}/{}'", project, process))
-            }
+            Ok(ApiResponse::Ok { .. }) => ApiResponse::ok_with_message(format!(
+                "restarted '{}' in group '{}/{}'",
+                process, project, group
+            )),
             Ok(ApiResponse::Error { message }) => {
                 ApiResponse::error(format!("project '{}': {}", project, message))
             }
@@ -1064,7 +1054,7 @@ impl Supervisor {
         exclude_silenced: Option<bool>,
     ) -> ApiResponse {
         let (project, name) =
-            match resolve_target(project, name) {
+            match resolve_member_target(project, name) {
                 Ok(parts) => parts,
                 Err(_) => return ApiResponse::error(
                     "workspace log query requires a project (set `project` or use 'project/name')",
@@ -1115,7 +1105,7 @@ impl Supervisor {
             Some(project) if !project.is_empty() => project,
             _ => {
                 return ApiResponse::error(
-                    "workspace environment query requires a project (set `project`, or pass --project to `zaz show-env`)",
+                    "workspace environment query requires a project (set `project`, or pass --project or `project/group` to `zaz show-env`)",
                 )
             }
         };
@@ -1647,20 +1637,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_qualified_splits_on_first_slash() {
-        assert_eq!(parse_qualified("a/b"), Ok(("a", "b")));
-        // Group names may legally contain '/'; only the first split matters.
-        assert_eq!(parse_qualified("proj/a/b"), Ok(("proj", "a/b")));
-    }
-
-    #[test]
-    fn parse_qualified_rejects_malformed() {
-        assert!(parse_qualified("nogroup").is_err());
-        assert!(parse_qualified("/g").is_err());
-        assert!(parse_qualified("p/").is_err());
-    }
-
-    #[test]
     fn check_token_uniqueness_passes_for_distinct_tokens() {
         let mut sup = test_supervisor();
         sup.members.push(member("api", "/repo/api/zaz.toml"));
@@ -1998,6 +1974,25 @@ mod tests {
         }
     }
 
+    /// A client tells a supervisor from a single daemon by this exact reply. Every release has sent
+    /// it, so its text must not change.
+    #[tokio::test]
+    async fn identify_is_answered_as_not_supported_booting_or_not() {
+        let mut sup = test_supervisor();
+
+        for booting in [true, false] {
+            sup.booting = booting;
+            let (response, _) = sup.handle_request(ApiRequest::Identify).await;
+
+            match response {
+                ApiResponse::Error { message } => {
+                    assert_eq!(message, "not supported in workspace mode yet")
+                }
+                other => panic!("expected Error, got {other:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn env_request_needs_a_known_project() {
         let mut sup = test_supervisor();
@@ -2059,22 +2054,6 @@ mod tests {
             ApiResponse::Error { message } => assert!(message.contains("unknown project 'nope'")),
             other => panic!("expected Error, got {:?}", other),
         }
-    }
-
-    #[test]
-    fn resolve_target_prefers_field_then_shorthand() {
-        // Structured field wins; the string stays a bare name.
-        assert_eq!(
-            resolve_target(Some("web".to_string()), "g".to_string()),
-            Ok(("web".to_string(), "g".to_string()))
-        );
-        // No field: parse the `project/group` shorthand.
-        assert_eq!(
-            resolve_target(None, "web/g".to_string()),
-            Ok(("web".to_string(), "g".to_string()))
-        );
-        // No field and no separator is rejected.
-        assert!(resolve_target(None, "bare".to_string()).is_err());
     }
 
     #[tokio::test]
