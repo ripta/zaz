@@ -264,8 +264,11 @@ mod tests {
         a
     }
 
+    /// An engine that never kills a run it stops within the time a test takes. A stop then lasts
+    /// until the test lets the task die, however slow the machine is.
     async fn started_engine(groups: Vec<Group>) -> KillOnDrop {
         let mut engine = create_test_engine(groups);
+        engine.set_stop_grace(Duration::from_secs(600));
         engine.startup().await.unwrap();
         engine
     }
@@ -516,7 +519,8 @@ mod tests {
         let cut = stubborn.command.find("; echo run").unwrap();
         stubborn.command = format!("trap '' TERM{}", &stubborn.command[cut..]);
         let b = group_with("b", &[], vec![stubborn, probes.task("other")]);
-        let mut engine = started_engine(vec![b]).await;
+        let mut engine = create_test_engine(vec![b]);
+        engine.startup().await.unwrap();
         probes.started(&mut engine, "stubborn", 1).await;
         probes.started(&mut engine, "other", 1).await;
 

@@ -1538,6 +1538,9 @@ pub struct Engine {
     /// How long a run on `"auto"` goes before its warning. Tests shorten it.
     warn_after: Duration,
 
+    /// How long a run has between the SIGTERM and the SIGKILL of its stop. Tests lengthen it.
+    stop_grace: Duration,
+
     /// Set when this engine runs tasks only, for `zaz run-tasks`.
     console: Option<Console>,
 
@@ -2319,6 +2322,7 @@ impl Engine {
             stop_cause: Arc::default(),
             runs: HashMap::new(),
             warn_after: WARN_AFTER,
+            stop_grace: TERMINATE_GRACE,
             console: task_only.then(|| Console::new(Box::new(std::io::stdout()), log_format)),
             ledger,
             ledger_pruned_at: Instant::now(),
@@ -2405,6 +2409,12 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn set_warn_after(&mut self, warn_after: Duration) {
         self.warn_after = warn_after;
+    }
+
+    /// Give each run started from here on `stop_grace` between the signals of its stop.
+    #[cfg(test)]
+    pub(crate) fn set_stop_grace(&mut self, stop_grace: Duration) {
+        self.stop_grace = stop_grace;
     }
 
     /// Mirror the record of this run's process groups to `path`, for a later daemon to read if
@@ -3170,7 +3180,14 @@ impl Engine {
         // No worker listens, so a restart finds this run's completion on its way. The record keeps
         // the files for the rerun.
         let limit = self.run_limit(group_name, task_name);
-        let (run, _) = RunRecord::new(group_name, task_name, limit, files, self.warn_after);
+        let (run, _) = RunRecord::new(
+            group_name,
+            task_name,
+            limit,
+            files,
+            self.warn_after,
+            self.stop_grace,
+        );
         self.runs.insert(task_id.clone(), run);
 
         if let Some(held) = &self.silenced_runs {
@@ -3279,7 +3296,14 @@ impl Engine {
             executor.with_spawn_hook(self.ledger.hook(format!("{group_name}/{task_name}")));
 
         let limit = self.run_limit(group_name, task_name);
-        let (run, watch) = RunRecord::new(group_name, task_name, limit, files, self.warn_after);
+        let (run, watch) = RunRecord::new(
+            group_name,
+            task_name,
+            limit,
+            files,
+            self.warn_after,
+            self.stop_grace,
+        );
         self.runs.insert(task_id.clone(), run);
 
         let ctx = TaskExecutionContext {
@@ -12431,6 +12455,7 @@ command = "true"
                 limits::RunLimit::Auto,
                 &RunFiles::every(),
                 WARN_AFTER,
+                TERMINATE_GRACE,
             )
             .1,
             console: None,
