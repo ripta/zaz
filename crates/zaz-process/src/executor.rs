@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::signal::unix::{signal, Signal as UnixSignal, SignalKind};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -21,6 +21,13 @@ const OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 /// How often a run whose leader has exited looks for a stop of its registry.
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// How much of the output of a process that outlived its run is thrown away at a time. A pipe holds
+/// no more than this on the systems zaz runs on.
+const DISCARD_CHUNK: usize = 64 * 1024;
+
+/// How long to wait between two chunks. It bounds what a process that prints without pause costs.
+const DISCARD_PAUSE: Duration = Duration::from_millis(10);
 
 /// Output from a command execution.
 #[derive(Debug, Clone)]
@@ -490,7 +497,10 @@ impl StreamingRun {
     }
 }
 
-/// Read one pipe of a command to its end, sending each line on.
+/// Read one pipe of a command to its end, sending each line on until the run is over.
+///
+/// The run is over once the receiver is gone. The end of the run is looked for during a line too,
+/// since a process left behind may never end the one it is printing.
 ///
 /// Bytes that are not UTF-8 are replaced, not treated as an error. A reader that stopped at them
 /// would close the pipe, and the command would die at its next write.
@@ -501,7 +511,14 @@ async fn read_lines(pipe: impl AsyncRead + Unpin, lines: mpsc::UnboundedSender<S
     loop {
         line.clear();
 
-        match reader.read_until(b'\n', &mut line).await {
+        let read = tokio::select! {
+            biased;
+
+            _ = lines.closed() => break,
+            read = reader.read_until(b'\n', &mut line) => read,
+        };
+
+        match read {
             Ok(0) => return,
             Ok(_) => {}
             Err(e) => {
@@ -513,6 +530,21 @@ async fn read_lines(pipe: impl AsyncRead + Unpin, lines: mpsc::UnboundedSender<S
         let text = line.strip_suffix(b"\n").unwrap_or(&line);
         let text = text.strip_suffix(b"\r").unwrap_or(text);
         let _ = lines.send(String::from_utf8_lossy(text).into_owned());
+    }
+
+    drop(line);
+    discard(reader.into_inner()).await;
+}
+
+/// Read a pipe to its end and keep nothing.
+///
+/// A process the run left behind may still hold the pipe. Closing it would kill that process at its
+/// next write, and leaving it unread would block the process once the pipe is full.
+async fn discard(mut pipe: impl AsyncRead + Unpin) {
+    let mut chunk = vec![0; DISCARD_CHUNK];
+
+    while let Ok(1..) = pipe.read(&mut chunk).await {
+        tokio::time::sleep(DISCARD_PAUSE).await;
     }
 }
 
