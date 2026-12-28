@@ -8,6 +8,7 @@ use crate::{ProcessError, SignalHandler};
 use nix::sys::signal::Signal;
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
@@ -18,9 +19,6 @@ use tokio::time::Instant;
 /// How long a finished command's output readers get to reach EOF before they are told to take what
 /// is left in the pipes and stop.
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(250);
-
-/// How long a reader waits for more once it has been told to stop at what is left in its pipe.
-const LAST_READ_WAIT: Duration = Duration::from_millis(20);
 
 /// How many lines of output wait for whoever takes them. A command that prints faster than that
 /// blocks on its full pipe, as a service does.
@@ -453,7 +451,7 @@ impl StreamingRun {
 /// The end of the run is looked for during a line, and while the queue is full. A process left
 /// behind may never end the line it is printing.
 async fn read_output(
-    pipe: impl AsyncRead + Unpin,
+    pipe: impl AsyncRead + AsRawFd + Unpin,
     kind: fn(String) -> OutputLine,
     lines: mpsc::Sender<OutputLine>,
     closing: watch::Receiver<bool>,
@@ -476,12 +474,12 @@ async fn read_output(
 
 /// Send each line of a pipe on, until the pipe ends.
 ///
-/// Once `closing` is set, only what the pipe can already hold is taken. Something the command left
+/// Once `closing` is set, only what the pipe holds by then is taken. Something the command left
 /// behind may hold the pipe open, and print to it without end.
 ///
 /// Bytes that are not UTF-8 are replaced, not treated as an error. A reader that stopped at them
 /// would close the pipe, and the command would die at its next write.
-async fn forward_lines<R: AsyncRead + Unpin>(
+async fn forward_lines<R: AsyncRead + AsRawFd + Unpin>(
     reader: &mut BufReader<R>,
     kind: fn(String) -> OutputLine,
     lines: mpsc::Sender<OutputLine>,
@@ -492,7 +490,8 @@ async fn forward_lines<R: AsyncRead + Unpin>(
 
     while left != Some(0) {
         if left.is_none() && *closing.borrow() {
-            left = Some(reader.buffer().len() + PIPE_CAPACITY);
+            left = Some(reader.buffer().len() + unread_bytes(reader.get_ref()));
+            continue;
         }
 
         let read = tokio::select! {
@@ -503,7 +502,6 @@ async fn forward_lines<R: AsyncRead + Unpin>(
                 Ok(()) => continue,
                 Err(_) => break,
             },
-            _ = tokio::time::sleep(LAST_READ_WAIT), if left.is_some() => break,
         };
 
         let held = match read {
@@ -532,6 +530,22 @@ async fn forward_lines<R: AsyncRead + Unpin>(
     if !line.is_empty() {
         let _ = lines.send(kind(line_text(&line))).await;
     }
+}
+
+/// How many bytes wait in a pipe to be read.
+fn unread_bytes(pipe: &impl AsRawFd) -> usize {
+    let mut waiting: libc::c_int = 0;
+
+    // SAFETY: `pipe` is borrowed, so its descriptor is open for the whole call. FIONREAD writes one
+    // int, and `waiting` is a valid and writable one.
+    let asked = unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut waiting) };
+    if asked == -1 {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(%error, "could not tell how much output a command left behind");
+        return 0;
+    }
+
+    usize::try_from(waiting).unwrap_or(0)
 }
 
 /// The text of a line without its line ending.
@@ -883,7 +897,10 @@ pub(super) mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_ends_when_its_leader_exits_under_a_flood_of_output() {
         let run = Executor::new(None)
-            .spawn_streaming("while :; do echo y; sleep 0.005; done & sleep 0.3")
+            .spawn_streaming(
+                "perl -e '$| = 1; while (1) { print \"y\\n\"; select(undef, undef, undef, 0.005) }' & \
+                 sleep 0.3",
+            )
             .unwrap();
         let _group = KillGroup(run.pgid().unwrap());
         let (tx, mut rx) = output_channel();
