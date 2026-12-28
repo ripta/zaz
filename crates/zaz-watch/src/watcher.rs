@@ -151,14 +151,15 @@ impl Watcher {
 
     /// Start watching a directory and everything under it.
     pub fn watch(&mut self, path: &Path) -> Result<(), WatchError> {
+        let root = Root::new(path);
+
         self.watcher
-            .watch(path, RecursiveMode::Recursive)
+            .watch(&root.reported, RecursiveMode::Recursive)
             .map_err(|e| WatchError::WatchPath {
                 path: path.to_path_buf(),
                 source: e,
             })?;
 
-        let root = Root::new(path);
         if !self.rule.roots.contains(&root) {
             self.rule.roots.push(root);
         }
@@ -314,7 +315,14 @@ impl Watcher {
         let mut parents: HashMap<PathBuf, PathBuf> = HashMap::new();
 
         while let Ok((at, result)) = self.receiver.try_recv() {
-            let Ok(event) = result else { continue };
+            let event = match result {
+                Ok(event) => event,
+                Err(error) => {
+                    // One directory that cannot be watched does not stop the rest of the tree.
+                    tracing::warn!(%error, "part of a watched tree is not watched");
+                    continue;
+                }
+            };
 
             if event.need_rescan() {
                 self.changes.lost_events = self.changes.lost_events.max(Some(at));

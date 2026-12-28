@@ -1,4 +1,4 @@
-msrv = "1.88"
+msrv = "1.91"
 
 # zaz reaps every process of a command by pid. Tokio's handles would hand a pid zaz has reaped to
 # tokio's own reaper, which could then take the status of whatever reused it.
