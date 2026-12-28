@@ -5072,12 +5072,9 @@ impl Engine {
             return Ok(());
         }
 
-        Err(DaemonError::TaskFailed {
-            task: process_name.to_string(),
-            error: format!(
-                "process '{}' not found in group '{}'",
-                process_name, group_name
-            ),
+        Err(DaemonError::ProcessNotFound {
+            group: group_name.to_string(),
+            process: process_name.to_string(),
         })
     }
 
@@ -6224,6 +6221,25 @@ mod tests {
         match engine.handle_request(ApiRequest::Identify).await {
             ApiResponse::Identity { config_path } => assert_eq!(config_path, expected),
             other => panic!("expected Identity, got {:?}", other),
+        }
+    }
+
+    /// Catches a process that does not exist being reported as a task that ran and failed.
+    #[tokio::test]
+    async fn restarting_an_unknown_process_does_not_report_a_failed_task() {
+        let mut engine = create_test_engine(vec![test_group("web", &["build"])]);
+
+        let request = ApiRequest::RestartProcess {
+            group: "web".to_string(),
+            process: "nope".to_string(),
+            project: None,
+        };
+        match engine.handle_request(request).await {
+            ApiResponse::Error { message } => assert_eq!(
+                message,
+                "failed to restart 'nope' in group 'web': process 'nope' not found in group 'web'"
+            ),
+            other => panic!("expected Error, got {:?}", other),
         }
     }
 
