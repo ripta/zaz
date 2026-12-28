@@ -446,16 +446,47 @@ fn parse_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRecord> {
     })
 }
 
-/// The records of `kinds` in the store at `path`, newest first.
-pub fn read_records(path: &Path, kinds: &[RecordKind]) -> Result<Vec<StoredRecord>, RecordsError> {
+/// A store opened to be read. The connection closes before the lock is let go.
+struct Reading {
+    conn: Connection,
+    _lock: Flock<File>,
+}
+
+/// Open the store at `path` to read it. None when its writer has yet to finish creating it.
+fn open_for_read(path: &Path) -> Result<Option<Reading>, RecordsError> {
     let limits = Limits::default();
-    let _lock = lock_file(&lock_path(path), Hold::Shared, false, limits.lock_wait)?;
+    let lock = lock_file(&lock_path(path), Hold::Shared, false, limits.lock_wait)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = open_db(path, flags, &limits)?;
+    let reading = Reading { conn, _lock: lock };
 
-    if check_version(path, &conn)? < CURRENT_VERSION {
-        return Ok(Vec::new());
+    if check_version(path, &reading.conn)? < CURRENT_VERSION {
+        return Ok(None);
     }
+
+    Ok(Some(reading))
+}
+
+fn select(
+    path: &Path,
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<StoredRecord>, RecordsError> {
+    let mut statement = conn.prepare(sql).map_err(sql_error(path))?;
+    let rows = statement
+        .query_map(params, parse_row)
+        .map_err(sql_error(path))?;
+
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error(path))
+}
+
+/// The records of `kinds` in the store at `path`, newest first.
+pub fn read_records(path: &Path, kinds: &[RecordKind]) -> Result<Vec<StoredRecord>, RecordsError> {
+    let Some(reading) = open_for_read(path)? else {
+        return Ok(Vec::new());
+    };
 
     let wanted: Vec<&str> = kinds
         .iter()
@@ -463,15 +494,52 @@ pub fn read_records(path: &Path, kinds: &[RecordKind]) -> Result<Vec<StoredRecor
         .map(|kind| kind.as_str())
         .collect();
     let marks = vec!["?"; wanted.len()].join(", ");
-    let mut select = conn
-        .prepare(&format!(
-            "SELECT * FROM records WHERE kind IN ({marks}) ORDER BY id DESC"
-        ))
-        .map_err(sql_error(path))?;
-    let rows = select
-        .query_map(params_from_iter(wanted), parse_row)
-        .map_err(sql_error(path))?;
 
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error(path))
+    select(
+        path,
+        &reading.conn,
+        &format!("SELECT * FROM records WHERE kind IN ({marks}) ORDER BY id DESC"),
+        params_from_iter(wanted),
+    )
+}
+
+/// The records of one process in the store at `path`, newest first. None when there is no store
+/// file, which is not the same as a store that cannot be read.
+///
+/// `page` keeps only the records with an id below its first value, and at most as many as its
+/// second.
+pub(super) fn read_process(
+    path: &Path,
+    kind: RecordKind,
+    group: &str,
+    name: &str,
+    page: Option<(Option<i64>, usize)>,
+) -> Result<Option<Vec<StoredRecord>>, RecordsError> {
+    if !path.try_exists().map_err(io_error(path))? {
+        return Ok(None);
+    }
+    let Some(reading) = open_for_read(path)? else {
+        return Ok(Some(Vec::new()));
+    };
+
+    let (before, limit) = match page {
+        Some((before, limit)) => (before, i64::try_from(limit).unwrap_or(i64::MAX)),
+        // SQLite reads a negative limit as none.
+        None => (None, -1),
+    };
+
+    select(
+        path,
+        &reading.conn,
+        "SELECT * FROM records WHERE kind = ?1 AND group_name = ?2 AND name = ?3 AND id < ?4
+         ORDER BY id DESC LIMIT ?5",
+        params![
+            kind.as_str(),
+            group,
+            name,
+            before.unwrap_or(i64::MAX),
+            limit
+        ],
+    )
+    .map(Some)
 }

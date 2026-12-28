@@ -1,6 +1,7 @@
 //! API request and response types.
 
 use crate::env_report::EnvReport;
+use crate::records::{Outcomes, RecordTarget, RecordsReport};
 use crate::state::DaemonState;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
@@ -251,6 +252,31 @@ pub enum ApiRequest {
         project: Option<String>,
     },
 
+    /// Read the run records of one task, service, or group, with the figures computed from them.
+    /// A daemon answers this whether or not its config loaded.
+    GetRecords {
+        kind: RecordTarget,
+        /// Group name. A supervisor also takes `project/group` here.
+        group: String,
+        /// The task or service. A group takes none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Workspace project token selecting which member daemon to query. A single-config
+        /// daemon ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        /// The most records to return: 100 when unset, and never more than 1,000. 0 asks for
+        /// the figures alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+        /// Return only records with an id below this. The figures are not affected.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<i64>,
+        /// Which outcomes the figures cover. Unset covers successes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcomes: Option<Outcomes>,
+    },
+
     /// Report the config the daemon is serving, for identity verification.
     Identify,
 
@@ -340,6 +366,9 @@ pub enum ApiResponse {
 
     /// The key names the running config loaded, with their sources.
     Env { report: EnvReport },
+
+    /// The run records of one task, service, or group.
+    Records { report: RecordsReport },
 
     /// Identity of the config a daemon is serving (canonical path).
     Identity { config_path: String },

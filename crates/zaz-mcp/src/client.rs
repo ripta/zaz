@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use zaz_config::Config;
 use zaz_daemon::{
     discover_config_upward, is_unknown_request_error, ApiRequest, ApiResponse, Client, DaemonState,
-    EnvReport, LogLine,
+    EnvReport, LogLine, RecordsReport,
 };
 
 use crate::error::McpError;
@@ -103,6 +103,39 @@ fn env_from_response(response: ApiResponse) -> Result<EnvReport, McpError> {
         ApiResponse::Error { message } => Err(McpError::UnexpectedResponse(message)),
         other => Err(McpError::UnexpectedResponse(format!(
             "expected Env, got {:?}",
+            other
+        ))),
+    }
+}
+
+/// Fetch run records and the figures computed from them.
+///
+/// `request` is an [`ApiRequest::GetRecords`]. An older daemon answers an unknown-request error,
+/// which becomes [`McpError::DaemonTooOld`].
+pub async fn fetch_records(
+    socket_path: &Path,
+    request: &ApiRequest,
+) -> Result<RecordsReport, McpError> {
+    let mut client = open_client(socket_path).await?;
+    let response = client.request(request).await?;
+
+    records_from_response(response)
+}
+
+fn records_from_response(response: ApiResponse) -> Result<RecordsReport, McpError> {
+    match response {
+        ApiResponse::Records { report } => Ok(report),
+        ApiResponse::Error { message } if is_unknown_request_error(&message, "get_records") => {
+            Err(McpError::DaemonTooOld {
+                feature: "run records",
+            })
+        }
+        ApiResponse::Error { message } => Err(McpError::DaemonRefused {
+            operation: "get_records",
+            message,
+        }),
+        other => Err(McpError::UnexpectedResponse(format!(
+            "expected Records, got {:?}",
             other
         ))),
     }
@@ -276,6 +309,26 @@ mod tests {
         assert!(matches!(
             env_from_response(refused),
             Err(McpError::UnexpectedResponse(message)) if message == "unknown project 'x'"
+        ));
+    }
+
+    #[test]
+    fn an_older_daemon_is_too_old_for_run_records_directly_and_through_a_supervisor() {
+        let older = "invalid request: unknown variant `get_records`, expected one of `status`";
+        for message in [older.to_string(), format!("project 'api': {older}")] {
+            assert!(
+                matches!(
+                    records_from_response(ApiResponse::error(message)),
+                    Err(McpError::DaemonTooOld { .. })
+                ),
+                "{older}"
+            );
+        }
+
+        let refused = ApiResponse::error("unknown project 'x'; projects: a");
+        assert!(matches!(
+            records_from_response(refused),
+            Err(McpError::DaemonRefused { message, .. }) if message.starts_with("unknown project")
         ));
     }
 

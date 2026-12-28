@@ -20,7 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use support::{
     assert_subscribe_requests_are_rejected, await_log_lines, get_logs_by_number_response,
-    get_logs_response, zaz_command,
+    get_logs_response, send_raw_lines, zaz_command,
 };
 use tempfile::TempDir;
 use zaz_daemon::{socket_path_for_config, ApiResponse, NumberedForm};
@@ -1440,4 +1440,38 @@ fn workspace_member_whose_source_fails_is_named_and_recovers_on_reload() {
     assert!(!status.contains("Member error:"), "{status}");
 
     cleanup(&ws, &[&ws.ws_socket, &healthy_sock, &failing_sock]);
+}
+
+/// The supervisor holds no records, so a read names a project and that member answers.
+#[test]
+fn run_records_are_read_from_the_member_the_request_names() {
+    let ws = Workspace::new();
+    let (_, a_sock, b_sock) = start_two_members(&ws);
+    let read = |fields: &str| {
+        let request = format!(r#"{{"type":"get_records","kind":"service",{fields}}}"#);
+        send_raw_lines(&ws.ws_socket, &[&request]).remove(0)
+    };
+
+    for fields in [
+        r#""project":"b","group":"g","name":"d""#,
+        r#""group":"b/g","name":"d""#,
+    ] {
+        match read(fields) {
+            ApiResponse::Records { report } => {
+                assert_eq!(report.project.as_deref(), Some("b"), "{fields}");
+                assert_eq!(report.group, "g", "{fields}");
+            }
+            other => panic!("{fields}: expected records, got {other:?}"),
+        }
+    }
+
+    match read(r#""group":"g","name":"d""#) {
+        ApiResponse::Error { message } => {
+            assert!(message.contains("requires a project"), "{message}");
+            assert!(message.contains("projects: a, b"), "{message}");
+        }
+        other => panic!("expected an error, got {other:?}"),
+    }
+
+    cleanup(&ws, &[&ws.ws_socket, &a_sock, &b_sock]);
 }

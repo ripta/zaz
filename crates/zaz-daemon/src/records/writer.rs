@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 
 use super::retention;
 use super::store::{sql_error, Store};
-use super::{Limits, Record, WriterKind};
+use super::{Limits, Record, RecordingReport, RecordingState, WriterKind};
 use crate::error::RecordsError;
 use crate::time::EpochMillis;
 
@@ -42,16 +42,22 @@ struct Shared {
     /// Records lost to a full channel or a full backlog.
     dropped: AtomicU64,
 
-    /// Why recording is unavailable, while it is.
-    unavailable: Mutex<Option<String>>,
+    health: Mutex<Health>,
 }
 
 impl Shared {
-    fn unavailable(&self) -> MutexGuard<'_, Option<String>> {
-        self.unavailable
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn health(&self) -> MutexGuard<'_, Health> {
+        self.health.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+#[derive(Default)]
+struct Health {
+    /// Why recording is unavailable, while it is.
+    problem: Option<String>,
+
+    /// When recording last became unavailable, or last became available.
+    since: EpochMillis,
 }
 
 struct Handle {
@@ -60,19 +66,88 @@ struct Handle {
     done: Mutex<Option<oneshot::Receiver<()>>>,
     writer: WriterKind,
     flush: Duration,
+    path: PathBuf,
 }
 
 /// Takes the record of each run and has it written. The default takes none.
-#[derive(Clone, Default)]
-pub struct Recorder(Option<Arc<Handle>>);
+#[derive(Clone)]
+pub struct Recorder {
+    handle: Option<Arc<Handle>>,
+
+    /// Why there is no handle, when there is none.
+    off: RecordingReport,
+}
+
+/// What a read of the records needs from the recorder, as it was when the read was asked for.
+pub(crate) struct RecordsReader {
+    /// None when this process has no store to read.
+    pub(crate) path: Option<PathBuf>,
+
+    pub(crate) recording: RecordingReport,
+    pub(crate) dropped: u64,
+    pub(crate) waiting: u64,
+}
+
+impl Default for Recorder {
+    fn default() -> Self {
+        Self::off(
+            RecordingState::Unavailable,
+            "this daemon was not set up to record",
+        )
+    }
+}
 
 impl std::fmt::Debug for Recorder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Recorder").field(&self.0.is_some()).finish()
+        f.debug_tuple("Recorder").field(&self.is_on()).finish()
     }
 }
 
 impl Recorder {
+    /// A recorder that takes nothing, and says why.
+    pub(super) fn off(state: RecordingState, reason: impl Into<String>) -> Self {
+        Self {
+            handle: None,
+            off: RecordingReport {
+                state,
+                reason: Some(reason.into()),
+                since: Some(EpochMillis::now()),
+            },
+        }
+    }
+
+    /// Where the records are, and what recording is doing now. This reads no disk.
+    pub(crate) fn reader(&self) -> RecordsReader {
+        let Some(handle) = &self.handle else {
+            return RecordsReader {
+                path: None,
+                recording: self.off.clone(),
+                dropped: 0,
+                waiting: 0,
+            };
+        };
+
+        let recording = {
+            let health = handle.shared.health();
+            RecordingReport {
+                state: if health.problem.is_some() {
+                    RecordingState::Unavailable
+                } else {
+                    RecordingState::On
+                },
+                reason: health.problem.clone(),
+                since: Some(health.since),
+            }
+        };
+
+        RecordsReader {
+            path: Some(handle.path.clone()),
+            recording,
+            dropped: handle.shared.dropped.load(Ordering::SeqCst),
+            waiting: handle.shared.pending.load(Ordering::SeqCst),
+        }
+    }
+
     pub(super) fn open(
         path: PathBuf,
         config_path: &Path,
@@ -82,11 +157,12 @@ impl Recorder {
         let (tx, rx) = sync_channel(limits.channel);
         let (done_tx, done_rx) = oneshot::channel();
         let shared = Arc::new(Shared::default());
+        shared.health().since = EpochMillis::now();
         let flush = limits.flush;
         let thread = Writer {
             rx,
             shared: shared.clone(),
-            path,
+            path: path.clone(),
             config_path: config_path.to_path_buf(),
             writer,
             backoff: limits.backoff_min,
@@ -108,16 +184,23 @@ impl Recorder {
             });
         if let Err(e) = spawned {
             tracing::warn!(error = %e, "cannot start the run record writer, so no records are kept");
-            return Self::default();
+            return Self::off(
+                RecordingState::Unavailable,
+                format!("cannot start the run record writer: {e}"),
+            );
         }
 
-        Self(Some(Arc::new(Handle {
-            tx,
-            shared,
-            done: Mutex::new(Some(done_rx)),
-            writer,
-            flush,
-        })))
+        Self {
+            handle: Some(Arc::new(Handle {
+                tx,
+                shared,
+                done: Mutex::new(Some(done_rx)),
+                writer,
+                flush,
+                path,
+            })),
+            off: RecordingReport::default(),
+        }
     }
 
     /// A recorder that writes to the store at `path`, whatever the user config says.
@@ -128,19 +211,19 @@ impl Recorder {
 
     /// The longest [`Recorder::close`] takes.
     pub(crate) fn flush_bound(&self) -> Duration {
-        self.0
+        self.handle
             .as_ref()
             .map_or(Duration::ZERO, |handle| handle.flush)
     }
 
     /// Whether anything is recorded. A caller with a record to build up over time asks first.
     pub(crate) fn is_on(&self) -> bool {
-        self.0.is_some()
+        self.handle.is_some()
     }
 
     /// Hand a record to the writer. This never blocks.
     pub(crate) fn record(&self, record: Record) {
-        let Some(handle) = &self.0 else {
+        let Some(handle) = &self.handle else {
             return;
         };
 
@@ -156,7 +239,7 @@ impl Recorder {
 
     /// Write what is waiting, for no longer than the flush bound, and warn of what was not.
     pub async fn close(&self) {
-        let Some(handle) = &self.0 else {
+        let Some(handle) = &self.handle else {
             return;
         };
 
@@ -184,13 +267,13 @@ impl Recorder {
     }
 
     fn warn_unwritten(&self, otherwise: &str) {
-        let Some(handle) = &self.0 else {
+        let Some(handle) = &self.handle else {
             return;
         };
 
         let unwritten = handle.shared.pending.load(Ordering::SeqCst)
             + handle.shared.dropped.load(Ordering::SeqCst);
-        let cause = handle.shared.unavailable().clone();
+        let cause = handle.shared.health().problem.clone();
         // A daemon has already said why it cannot record. A `zaz task` run says it only here.
         let unsaid = handle.writer == WriterKind::Task && cause.is_some();
 
@@ -205,7 +288,7 @@ impl Recorder {
     /// Records accepted and not yet written, and records lost.
     #[cfg(test)]
     pub(super) fn counts(&self) -> (u64, u64) {
-        let handle = self.0.as_ref().expect("a recorder that is on");
+        let handle = self.handle.as_ref().expect("a recorder that is on");
 
         (
             handle.shared.pending.load(Ordering::SeqCst),
@@ -215,7 +298,7 @@ impl Recorder {
 
     #[cfg(test)]
     pub(super) fn unavailable(&self) -> Option<String> {
-        self.0.as_ref()?.shared.unavailable().clone()
+        self.handle.as_ref()?.shared.health().problem.clone()
     }
 }
 
@@ -374,18 +457,29 @@ impl Writer {
             return;
         }
 
-        let mut unavailable = self.shared.unavailable();
-        if unavailable.is_none() && self.writer == WriterKind::Daemon {
-            tracing::warn!(error = %error, "run records cannot be written, and wait in memory");
+        let mut health = self.shared.health();
+        if health.problem.is_none() {
+            health.since = EpochMillis::now();
+            if self.writer == WriterKind::Daemon {
+                tracing::warn!(error = %error, "run records cannot be written, and wait in memory");
+            }
         }
-        *unavailable = Some(error.to_string());
+        health.problem = Some(error.to_string());
     }
 
     fn succeeded(&mut self) {
         self.failures = 0;
         self.backoff = self.limits.backoff_min;
 
-        if self.shared.unavailable().take().is_some() && self.writer == WriterKind::Daemon {
+        let recovered = {
+            let mut health = self.shared.health();
+            let recovered = health.problem.take().is_some();
+            if recovered {
+                health.since = EpochMillis::now();
+            }
+            recovered
+        };
+        if recovered && self.writer == WriterKind::Daemon {
             let dropped = self.shared.dropped.load(Ordering::SeqCst);
             tracing::info!(dropped, "run records are being written again");
         }
@@ -490,6 +584,33 @@ mod tests {
         writer.succeeded();
         writer.failed(&locked, true);
         assert_eq!(warnings(), 2);
+    }
+
+    /// Catches a time that moves at every retry of one outage, or that keeps the outage's time
+    /// once records are written again.
+    #[test]
+    fn the_time_of_an_outage_is_set_when_it_begins_and_when_it_ends() {
+        let dir = TempDir::new().unwrap();
+        let mut writer = writer(&dir);
+        let locked = RecordsError::Locked {
+            path: dir.path().to_path_buf(),
+        };
+        let marked = EpochMillis::from_millis(1);
+        let set_since = |writer: &Writer| writer.shared.health().since = marked;
+        let since = |writer: &Writer| writer.shared.health().since;
+
+        set_since(&writer);
+        writer.succeeded();
+        assert_eq!(since(&writer), marked, "a write that was never refused");
+
+        writer.failed(&locked, true);
+        assert!(since(&writer) > marked);
+        set_since(&writer);
+        writer.failed(&locked, true);
+        assert_eq!(since(&writer), marked, "a retry");
+
+        writer.succeeded();
+        assert!(since(&writer) > marked);
     }
 
     /// Catches an upkeep step that sweeps every sibling, which would keep a queued record waiting.

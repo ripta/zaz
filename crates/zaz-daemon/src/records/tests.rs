@@ -8,6 +8,7 @@ use tempfile::TempDir;
 use super::retention::{self, used_bytes};
 use super::store::{lock_file, lock_path, Hold, Store, CURRENT_VERSION};
 use super::*;
+use crate::api::ApiResponse;
 use crate::error::RecordsError;
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -725,4 +726,305 @@ fn a_lock_on_a_removed_file_is_taken_again() {
             std::fs::metadata(&path).unwrap().ino()
         );
     });
+}
+
+/// A read of one task of `fixture`'s store, through what a daemon answers.
+fn read(recorder: &Recorder, name: &str, limit: Option<usize>, before: Option<i64>) -> ApiResponse {
+    let query = RecordsQuery::new(
+        RecordTarget::Task,
+        "g".to_string(),
+        Some(name.to_string()),
+        limit,
+        before,
+        None,
+    )
+    .unwrap();
+
+    answer(&query, recorder.reader(), &Definition::NotLoaded)
+}
+
+fn report(response: ApiResponse) -> RecordsReport {
+    match response {
+        ApiResponse::Records { report } => report,
+        other => panic!("expected records, got {other:?}"),
+    }
+}
+
+fn finished(report: &RecordsReport) -> Vec<u64> {
+    report
+        .records
+        .iter()
+        .map(|r| r.finished_at.as_millis())
+        .collect()
+}
+
+fn numbered(name: &str, finished: u64) -> Record {
+    Record {
+        finished: EpochMillis::from_millis(finished),
+        ..run("g", name)
+    }
+}
+
+/// Catches a cursor that skips or repeats a record, one that a record written between two pages
+/// moves, and a read of a task that takes the records of a service with its name.
+#[tokio::test]
+async fn a_page_ends_where_the_next_begins() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let service = Record {
+        kind: RecordKind::Service,
+        ..numbered("t", 99)
+    };
+    let records = [
+        numbered("t", 1),
+        service,
+        numbered("t", 2),
+        numbered("t", 3),
+    ];
+    store.insert(records.iter(), WriterKind::Daemon).unwrap();
+    let recorder = fixture.recorder(quick());
+
+    let first = report(read(&recorder, "t", Some(2), None));
+    assert_eq!(finished(&first), [3, 2]);
+    assert_eq!(first.next_before, Some(first.records[1].id));
+    assert_eq!(first.store, StoreRead::Read);
+
+    store
+        .insert([&numbered("t", 4)].into_iter(), WriterKind::Daemon)
+        .unwrap();
+    let second = report(read(&recorder, "t", Some(2), first.next_before));
+    assert_eq!(finished(&second), [1]);
+    assert_eq!(second.next_before, None);
+    assert_eq!(
+        second.figures,
+        report(read(&recorder, "t", None, None)).figures
+    );
+    assert_eq!(second.figures[0].matched, 4);
+
+    let exact = report(read(&recorder, "t", Some(4), None));
+    assert_eq!((exact.records.len(), exact.next_before), (4, None));
+    let figures_only = report(read(&recorder, "t", Some(0), None));
+    assert!(figures_only.records.is_empty());
+    assert_eq!(figures_only.figures[0].matched, 4);
+
+    let many: Vec<Record> = (0..1_001).map(|i| numbered("many", i)).collect();
+    store.insert(many.iter(), WriterKind::Daemon).unwrap();
+    assert_eq!(
+        report(read(&recorder, "many", None, None)).records.len(),
+        100
+    );
+    let capped = report(read(&recorder, "many", Some(5_000), None));
+    assert_eq!(capped.records.len(), 1_000);
+    assert!(capped.next_before.is_some());
+
+    let query = RecordsQuery::new(
+        RecordTarget::Service,
+        "g".to_string(),
+        Some("t".to_string()),
+        Some(1),
+        None,
+        None,
+    )
+    .unwrap();
+    let service = report(answer(&query, recorder.reader(), &Definition::NotLoaded));
+    assert_eq!(finished(&service), [99]);
+    assert_eq!(service.next_before, None);
+    assert!(service.figures.is_empty());
+    recorder.close().await;
+}
+
+#[test]
+fn a_query_that_names_nothing_to_read_is_refused() {
+    for (target, group, name) in [
+        (RecordTarget::Task, "g", None),
+        (RecordTarget::Service, "g", Some("")),
+        (RecordTarget::Group, "g", Some("t")),
+        (RecordTarget::Group, "", None),
+    ] {
+        let refused = RecordsQuery::new(
+            target,
+            group.to_string(),
+            name.map(str::to_string),
+            None,
+            None,
+            None,
+        );
+        assert!(
+            refused.is_err_and(|message| message.contains("[invalid_records_query]")),
+            "{target:?} {group:?} {name:?}"
+        );
+    }
+}
+
+/// Catches a store that cannot be read answering as one with no records.
+#[tokio::test]
+async fn a_store_that_cannot_be_read_is_an_error() {
+    let fixture = Fixture::new();
+    let recorder = fixture.recorder(quick());
+    recorder.close().await;
+    let refused = |named: &str| match read(&recorder, "t", None, None) {
+        ApiResponse::Error { message } => {
+            assert!(message.contains("[records_unreadable]"), "{message}");
+            assert!(message.contains(named), "{message}");
+        }
+        other => panic!("expected an error naming {named}, got {other:?}"),
+    };
+
+    fixture
+        .raw()
+        .pragma_update(None, "user_version", CURRENT_VERSION + 1)
+        .unwrap();
+    refused("newer zaz");
+
+    fixture
+        .raw()
+        .pragma_update(None, "user_version", CURRENT_VERSION)
+        .unwrap();
+    let held = lock_file(&lock_path(&fixture.path()), Hold::Exclusive, false, DAY).unwrap();
+    refused("holds the lock");
+    drop(held);
+
+    for suffix in ["db-wal", "db-shm"] {
+        let _ = std::fs::remove_file(fixture.path().with_extension(suffix));
+    }
+    std::fs::write(
+        fixture.path(),
+        "not a database, but long enough to be read as one",
+    )
+    .unwrap();
+    refused("not a database");
+
+    // A missing store is no records, which is not a failure.
+    std::fs::remove_file(fixture.path()).unwrap();
+    let missing = report(read(&recorder, "t", None, None));
+    assert_eq!(missing.store, StoreRead::Missing);
+    assert!(missing.records.is_empty());
+}
+
+#[tokio::test]
+async fn a_recorder_that_takes_nothing_reads_no_store_and_says_why() {
+    let off = Recorder::off(RecordingState::Off, "turned off");
+
+    for (recorder, state) in [
+        (off, RecordingState::Off),
+        (Recorder::default(), RecordingState::Unavailable),
+    ] {
+        let report = report(read(&recorder, "t", None, None));
+        assert_eq!(report.recording.state, state);
+        assert!(report.recording.reason.is_some());
+        assert!(report.recording.since.is_some());
+        assert_eq!(report.store, StoreRead::NotOpened);
+        // Counts of zero would claim that no run is recorded.
+        assert!(report.figures.is_empty(), "{:?}", report.figures);
+    }
+}
+
+/// The store is raised by a newer zaz and then put back.
+#[tokio::test]
+async fn the_recording_state_follows_the_store() {
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    let raw = fixture.raw();
+    raw.pragma_update(None, "user_version", CURRENT_VERSION + 1)
+        .unwrap();
+    let recorder = fixture.recorder(quick());
+
+    eventually("the outage", || {
+        recorder.reader().recording.state == RecordingState::Unavailable
+    });
+    let unavailable = recorder.reader().recording;
+    assert!(unavailable.reason.unwrap().contains("newer zaz"));
+
+    raw.pragma_update(None, "user_version", CURRENT_VERSION)
+        .unwrap();
+    eventually("the recovery", || {
+        recorder.reader().recording.state == RecordingState::On
+    });
+    let on = recorder.reader().recording;
+    assert_eq!(on.reason, None);
+    assert!(on.since >= unavailable.since);
+    recorder.close().await;
+}
+
+/// A store that takes nothing and a backlog of two records.
+#[tokio::test]
+async fn a_read_reports_the_records_dropped_and_waiting() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let holder = fixture.raw();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let recorder = fixture.recorder(Limits {
+        backlog_records: 2,
+        ..quick()
+    });
+
+    for i in 0..5 {
+        recorder.record(numbered("t", i));
+    }
+    eventually("the drops", || recorder.reader().dropped == 3);
+
+    let report = report(read(&recorder, "t", None, None));
+    assert_eq!((report.dropped, report.waiting), (3, 2));
+    holder.execute_batch("COMMIT").unwrap();
+    recorder.close().await;
+    drop(store);
+}
+
+/// Catches an end or a stop reason of a newer zaz counting as a success on the way through the
+/// store.
+#[tokio::test]
+async fn a_run_a_newer_build_wrote_is_no_success() {
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    fixture
+        .raw()
+        .execute_batch(
+            "INSERT INTO records (kind, group_name, name, end_kind, exit_code, duration_ms)
+             VALUES ('task', 'g', 't', 'paused', 0, 5);
+             INSERT INTO records (kind, group_name, name, end_kind, exit_code, duration_ms,
+                 stop_reason)
+             VALUES ('task', 'g', 't', 'exit', 0, 6, 'quota');",
+        )
+        .unwrap();
+    let recorder = fixture.recorder(quick());
+
+    let report = report(read(&recorder, "t", None, None));
+
+    assert_eq!(report.figures[0].matched, 0);
+    assert_eq!(report.figures[0].left_out.outcome, 2);
+    assert_eq!(report.records[0].stopped_by, Some(Stopper::Unknown));
+    assert_eq!(report.records[1].end, EndKind::Unknown);
+    recorder.close().await;
+}
+
+/// Catches what a request asks for being left behind on its way to the read.
+#[tokio::test]
+async fn the_outcomes_limit_and_cursor_of_a_request_reach_the_read() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let failed = Record {
+        end: RunEnd::Exited(1),
+        ..numbered("t", 3)
+    };
+    let records = [numbered("t", 1), numbered("t", 2), failed, numbered("t", 4)];
+    store.insert(records.iter(), WriterKind::Daemon).unwrap();
+    let recorder = fixture.recorder(quick());
+    let newest = report(read(&recorder, "t", Some(1), None)).records[0].id;
+
+    let query = RecordsQuery::new(
+        RecordTarget::Task,
+        "g".to_string(),
+        Some("t".to_string()),
+        Some(2),
+        Some(newest),
+        Some(Outcomes::All),
+    )
+    .unwrap();
+    let asked = report(answer(&query, recorder.reader(), &Definition::NotLoaded));
+
+    assert_eq!(finished(&asked), [3, 2]);
+    assert_eq!(asked.next_before, Some(asked.records[1].id));
+    assert_eq!(asked.figures[0].outcomes, Outcomes::All);
+    assert_eq!(asked.figures[0].matched, 4);
+    recorder.close().await;
 }

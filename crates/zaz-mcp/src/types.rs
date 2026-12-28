@@ -14,9 +14,11 @@ use zaz_config::{
     Config, Group, LogFormat, ServiceCommand, Settings, Signal, Silence, TaskCommand,
 };
 use zaz_daemon::{
-    DaemonState, DaemonStatus, EnvLevel, EnvReport, EnvSourceKind, EnvSourceReport, EnvStart,
-    EpochMillis, GroupEnvReport, GroupState, GroupStatus, LoadError, LogLine, LogSource,
-    OutputKind, ProcessEnvReport, ProcessState, ProcessStatus,
+    DaemonState, DaemonStatus, DefinitionState, EndKind, EnvLevel, EnvReport, EnvSourceKind,
+    EnvSourceReport, EnvStart, EpochMillis, Figures, GroupEnvReport, GroupState, GroupStatus,
+    LoadError, LogLine, LogSource, Outcomes, OutputKind, ProcessEnvReport, ProcessState,
+    ProcessStatus, RecordTarget, RecordingState, RecordsReport, RunKind, RunReport, SpawnedKind,
+    SpawnedProcess, Stopper, StoreRead, TriggerKind, WriterKind,
 };
 
 /// Top-level daemon status response for the `zaz_status` tool.
@@ -269,6 +271,433 @@ pub struct EnvRequest {
     /// Group to report. Omit for every group.
     #[serde(default)]
     pub group: Option<String>,
+}
+
+/// What the `zaz_records` tool reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordsTarget {
+    Task,
+    Service,
+    Group,
+}
+
+/// Which outcomes the figures of the `zaz_records` tool cover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordsOutcomes {
+    Successes,
+    All,
+}
+
+/// Input parameters for the `zaz_records` tool.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RecordsRequest {
+    /// Whether to read a task, a service, or a group.
+    pub kind: RecordsTarget,
+    /// Group name. Against a workspace supervisor, `project/group` works too.
+    pub group: String,
+    /// Task or service name. Required for those, and refused for a group.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Project token selecting one workspace member. Required against a workspace supervisor
+    /// unless `group` carries it; omit for a single-config daemon.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// The most records to return. Unset returns 100, and never more than 1,000. 0 returns the
+    /// figures alone.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// The `next_before` of the last page, to read the records older than it.
+    #[serde(default)]
+    pub before: Option<i64>,
+    /// Which outcomes the figures cover. Unset covers successes.
+    #[serde(default)]
+    pub outcomes: Option<RecordsOutcomes>,
+}
+
+/// Whether the daemon records its runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingStateReport {
+    On,
+    Off,
+    Unavailable,
+    Unknown,
+}
+
+/// Whether the records came from a store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreReadReport {
+    Read,
+    Missing,
+    NotOpened,
+    Unknown,
+}
+
+/// Where the definition the figures are read against came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DefinitionReport {
+    Current,
+    Absent,
+    NotLoaded,
+    Unknown,
+}
+
+/// A kind of run of a group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunKindReport {
+    Daemon,
+    FileChange,
+    ZazTask,
+    Unknown,
+}
+
+/// How a run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunEndReport {
+    Exit,
+    Signal,
+    NeverSpawned,
+    Unobserved,
+    Ready,
+    Failed,
+    Cut,
+    Unknown,
+}
+
+/// Why zaz stopped a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReasonReport {
+    Limit,
+    Shutdown,
+    Interrupt,
+    Restart,
+    FileChange,
+    Reload,
+    DependencyCascade,
+    Unknown,
+}
+
+/// What started a group run or a service's process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StartCauseReport {
+    Startup,
+    FileChange,
+    ManualRestart,
+    ServiceRestart,
+    Reload,
+    DependencyReady,
+    CrashRestart,
+    Unknown,
+}
+
+/// Which kind of process wrote a record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordWriterReport {
+    Daemon,
+    ZazTask,
+    Unknown,
+}
+
+/// A process a group run spawned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SpawnedReport {
+    pub kind: ProcessKindOfRun,
+    pub name: String,
+    /// The command as written in the config.
+    pub command: String,
+}
+
+/// Whether a spawned process was a task or a service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessKindOfRun {
+    Task,
+    Service,
+    Unknown,
+}
+
+/// The daemon's recording state.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RecordingInfo {
+    /// Only `on` means runs are being recorded. `unknown` does not.
+    pub state: RecordingStateReport,
+    /// Why recording is off or unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// When the state began, as an RFC 3339 UTC string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    /// How long the state has held, in milliseconds as of the report's `now`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_age_ms: Option<u64>,
+}
+
+/// The runs the figures left out, each counted under one reason.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct LeftOutReport {
+    /// Ran another command, or spawned another set of processes.
+    pub other_definition: u64,
+    /// Did not succeed.
+    pub outcome: u64,
+    /// Started no process.
+    pub no_duration: u64,
+}
+
+/// The durations of one population of runs. The three figures are absent when none matched.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct FiguresReport {
+    /// The most runs the figures cover.
+    pub last: usize,
+    pub outcomes: RecordsOutcomes,
+    /// The command a task's runs ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// The kinds of run of a group that spawn `processes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<RunKindReport>,
+    /// The set of processes a group's runs spawned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub processes: Vec<SpawnedReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p50_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p95_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ms: Option<u64>,
+    /// The runs that passed every filter.
+    pub matched: u64,
+    /// The newest of those, which the figures cover.
+    pub measured: u64,
+    pub left_out: LeftOutReport,
+}
+
+/// One run of a task or group, or one lifetime of a service.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RunRecordReport {
+    pub id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    /// How long the run took while the machine was awake. Absent when it started no process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// How long a service took to pass its readiness check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_ms: Option<u64>,
+    pub end: RunEndReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    /// Why a run never spawned, or why its end was not observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_text: Option<String>,
+    /// Set when zaz stopped the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_by: Option<StopReasonReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<StartCauseReport>,
+    /// What a group run spawned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spawned: Vec<SpawnedReport>,
+    pub writer: RecordWriterReport,
+    /// The zaz version that wrote the record.
+    pub version: String,
+}
+
+/// Run records and duration figures, for the `zaz_records` tool.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RecordsToolReport {
+    /// The current time as the `zaz mcp` process read it right after the daemon replied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<String>,
+    /// The workspace project that answered, when the daemon is a workspace supervisor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub kind: RecordsTarget,
+    pub group: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub recording: RecordingInfo,
+    /// `read` means the records came from the store. `not_opened` means none was read, so records
+    /// already on disk may exist.
+    pub store: StoreReadReport,
+    /// Records the daemon lost since it started.
+    pub dropped: u64,
+    /// Records the daemon has taken and not yet written.
+    pub waiting: u64,
+    /// Newest first.
+    pub records: Vec<RunRecordReport>,
+    /// Set only when older records exist. Pass it as `before` to read them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before: Option<i64>,
+    /// Whether the figures are read against the running config.
+    pub definition: DefinitionReport,
+    /// One entry for a task, one for each set of a group, and none for a service.
+    pub figures: Vec<FiguresReport>,
+    /// Group runs written by a newer zaz, whose kind of run is not known.
+    pub unplaced: u64,
+}
+
+impl RecordsToolReport {
+    /// Builds the report from the daemon's, with every age counted from `now`.
+    pub fn from_daemon(report: &RecordsReport, now: EpochMillis) -> Self {
+        let (since, since_age_ms) = stamp(report.recording.since, now);
+
+        Self {
+            now: rfc3339(now),
+            project: report.project.clone(),
+            kind: match report.kind {
+                RecordTarget::Task => RecordsTarget::Task,
+                RecordTarget::Service => RecordsTarget::Service,
+                RecordTarget::Group => RecordsTarget::Group,
+            },
+            group: report.group.clone(),
+            name: report.name.clone(),
+            recording: RecordingInfo {
+                state: match report.recording.state {
+                    RecordingState::On => RecordingStateReport::On,
+                    RecordingState::Off => RecordingStateReport::Off,
+                    RecordingState::Unavailable => RecordingStateReport::Unavailable,
+                    RecordingState::Unknown => RecordingStateReport::Unknown,
+                },
+                reason: report.recording.reason.clone(),
+                since,
+                since_age_ms,
+            },
+            store: match report.store {
+                StoreRead::Read => StoreReadReport::Read,
+                StoreRead::Missing => StoreReadReport::Missing,
+                StoreRead::NotOpened => StoreReadReport::NotOpened,
+                StoreRead::Unknown => StoreReadReport::Unknown,
+            },
+            dropped: report.dropped,
+            waiting: report.waiting,
+            records: report.records.iter().map(RunRecordReport::from).collect(),
+            next_before: report.next_before,
+            definition: match report.definition {
+                DefinitionState::Current => DefinitionReport::Current,
+                DefinitionState::Absent => DefinitionReport::Absent,
+                DefinitionState::NotLoaded => DefinitionReport::NotLoaded,
+                DefinitionState::Unknown => DefinitionReport::Unknown,
+            },
+            figures: report.figures.iter().map(FiguresReport::from).collect(),
+            unplaced: report.unplaced,
+        }
+    }
+}
+
+impl From<&Figures> for FiguresReport {
+    fn from(figures: &Figures) -> Self {
+        Self {
+            last: figures.last,
+            outcomes: match figures.outcomes {
+                Outcomes::Successes => RecordsOutcomes::Successes,
+                Outcomes::All => RecordsOutcomes::All,
+            },
+            command: figures.command.clone(),
+            runs: figures
+                .runs
+                .iter()
+                .map(|kind| match kind {
+                    RunKind::Daemon => RunKindReport::Daemon,
+                    RunKind::FileChange => RunKindReport::FileChange,
+                    RunKind::ZazTask => RunKindReport::ZazTask,
+                    RunKind::Unknown => RunKindReport::Unknown,
+                })
+                .collect(),
+            processes: figures.processes.iter().map(SpawnedReport::from).collect(),
+            p50_ms: figures.p50_ms,
+            p95_ms: figures.p95_ms,
+            max_ms: figures.max_ms,
+            matched: figures.matched,
+            measured: figures.measured,
+            left_out: LeftOutReport {
+                other_definition: figures.left_out.other_definition,
+                outcome: figures.left_out.outcome,
+                no_duration: figures.left_out.no_duration,
+            },
+        }
+    }
+}
+
+impl From<&SpawnedProcess> for SpawnedReport {
+    fn from(process: &SpawnedProcess) -> Self {
+        Self {
+            kind: match process.kind {
+                SpawnedKind::Task => ProcessKindOfRun::Task,
+                SpawnedKind::Service => ProcessKindOfRun::Service,
+                SpawnedKind::Unknown => ProcessKindOfRun::Unknown,
+            },
+            name: process.name.clone(),
+            command: process.command.clone(),
+        }
+    }
+}
+
+impl From<&RunReport> for RunRecordReport {
+    fn from(run: &RunReport) -> Self {
+        Self {
+            id: run.id,
+            command: run.command.clone(),
+            started_at: rfc3339(run.started_at),
+            finished_at: rfc3339(run.finished_at),
+            duration_ms: run.duration_ms,
+            ready_ms: run.ready_ms,
+            end: match run.end {
+                EndKind::Exit => RunEndReport::Exit,
+                EndKind::Signal => RunEndReport::Signal,
+                EndKind::NeverSpawned => RunEndReport::NeverSpawned,
+                EndKind::Unobserved => RunEndReport::Unobserved,
+                EndKind::Ready => RunEndReport::Ready,
+                EndKind::Failed => RunEndReport::Failed,
+                EndKind::Cut => RunEndReport::Cut,
+                EndKind::Unknown => RunEndReport::Unknown,
+            },
+            exit_code: run.exit_code,
+            signal: run.signal,
+            end_text: run.end_text.clone(),
+            stopped_by: run.stopped_by.map(|stopper| match stopper {
+                Stopper::Limit => StopReasonReport::Limit,
+                Stopper::Shutdown => StopReasonReport::Shutdown,
+                Stopper::Interrupt => StopReasonReport::Interrupt,
+                Stopper::Restart => StopReasonReport::Restart,
+                Stopper::FileChange => StopReasonReport::FileChange,
+                Stopper::Reload => StopReasonReport::Reload,
+                Stopper::DependencyCascade => StopReasonReport::DependencyCascade,
+                Stopper::Unknown => StopReasonReport::Unknown,
+            }),
+            started_by: run.started_by.map(|trigger| match trigger {
+                TriggerKind::Startup => StartCauseReport::Startup,
+                TriggerKind::FileChange => StartCauseReport::FileChange,
+                TriggerKind::ManualRestart => StartCauseReport::ManualRestart,
+                TriggerKind::ServiceRestart => StartCauseReport::ServiceRestart,
+                TriggerKind::Reload => StartCauseReport::Reload,
+                TriggerKind::DependencyReady => StartCauseReport::DependencyReady,
+                TriggerKind::CrashRestart => StartCauseReport::CrashRestart,
+                TriggerKind::Unknown => StartCauseReport::Unknown,
+            }),
+            spawned: run.spawned.iter().map(SpawnedReport::from).collect(),
+            writer: match run.writer {
+                WriterKind::Daemon => RecordWriterReport::Daemon,
+                WriterKind::Task => RecordWriterReport::ZazTask,
+                WriterKind::Unknown => RecordWriterReport::Unknown,
+            },
+            version: run.version.clone(),
+        }
+    }
 }
 
 /// The loaded environment of the running config, for the `zaz_env` tool.
@@ -1043,7 +1472,7 @@ mod tests {
     use indexmap::IndexMap;
     use std::path::PathBuf;
     use zaz_config::TaskCommand;
-    use zaz_daemon::MemberError;
+    use zaz_daemon::{LeftOut, MemberError, RecordingReport};
 
     const NOW: EpochMillis = EpochMillis::from_millis(1_700_000_005_000);
 
@@ -1627,5 +2056,298 @@ mod tests {
         let _ = schemars::schema_for!(RestartGroupRequest);
         let _ = schemars::schema_for!(RestartProcessRequest);
         let _ = schemars::schema_for!(MutationReport);
+        let _ = schemars::schema_for!(RecordsRequest);
+        let _ = schemars::schema_for!(RecordsToolReport);
+    }
+
+    fn process(kind: SpawnedKind, name: &str) -> SpawnedProcess {
+        SpawnedProcess {
+            kind,
+            name: name.to_string(),
+            command: format!("run {name}"),
+        }
+    }
+
+    /// A run that ended as `end`, with every optional field unset.
+    fn bare_run(id: i64, end: EndKind, stopped_by: Stopper, started_by: TriggerKind) -> RunReport {
+        RunReport {
+            id,
+            command: None,
+            started_at: EpochMillis::from_millis(1_000),
+            finished_at: EpochMillis::from_millis(2_000),
+            duration_ms: None,
+            ready_ms: None,
+            end,
+            exit_code: None,
+            signal: None,
+            end_text: None,
+            stopped_by: Some(stopped_by),
+            started_by: Some(started_by),
+            spawned: Vec::new(),
+            writer: WriterKind::Daemon,
+            version: "v".to_string(),
+        }
+    }
+
+    fn bare_report() -> RecordsReport {
+        RecordsReport {
+            project: None,
+            kind: RecordTarget::Group,
+            group: "g".to_string(),
+            name: None,
+            recording: RecordingReport::default(),
+            store: StoreRead::Read,
+            dropped: 0,
+            waiting: 0,
+            records: Vec::new(),
+            next_before: None,
+            definition: DefinitionState::Current,
+            figures: Vec::new(),
+            unplaced: 0,
+        }
+    }
+
+    /// Every number differs, so a field mapped from its neighbor shows, and every variant of the
+    /// enums within a record or a figure appears once.
+    #[test]
+    fn a_records_report_maps_each_field_and_variant_to_its_own() {
+        let full = RunReport {
+            command: Some("make".to_string()),
+            duration_ms: Some(11),
+            ready_ms: Some(12),
+            exit_code: Some(13),
+            signal: Some(14),
+            end_text: Some("why".to_string()),
+            spawned: vec![
+                process(SpawnedKind::Task, "t"),
+                process(SpawnedKind::Service, "s"),
+                process(SpawnedKind::Unknown, "u"),
+            ],
+            writer: WriterKind::Task,
+            ..bare_run(8, EndKind::Exit, Stopper::Limit, TriggerKind::Startup)
+        };
+        let records = vec![
+            full,
+            RunReport {
+                writer: WriterKind::Unknown,
+                ..bare_run(
+                    7,
+                    EndKind::Signal,
+                    Stopper::Shutdown,
+                    TriggerKind::FileChange,
+                )
+            },
+            bare_run(
+                6,
+                EndKind::NeverSpawned,
+                Stopper::Interrupt,
+                TriggerKind::ManualRestart,
+            ),
+            bare_run(
+                5,
+                EndKind::Unobserved,
+                Stopper::Restart,
+                TriggerKind::ServiceRestart,
+            ),
+            bare_run(4, EndKind::Ready, Stopper::FileChange, TriggerKind::Reload),
+            bare_run(
+                3,
+                EndKind::Failed,
+                Stopper::Reload,
+                TriggerKind::DependencyReady,
+            ),
+            bare_run(
+                2,
+                EndKind::Cut,
+                Stopper::DependencyCascade,
+                TriggerKind::CrashRestart,
+            ),
+            bare_run(1, EndKind::Unknown, Stopper::Unknown, TriggerKind::Unknown),
+        ];
+        let figures = |outcomes, runs| Figures {
+            last: 100,
+            outcomes,
+            command: Some("make all".to_string()),
+            runs,
+            processes: vec![process(SpawnedKind::Task, "t")],
+            p50_ms: Some(21),
+            p95_ms: Some(22),
+            max_ms: Some(23),
+            matched: 24,
+            measured: 25,
+            left_out: LeftOut {
+                other_definition: 26,
+                outcome: 27,
+                no_duration: 28,
+            },
+        };
+        let report = RecordsReport {
+            project: Some("api".to_string()),
+            name: Some("n".to_string()),
+            recording: RecordingReport {
+                state: RecordingState::Unavailable,
+                reason: Some("disk".to_string()),
+                since: Some(EpochMillis::from_millis(4_000)),
+            },
+            dropped: 31,
+            waiting: 32,
+            records,
+            next_before: Some(33),
+            figures: vec![
+                figures(
+                    Outcomes::Successes,
+                    vec![RunKind::Daemon, RunKind::FileChange],
+                ),
+                figures(Outcomes::All, vec![RunKind::ZazTask, RunKind::Unknown]),
+            ],
+            unplaced: 34,
+            ..bare_report()
+        };
+
+        let actual = serde_json::to_value(RecordsToolReport::from_daemon(
+            &report,
+            EpochMillis::from_millis(9_000),
+        ))
+        .unwrap();
+
+        let run = |id: i64, end: &str, stopped_by: &str, started_by: &str, writer: &str| {
+            serde_json::json!({
+                "id": id,
+                "started_at": "1970-01-01T00:00:01.000Z",
+                "finished_at": "1970-01-01T00:00:02.000Z",
+                "end": end,
+                "stopped_by": stopped_by,
+                "started_by": started_by,
+                "writer": writer,
+                "version": "v",
+            })
+        };
+        let spawned = |kind: &str, name: &str| serde_json::json!({"kind": kind, "name": name, "command": format!("run {name}")});
+        let mut first = run(8, "exit", "limit", "startup", "zaz_task");
+        for (key, value) in [
+            ("command", serde_json::json!("make")),
+            ("duration_ms", serde_json::json!(11)),
+            ("ready_ms", serde_json::json!(12)),
+            ("exit_code", serde_json::json!(13)),
+            ("signal", serde_json::json!(14)),
+            ("end_text", serde_json::json!("why")),
+            (
+                "spawned",
+                serde_json::json!([
+                    spawned("task", "t"),
+                    spawned("service", "s"),
+                    spawned("unknown", "u"),
+                ]),
+            ),
+        ] {
+            first[key] = value;
+        }
+        let set = |outcomes: &str, runs: [&str; 2]| {
+            serde_json::json!({
+                "last": 100,
+                "outcomes": outcomes,
+                "command": "make all",
+                "runs": runs,
+                "processes": [spawned("task", "t")],
+                "p50_ms": 21,
+                "p95_ms": 22,
+                "max_ms": 23,
+                "matched": 24,
+                "measured": 25,
+                "left_out": {"other_definition": 26, "outcome": 27, "no_duration": 28},
+            })
+        };
+        let expected = serde_json::json!({
+            "now": "1970-01-01T00:00:09.000Z",
+            "project": "api",
+            "kind": "group",
+            "group": "g",
+            "name": "n",
+            "recording": {
+                "state": "unavailable",
+                "reason": "disk",
+                "since": "1970-01-01T00:00:04.000Z",
+                "since_age_ms": 5000,
+            },
+            "store": "read",
+            "dropped": 31,
+            "waiting": 32,
+            "records": [
+                first,
+                run(7, "signal", "shutdown", "file_change", "unknown"),
+                run(6, "never_spawned", "interrupt", "manual_restart", "daemon"),
+                run(5, "unobserved", "restart", "service_restart", "daemon"),
+                run(4, "ready", "file_change", "reload", "daemon"),
+                run(3, "failed", "reload", "dependency_ready", "daemon"),
+                run(2, "cut", "dependency_cascade", "crash_restart", "daemon"),
+                run(1, "unknown", "unknown", "unknown", "daemon"),
+            ],
+            "next_before": 33,
+            "definition": "current",
+            "figures": [
+                set("successes", ["daemon", "file_change"]),
+                set("all", ["zaz_task", "unknown"]),
+            ],
+            "unplaced": 34,
+        });
+        assert_eq!(actual, expected);
+    }
+
+    /// The enums a report holds one of.
+    #[test]
+    fn a_records_report_maps_each_of_its_states() {
+        let mapped = |change: &dyn Fn(&mut RecordsReport), pointer: &str| {
+            let mut report = bare_report();
+            change(&mut report);
+            let value = serde_json::to_value(RecordsToolReport::from_daemon(
+                &report,
+                EpochMillis::from_millis(9_000),
+            ))
+            .unwrap();
+            value
+                .pointer(pointer)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        for (kind, expected) in [
+            (RecordTarget::Task, "task"),
+            (RecordTarget::Service, "service"),
+            (RecordTarget::Group, "group"),
+        ] {
+            assert_eq!(mapped(&|r| r.kind = kind, "/kind"), expected);
+        }
+        for (state, expected) in [
+            (RecordingState::On, "on"),
+            (RecordingState::Off, "off"),
+            (RecordingState::Unavailable, "unavailable"),
+            (RecordingState::Unknown, "unknown"),
+        ] {
+            assert_eq!(
+                mapped(&|r| r.recording.state = state, "/recording/state"),
+                expected
+            );
+        }
+        for (store, expected) in [
+            (StoreRead::Read, "read"),
+            (StoreRead::Missing, "missing"),
+            (StoreRead::NotOpened, "not_opened"),
+            (StoreRead::Unknown, "unknown"),
+        ] {
+            assert_eq!(mapped(&|r| r.store = store, "/store"), expected);
+        }
+        for (definition, expected) in [
+            (DefinitionState::Current, "current"),
+            (DefinitionState::Absent, "absent"),
+            (DefinitionState::NotLoaded, "not_loaded"),
+            (DefinitionState::Unknown, "unknown"),
+        ] {
+            assert_eq!(
+                mapped(&|r| r.definition = definition, "/definition"),
+                expected
+            );
+        }
     }
 }
