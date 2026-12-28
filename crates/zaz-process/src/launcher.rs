@@ -7,7 +7,7 @@
 use crate::ProcessError;
 use std::ffi::OsString;
 use std::fs::File;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -140,7 +140,7 @@ fn lifeline_pipe() -> Result<(OwnedFd, OwnedFd), ProcessError> {
 
     let (read_end, write_end) = nix::unistd::pipe().map_err(failed)?;
     for end in [&read_end, &write_end] {
-        fcntl(end.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).map_err(failed)?;
+        fcntl(end, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).map_err(failed)?;
     }
 
     Ok((read_end, write_end))

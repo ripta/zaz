@@ -27,13 +27,16 @@ pub(crate) struct Collected {
 pub(crate) fn collect_toml(contents: &str) -> Result<Collected, ConfigError> {
     let mut ignored = Vec::new();
 
-    let config = serde_ignored::deserialize(toml::Deserializer::new(contents), |path| {
-        ignored.push(segments(&path));
-    })
-    .map_err(|e: toml::de::Error| ConfigError::Toml {
-        message: e.message().to_string(),
-        span: e.span(),
-    })?;
+    let config = toml::Deserializer::parse(contents)
+        .and_then(|deserializer| {
+            serde_ignored::deserialize(deserializer, |path| {
+                ignored.push(segments(&path));
+            })
+        })
+        .map_err(|e: toml::de::Error| ConfigError::Toml {
+            message: e.message().to_string(),
+            span: e.span(),
+        })?;
 
     Ok(Collected { config, ignored })
 }

@@ -253,7 +253,7 @@ fn may_remove(path: &Path, own_uid: u32) -> bool {
         return false;
     };
     let writable = nix::unistd::faccessat(
-        None,
+        nix::fcntl::AT_FDCWD,
         parent,
         AccessFlags::W_OK | AccessFlags::X_OK,
         AtFlags::AT_EACCESS,

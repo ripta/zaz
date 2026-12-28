@@ -23,7 +23,8 @@ repository = "https://github.com/ripta/zaz"
 tokio = { version = "1", features = ["full"] }
 
 # Config parsing
-toml = "0.8"
+# Without preserve_order, unknown keys are reported alphabetically and not in file order.
+toml = { version = "1", features = ["preserve_order"] }
 toml_edit = { version = "0.25", features = ["parse"] }
 serde_ignored = "0.1"
 serde = { version = "1", features = ["derive"] }
@@ -42,7 +43,7 @@ sha2 = "0.11"
 getrandom = "0.4"
 
 # Process management
-nix = { version = "0.29", features = ["fs", "poll", "signal", "process", "term", "user"] }
+nix = { version = "0.32", features = ["fs", "poll", "signal", "process", "term", "user"] }
 portable-pty = "0.9"
 libc = "0.2"
 
@@ -91,7 +92,7 @@ humantime = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # SQLite (bundled libsqlite3 so workspace builds do not depend on a system library)
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 
 # MCP tool server
 rmcp = { version = "1.6", default-features = false, features = ["server", "macros", "transport-io"] }
