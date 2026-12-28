@@ -35,7 +35,7 @@ pub use api::{
     is_unknown_request_error, ApiRequest, ApiResponse, EngineCommand, LogLine, LogSource,
     NumberedForm, NumberedLine, OutputKind,
 };
-pub use daemon_lock::{DaemonLock, LockHolder};
+pub use daemon_lock::{DaemonLock, LockHolder, LockProbe};
 pub use engine::Engine;
 pub use env_command::{EnvCommandError, EnvCommandErrorKind};
 pub use env_report::{

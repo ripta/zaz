@@ -23,7 +23,7 @@ use support::{
     get_logs_response, send_raw_lines, zaz_command,
 };
 use tempfile::TempDir;
-use zaz_daemon::{socket_path_for_config, ApiResponse, NumberedForm};
+use zaz_daemon::{socket_path_for_config, ApiResponse, DaemonLock, LockHolder, NumberedForm};
 
 /// A workspace layout under a tempdir: the workspace root holds `.zaz/` but no
 /// config; each member is its own project directory with a `.zaz/` and a config.
@@ -115,6 +115,19 @@ impl Workspace {
         self.run(&args)
     }
 
+    /// `zaz restart` with the flags of [`Self::start_workspace`].
+    fn restart_workspace(&self, members: &[&Path]) -> Output {
+        let mut args: Vec<&OsStr> = Vec::new();
+        for m in members {
+            args.push(OsStr::new("-c"));
+            args.push(m.as_os_str());
+        }
+        args.push(OsStr::new("--socket"));
+        args.push(self.ws_socket.as_os_str());
+        args.push(OsStr::new("restart"));
+        self.run(&args)
+    }
+
     /// `zaz start` for a single member, taking the ordinary single-config path
     /// against the member's own socket.
     fn start_single(&self, config: &Path) -> Output {
@@ -148,11 +161,9 @@ impl Workspace {
         let mut args: Vec<&OsStr> = vec![
             OsStr::new("--socket"),
             socket.as_os_str(),
-            OsStr::new("restart"),
+            OsStr::new("restart-group"),
         ];
-        if let Some(target) = target {
-            args.push(OsStr::new(target));
-        }
+        args.push(OsStr::new(target.unwrap_or("--all")));
         self.run(&args)
     }
 
@@ -605,7 +616,7 @@ fn member_dir_command_reaches_member_daemon() {
 
     // A bare, unqualified group name restarts only against the member daemon; the
     // supervisor would reject it as malformed, so success proves member targeting.
-    let restart = ws.run_in(&a_dir, &[OsStr::new("restart"), OsStr::new("g")]);
+    let restart = ws.run_in(&a_dir, &[OsStr::new("restart-group"), OsStr::new("g")]);
     assert!(
         restart.status.success(),
         "bare-name restart from member dir failed: {}",
@@ -820,6 +831,85 @@ fn workspace_restart_group_and_process_commands_reach_the_members() {
         assert!(out.status.success(), "{args:?}: {stderr}");
         assert!(stdout.contains(expected), "{args:?}: {stdout}");
     }
+
+    cleanup(&ws, &[&ws.ws_socket]);
+}
+
+/// `zaz restart` with the flags that started a workspace replaces its supervisor and members.
+/// Catches a restart that stops another socket than the one `start` uses, and one that leaves the
+/// old supervisor running.
+#[test]
+fn workspace_restart_replaces_the_supervisor() {
+    let ws = Workspace::new();
+    let (old, a_sock, b_sock) = start_two_members(&ws);
+
+    let restart = ws.restart_workspace(&[&ws.root.join("a/zaz.toml"), &ws.root.join("b/zaz.toml")]);
+
+    let stderr = String::from_utf8_lossy(&restart.stderr);
+    assert!(restart.status.success(), "{stderr}");
+    assert_ne!(supervisor_pid(&restart), old, "{stderr}");
+    assert!(ws.wait_running(&a_sock, Duration::from_secs(10)));
+    assert!(ws.wait_running(&b_sock, Duration::from_secs(10)));
+
+    cleanup(&ws, &[&ws.ws_socket]);
+}
+
+/// Catches a restart that derives another socket for the supervisor than `start` does. Neither
+/// command passes `--socket`, and `HOME` is the fixture's own.
+#[test]
+fn workspace_restart_without_a_socket_flag_replaces_the_supervisor() {
+    let ws = Workspace::new();
+    let a = ws.member("a", long_running_config());
+    let b = ws.member("b", long_running_config());
+    let run = |command: &str| {
+        ws.run(&[
+            OsStr::new("-c"),
+            a.as_os_str(),
+            OsStr::new("-c"),
+            b.as_os_str(),
+            OsStr::new(command),
+        ])
+    };
+    let holder = || {
+        assert!(DaemonLock::is_held(&ws.ws_socket), "no lock is held");
+        LockHolder::read(&ws.ws_socket).expect("a holder").pid
+    };
+
+    let start = run("start");
+    let stderr = String::from_utf8_lossy(&start.stderr);
+    assert!(start.status.success(), "{stderr}");
+    let old = holder();
+
+    let restart = run("restart");
+
+    let stderr = String::from_utf8_lossy(&restart.stderr);
+    assert!(restart.status.success(), "{stderr}");
+    assert_ne!(holder(), old, "{stderr}");
+    assert!(ws.wait_running(&ws.member_socket(&a), Duration::from_secs(10)));
+    assert!(ws.wait_running(&ws.member_socket(&b), Duration::from_secs(10)));
+
+    cleanup(&ws, &[&ws.ws_socket]);
+}
+
+/// Every `--config` is checked before anything stops. Catches a restart that checks the first one
+/// alone.
+#[test]
+fn workspace_restart_with_a_bad_second_config_keeps_the_supervisor() {
+    let ws = Workspace::new();
+    let (supervisor, a_sock, b_sock) = start_two_members(&ws);
+    let a = ws.root.join("a/zaz.toml");
+    let b = ws.root.join("b/zaz.toml");
+    std::fs::write(&b, invalid_config()).expect("write member config");
+
+    let restart = ws.restart_workspace(&[&a, &b]);
+
+    let stderr = String::from_utf8_lossy(&restart.stderr);
+    assert_eq!(restart.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("b/zaz.toml"), "{stderr}");
+    assert!(!stderr.contains("a/zaz.toml"), "{stderr}");
+    assert!(ws.status_running(&ws.ws_socket), "{stderr}");
+    assert!(ws.status_running(&a_sock) && ws.status_running(&b_sock));
+    signal(&supervisor, "0");
 
     cleanup(&ws, &[&ws.ws_socket]);
 }

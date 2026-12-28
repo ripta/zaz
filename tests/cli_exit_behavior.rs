@@ -262,7 +262,7 @@ fn assert_request_matches(actual: &ApiRequest, expected: &ApiRequest) {
 }
 
 #[test]
-fn restart_returns_nonzero_on_api_error() {
+fn restart_group_returns_nonzero_on_api_error() {
     let temp = TempDir::new().unwrap();
     let config_path = temp.path().join("zaz.toml");
     let socket_path = temp.path().join("daemon.sock");
@@ -287,7 +287,7 @@ command = "true"
     let socket = socket_path.to_str().unwrap();
     let output = run_zaz(
         temp.path(),
-        &["--socket", socket, "restart", "missing-group"],
+        &["--socket", socket, "restart-group", "missing-group"],
     );
     let stderr = stderr_string(&output);
 
@@ -565,19 +565,19 @@ command = "cargo build"
 }
 
 #[test]
-fn restart_returns_nonzero_on_unexpected_response() {
+fn restart_group_returns_nonzero_on_unexpected_response() {
     let temp = TempDir::new().unwrap();
     let socket_path = temp.path().join("daemon.sock");
     let server = start_fake_server(&socket_path, ApiRequest::RestartAll, unexpected_response());
 
     let socket = socket_path.to_str().unwrap();
-    let output = run_zaz(temp.path(), &["--socket", socket, "restart"]);
+    let output = run_zaz(temp.path(), &["--socket", socket, "restart-group", "--all"]);
     let stderr = stderr_string(&output);
 
     server.join().expect("fake server thread should finish");
 
     assert_eq!(output.status.code(), Some(1));
-    assert!(stderr.contains("restart returned unexpected response"));
+    assert!(stderr.contains("restart-group returned unexpected response"));
 }
 
 #[test]
@@ -771,7 +771,7 @@ fn start_then_stop_brings_status_back_to_not_running() {
 }
 
 #[test]
-fn start_then_restart_all_succeeds() {
+fn start_then_restart_group_all_succeeds() {
     let temp = TempDir::new().unwrap();
     let config_path = write_lifecycle_config(&temp, "backend");
     let socket_path = temp.path().join("daemon.sock");
@@ -779,7 +779,7 @@ fn start_then_restart_all_succeeds() {
     let _guard = StartedDaemon::launch(temp.path(), &config_path, &socket_path);
 
     let socket = socket_path.to_str().unwrap();
-    let output = run_zaz(temp.path(), &["--socket", socket, "restart"]);
+    let output = run_zaz(temp.path(), &["--socket", socket, "restart-group", "--all"]);
     let stdout = stdout_string(&output);
     let stderr = stderr_string(&output);
 
@@ -788,7 +788,7 @@ fn start_then_restart_all_succeeds() {
 }
 
 #[test]
-fn start_then_restart_named_group_succeeds() {
+fn start_then_restart_group_by_name_succeeds() {
     let temp = TempDir::new().unwrap();
     let config_path = write_lifecycle_config(&temp, "backend");
     let socket_path = temp.path().join("daemon.sock");
@@ -796,7 +796,10 @@ fn start_then_restart_named_group_succeeds() {
     let _guard = StartedDaemon::launch(temp.path(), &config_path, &socket_path);
 
     let socket = socket_path.to_str().unwrap();
-    let output = run_zaz(temp.path(), &["--socket", socket, "restart", "backend"]);
+    let output = run_zaz(
+        temp.path(),
+        &["--socket", socket, "restart-group", "backend"],
+    );
     let stdout = stdout_string(&output);
     let stderr = stderr_string(&output);
 

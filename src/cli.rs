@@ -4,7 +4,7 @@
 //! `xtask` crate's `docs-cli` generator) can introspect the same `clap`
 //! command tree without depending on the binary's runtime wiring.
 
-use clap::error::ErrorKind;
+use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{CommandFactory, Parser, Subcommand};
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -65,7 +65,7 @@ impl Cli {
         T: Into<OsString>,
     {
         let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
-        let cli = Self::try_parse_from(&args)?;
+        let cli = Self::try_parse_from(&args).map_err(|err| suggest_restart_group(err, &args))?;
 
         let leading = configs_before_subcommand(&args)?;
         if !leading.is_empty() && leading != cli.config {
@@ -79,15 +79,56 @@ impl Cli {
     }
 }
 
-/// The `--config` values ahead of the subcommand, which a full parse does not report apart from the
-/// ones after it. The parser here has the same root flags and no subcommands of its own, so it takes
-/// the subcommand and everything after it as opaque.
-fn configs_before_subcommand(args: &[OsString]) -> Result<Vec<PathBuf>, clap::Error> {
+/// `zaz restart` takes no group. When it is given one, name the command that restarts a group.
+fn suggest_restart_group(mut err: clap::Error, args: &[OsString]) -> clap::Error {
+    let Some(ContextValue::String(extra)) = err.get(ContextKind::InvalidArg) else {
+        return err;
+    };
+    if err.kind() != ErrorKind::UnknownArgument || extra.starts_with('-') {
+        return err;
+    }
+
+    let restart =
+        root_matches(args).is_ok_and(|matches| matches.subcommand_name() == Some("restart"));
+    if restart {
+        let tip = format!(
+            "'zaz restart' restarts the daemon; to restart a group, run 'zaz restart-group {}'",
+            shell_word(extra)
+        );
+        err.insert(
+            ContextKind::Suggested,
+            ContextValue::StyledStrs(vec![tip.into()]),
+        );
+    }
+
+    err
+}
+
+/// `word` as a shell reads it back as one argument.
+fn shell_word(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:@%+=,".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        return word.to_string();
+    }
+
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
+/// Parse the root flags alone. The parser here has the same root flags and no subcommands of its
+/// own, so it takes the subcommand and everything after it as opaque.
+fn root_matches(args: &[OsString]) -> Result<clap::ArgMatches, clap::Error> {
     let root = Cli::command();
-    let matches = clap::Command::new("zaz")
+
+    clap::Command::new("zaz")
         .args(root.get_arguments())
         .allow_external_subcommands(true)
-        .try_get_matches_from(args)?;
+        .try_get_matches_from(args)
+}
+
+/// The `--config` values ahead of the subcommand, which a full parse does not report apart from the
+/// ones after it.
+fn configs_before_subcommand(args: &[OsString]) -> Result<Vec<PathBuf>, clap::Error> {
+    let matches = root_matches(args)?;
 
     Ok(matches
         .get_many::<PathBuf>("config")
@@ -102,12 +143,13 @@ fn configs_before_subcommand(args: &[OsString]) -> Result<Vec<PathBuf>, clap::Er
 //   running, exit 3 for "not running" per the LSB/systemctl convention, and
 //   exit 1 for operational errors.
 // - Strict-mutating commands perform an action that requires a running daemon.
-//   `restart`, `restart-group`, `restart-process`, and `reload` exit 1 when no
-//   daemon is running or when the daemon API returns an error.
+//   `restart-group`, `restart-process`, and `reload` exit 1 when no daemon is
+//   running or when the daemon API returns an error.
 // - Idempotent-mutating commands ensure a postcondition. `stop` exits 0 when
 //   the daemon is already stopped, `start` exits 0 when the daemon is already
-//   running, and both exit 1 for API/operational errors. `start` with 2+
-//   `--config` flags launches a workspace supervisor and follows the same
+//   running, and `restart` exits 0 once a new daemon runs, whether or not one
+//   ran before. Each exits 1 for API/operational errors. `start` and `restart`
+//   with 2+ `--config` flags launch a workspace supervisor and follow the same
 //   idempotent-mutating contract.
 //
 // New CLI commands must declare which category they belong to before
@@ -157,11 +199,8 @@ pub enum Commands {
         project: Option<String>,
     },
 
-    /// Restart a group or all groups
-    Restart {
-        /// Group name to restart (omit for all)
-        group: Option<String>,
-    },
+    /// Check the config, then stop the running daemon and start a new one
+    Restart,
 
     /// Restart a group, or every group, and the groups that depend on it
     #[command(
@@ -306,6 +345,53 @@ mod tests {
 
             assert_eq!(err.exit_code(), 2, "{line}");
             assert!(err.to_string().contains("--config"), "{line}: {err}");
+        }
+    }
+
+    /// Catches a suggestion lost to the place of the flags, or one that runs a second command when
+    /// pasted into a shell.
+    #[test]
+    fn restart_with_a_group_suggests_restart_group_wherever_the_flags_are() {
+        for args in [
+            &["zaz", "restart", "web"][..],
+            &["zaz", "-c", "x", "restart", "web"],
+            &["zaz", "restart", "-c", "x", "web"],
+            &["zaz", "restart", "web", "-c", "x"],
+        ] {
+            let Err(err) = Cli::try_parse_args(args) else {
+                panic!("{args:?} was accepted");
+            };
+
+            assert_eq!(err.exit_code(), 2, "{args:?}");
+            assert!(
+                err.to_string().contains("'zaz restart-group web'"),
+                "{args:?}: {err}"
+            );
+        }
+
+        for (group, quoted) in [("a b", "'a b'"), ("x;y", "'x;y'"), ("it's", r"'it'\''s'")] {
+            let Err(err) = Cli::try_parse_args(["zaz", "restart", group]) else {
+                panic!("{group} was accepted");
+            };
+            let command = format!("zaz restart-group {quoted}");
+
+            assert!(err.to_string().contains(&command), "{group}: {err}");
+        }
+    }
+
+    /// Only a stray word after `restart` is a group.
+    #[test]
+    fn only_a_group_given_to_restart_suggests_restart_group() {
+        for line in [
+            "zaz restart --bogus",
+            "zaz stop web",
+            "zaz -c restart stop web",
+        ] {
+            let Err(err) = parse(line) else {
+                panic!("{line} was accepted");
+            };
+
+            assert!(!err.to_string().contains("restart-group"), "{line}: {err}");
         }
     }
 

@@ -323,8 +323,7 @@ enabled = false
 ```
 
 zaz reads `enabled` when a daemon starts, not on `zaz reload`. To apply a
-change to a running daemon, run `zaz stop`, then `zaz start`. `zaz task`
-reads it on each run.
+change to a running daemon, run `zaz restart`. `zaz task` reads it on each run.
 
 Turning recording off deletes nothing. See
 [Where records are stored](#where-records-are-stored) to remove what is

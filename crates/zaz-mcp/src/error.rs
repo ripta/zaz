@@ -38,7 +38,7 @@ pub enum McpError {
     /// error.
     #[error(
         "the running daemon is too old to provide {feature}: restart it with this version of zaz \
-         by running `zaz stop`, then `zaz start`"
+         by running `zaz restart`"
     )]
     DaemonTooOld { feature: &'static str },
 
@@ -130,7 +130,7 @@ mod tests {
 
         assert!(message
             .starts_with("the running daemon is too old to provide the loaded environment report"));
-        assert!(message.contains("`zaz stop`, then `zaz start`"));
+        assert!(message.contains("by running `zaz restart`"));
         assert_eq!(err.hint(), None);
     }
 

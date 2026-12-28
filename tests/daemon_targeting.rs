@@ -55,12 +55,12 @@ fn text_of(path: &Path) -> String {
 }
 
 #[test]
-fn restart_discovers_project_socket_from_nested_directory() {
+fn restart_group_discovers_project_socket_from_nested_directory() {
     let temp = TempDir::new().unwrap();
     let project = project(&temp);
     let nested = nested_dir(&project);
 
-    let output = run_zaz(&nested, &["restart"]);
+    let output = run_zaz(&nested, &["restart-group", "--all"]);
     let stderr = stderr_string(&output);
 
     assert_eq!(output.status.code(), Some(1));
@@ -73,7 +73,7 @@ fn restart_discovers_project_socket_from_nested_directory() {
 }
 
 #[test]
-fn restart_uses_explicit_socket_outside_any_project() {
+fn restart_group_uses_explicit_socket_outside_any_project() {
     let temp = TempDir::new().unwrap();
     let current_dir = dir_outside(&temp);
 
@@ -81,7 +81,12 @@ fn restart_uses_explicit_socket_outside_any_project() {
     let explicit_socket_string = text_of(&explicit_socket);
     let output = run_zaz(
         &current_dir,
-        &["--socket", &explicit_socket_string, "restart"],
+        &[
+            "--socket",
+            &explicit_socket_string,
+            "restart-group",
+            "--all",
+        ],
     );
     let stderr = stderr_string(&output);
 
@@ -91,11 +96,11 @@ fn restart_uses_explicit_socket_outside_any_project() {
 }
 
 #[test]
-fn restart_errors_with_actionable_message_outside_project() {
+fn restart_group_errors_with_actionable_message_outside_project() {
     let temp = TempDir::new().unwrap();
     let current_dir = dir_outside(&temp);
 
-    let output = run_zaz(&current_dir, &["restart"]);
+    let output = run_zaz(&current_dir, &["restart-group", "--all"]);
     let stderr = stderr_string(&output);
 
     assert!(!output.status.success());
@@ -105,12 +110,12 @@ fn restart_errors_with_actionable_message_outside_project() {
 }
 
 #[test]
-fn restart_discovers_json_project_when_toml_is_absent() {
+fn restart_group_discovers_json_project_when_toml_is_absent() {
     let temp = TempDir::new().unwrap();
     let project = project_with(&temp, "zaz.json", "{}");
     let nested = nested_dir(&project);
 
-    let output = run_zaz(&nested, &["restart"]);
+    let output = run_zaz(&nested, &["restart-group", "--all"]);
     let stderr = stderr_string(&output);
 
     assert_eq!(output.status.code(), Some(1));

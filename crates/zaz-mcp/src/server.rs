@@ -615,7 +615,7 @@ mod tests {
         });
 
         assert!(error.message.contains("too old"), "{}", error.message);
-        assert!(error.message.contains("zaz stop"), "{}", error.message);
+        assert!(error.message.contains("zaz restart"), "{}", error.message);
         assert!(!error.message.contains("hint:"), "{}", error.message);
     }
 

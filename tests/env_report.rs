@@ -185,5 +185,5 @@ fn env_reports_an_older_daemon_as_too_old() {
 
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("too old"), "{stderr}");
-    assert!(stderr.contains("zaz stop"), "{stderr}");
+    assert!(stderr.contains("zaz restart"), "{stderr}");
 }

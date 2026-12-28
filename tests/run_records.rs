@@ -345,7 +345,7 @@ fn a_restarted_run_that_exits_zero_records_the_restart() {
 
     let _daemon = fixture.start();
     eventually("the task to trap SIGTERM", || ready.exists());
-    let restart = fixture.zaz(&["restart", "g"]);
+    let restart = fixture.zaz(&["restart-group", "g"]);
     assert!(restart.status.success(), "{}", stderr_string(&restart));
 
     let tasks = fixture.wait_for_tasks(2);

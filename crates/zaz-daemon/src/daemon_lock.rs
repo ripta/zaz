@@ -26,6 +26,20 @@ use std::time::{Duration, Instant};
 /// only rides out a waiter's shared probe, which holds it for microseconds.
 pub const CONTENDED_RETRY: Duration = Duration::from_millis(250);
 
+/// What a probe of a socket's lock found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockProbe {
+    /// A daemon holds the lock.
+    Held,
+
+    /// No daemon holds it. A socket with no lock file reads this way, and so does the lock file a
+    /// dead daemon left.
+    Free,
+
+    /// The lock file could not be opened or probed, so a daemon may or may not hold it.
+    Unknown,
+}
+
 /// Proof that this process is the only daemon serving a socket. Dropping it releases the socket.
 #[derive(Debug)]
 pub struct DaemonLock {
@@ -87,20 +101,29 @@ impl DaemonLock {
         }
     }
 
-    /// Whether a daemon holds the lock for `socket_path`. A socket with no lock file has no
-    /// holder, which is also how a daemon from a zaz that takes no lock looks.
+    /// Whether a daemon holds the lock for `socket_path`. A lock that cannot be probed counts as
+    /// not held. [`Self::probe`] tells the two apart.
+    pub fn is_held(socket_path: &Path) -> bool {
+        Self::probe(socket_path) == LockProbe::Held
+    }
+
+    /// Probe the lock for `socket_path`. A daemon from a zaz that takes no lock reads as
+    /// [`LockProbe::Free`].
     ///
     /// The probe takes a shared lock and drops it at once. A daemon starting at that moment
     /// retries past it.
-    pub fn is_held(socket_path: &Path) -> bool {
-        let Ok(file) = File::open(Self::path_for_socket(socket_path)) else {
-            return false;
+    pub fn probe(socket_path: &Path) -> LockProbe {
+        let file = match File::open(Self::path_for_socket(socket_path)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LockProbe::Free,
+            Err(_) => return LockProbe::Unknown,
         };
 
-        matches!(
-            Flock::lock(file, FlockArg::LockSharedNonblock),
-            Err((_, Errno::EWOULDBLOCK))
-        )
+        match Flock::lock(file, FlockArg::LockSharedNonblock) {
+            Ok(_) => LockProbe::Free,
+            Err((_, Errno::EWOULDBLOCK)) => LockProbe::Held,
+            Err(_) => LockProbe::Unknown,
+        }
     }
 
     /// The lock file this lock holds.
@@ -156,6 +179,31 @@ mod tests {
         drop(first);
         assert!(!DaemonLock::is_held(&socket));
         DaemonLock::acquire(&socket).unwrap();
+    }
+
+    /// Catches a lock file that cannot be opened reading as no daemon, which would let a client
+    /// say what it cannot know.
+    #[test]
+    fn a_probe_keeps_a_lock_it_cannot_read_apart_from_a_free_one() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new().unwrap();
+        let socket = temp.path().join("z.sock");
+        assert_eq!(DaemonLock::probe(&socket), LockProbe::Free);
+
+        let held = DaemonLock::acquire(&socket).unwrap();
+        assert_eq!(DaemonLock::probe(&socket), LockProbe::Held);
+        drop(held);
+        assert_eq!(DaemonLock::probe(&socket), LockProbe::Free);
+
+        // Root reads any file.
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let path = DaemonLock::path_for_socket(&socket);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        assert_eq!(DaemonLock::probe(&socket), LockProbe::Unknown);
     }
 
     /// The lock follows the inode, so a socket reached through a symlinked directory shares it.
