@@ -56,6 +56,9 @@
 #   - Tag builds skip `make ci`, build release binaries, and publish them to a
 #     GitHub release via a GitHub App. Setup: grant the Cloud Build service
 #     account roles/secretmanager.secretAccessor on the `beermaid-app-key` secret.
+#
+#   - Nothing is published unless the Linux binary passes bin/smoke-release.sh and the
+#     tagged commit is on main. The macOS binary is not run, since no step runs on a Mac.
 
 steps:
   - id: Restore-Cache
@@ -135,6 +138,7 @@ steps:
         if [[ -n "$TAG_NAME" ]]; then
           echo "Tag build; building and staging Linux release binary"
           "$${as_ci[@]}" make dist-linux DIST_DIR=/workspace/dist
+          "$${as_ci[@]}" bin/smoke-release.sh /workspace/dist/zaz-x86_64-unknown-linux-gnu "$TAG_NAME"
         else
           "$${as_ci[@]}" make ci
         fi
@@ -253,6 +257,15 @@ steps:
         export GH_TOKEN=$(curl -sf -X POST -H "Authorization: Bearer $$jwt" \
           -H "Accept: application/vnd.github+json" \
           "$$api/app/installations/$$inst_id/access_tokens" | jq -r '.token')
+
+        # Tag builds skip `make ci`, so the tagged commit must be one that main already has.
+        on_main=$(curl -sf -H "Authorization: token $$GH_TOKEN" \
+          -H "Accept: application/vnd.github+json" \
+          "$$api/repos/$$repo/compare/main...$COMMIT_SHA" | jq -r '.status')
+        if [[ "$$on_main" != "identical" && "$$on_main" != "behind" ]]; then
+          echo "$TAG_NAME is not on main (compare says '$$on_main'); not releasing" >&2
+          exit 1
+        fi
 
         # gh rejects --notes-from-tag with --repo, so fetch the tag annotation via the API.
         tag_sha=$(curl -sf -H "Authorization: token $$GH_TOKEN" \
