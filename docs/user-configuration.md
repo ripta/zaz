@@ -323,7 +323,7 @@ enabled = false
 ```
 
 zaz reads `enabled` when a daemon starts, not on `zaz reload`. To apply a
-change to a running daemon, run `zaz restart`. `zaz task` reads it on each run.
+change to a running daemon, run `zaz restart`. `zaz run-tasks` reads it on each run.
 
 Turning recording off deletes nothing. See
 [Where records are stored](#where-records-are-stored) to remove what is
@@ -339,7 +339,7 @@ zaz writes a record when each of these ends:
 - a group run, from its first spawn until the group is ready or has failed,
   or until the run is cut short
 
-`zaz task` records its runs too, in the same store as a daemon on the same
+`zaz run-tasks` records its runs too, in the same store as a daemon on the same
 config. Hooks leave no record. That covers `stop_command`, `kill_command`,
 `cleanup_command`, `ready_check` probes, and `env_command`.
 

@@ -191,7 +191,7 @@ impl TriggerKind {
 #[serde(rename_all = "snake_case")]
 pub enum WriterKind {
     Daemon,
-    /// A `zaz task` run with no daemon.
+    /// A `zaz run-tasks` run with no daemon.
     Task,
     #[serde(other)]
     Unknown,

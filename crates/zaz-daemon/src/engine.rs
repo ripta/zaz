@@ -131,7 +131,7 @@ struct TaskExecutionContext {
     clock: SharedClock,
     /// Times the run against its limit and its warning.
     watch: RunWatch,
-    /// Set for a `zaz task` run, which prints its warning and words it differently.
+    /// Set for a `zaz run-tasks` run, which prints its warning and words it differently.
     console: Option<Console>,
     /// Where the warning of a long run may also be shown.
     notifier: Notifier,
@@ -293,13 +293,13 @@ fn describe_task_failure(output: &CommandOutput) -> String {
 struct TaskLogSender {
     tx: LogSender,
     wake: Arc<Notify>,
-    /// Where this run's silenced lines are also held, when `zaz task` prints them on failure.
+    /// Where this run's silenced lines are also held, when `zaz run-tasks` prints them on failure.
     /// A sender exists per run, so no other process can add lines to it.
     held: Option<SharedSilencedRuns>,
 }
 
-/// Where `zaz task` prints the lines of its own that its user has to see. Process output reaches
-/// the console through the log store, which prints no line the daemon writes.
+/// Where `zaz run-tasks` prints the lines of its own that its user has to see. Process output
+/// reaches the console through the log store, which prints no line the daemon writes.
 #[derive(Clone)]
 struct Console {
     out: Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>>,
@@ -341,8 +341,9 @@ impl TaskLogSender {
     }
 }
 
-/// Print a line to the console echo. A closed stdout, such as `zaz task | head`, drops the line.
-/// A drain can run on a reader's thread, where a panic would end the reader and block its child.
+/// Print a line to the console echo. A closed stdout, such as `zaz run-tasks | head`, drops the
+/// line. A drain can run on a reader's thread, where a panic would end the reader and block its
+/// child.
 pub(crate) fn echo_line(out: &mut impl std::io::Write, format: LogFormat, log: &LogLine) {
     let _ = match format {
         LogFormat::Json => writeln!(out, "{}", crate::json_line::JsonLine::log(log).render()),
@@ -1513,7 +1514,7 @@ pub struct Engine {
     /// How long a run on `"auto"` goes before its warning. Tests shorten it.
     warn_after: Duration,
 
-    /// Set when this engine runs tasks only, for `zaz task`.
+    /// Set when this engine runs tasks only, for `zaz run-tasks`.
     console: Option<Console>,
 
     /// Every process group this run spawned and has not yet seen gone.
@@ -1574,14 +1575,14 @@ pub struct Engine {
     last_generation: u64,
 
     /// The silenced lines of the task runs in flight, held for a failed run to print. Only a
-    /// `zaz task` run holds them. A foreground daemon echoes no marked line and prints nothing on
-    /// failure.
+    /// `zaz run-tasks` run holds them. A foreground daemon echoes no marked line and prints nothing
+    /// on failure.
     silenced_runs: Option<SharedSilencedRuns>,
 
     /// The format of the output this engine echoes to the console.
     log_format: LogFormat,
 
-    /// Whether `zaz task` is stopping the run because it received a signal. A task that exits
+    /// Whether `zaz run-tasks` is stopping the run because it received a signal. A task that exits
     /// non-zero from that signal prints no silenced lines.
     interrupted: bool,
 
@@ -2056,7 +2057,7 @@ impl Engine {
     /// Create a task-only engine, awaiting the load and evaluation of its config.
     ///
     /// The evaluation runs on its own thread, so a source that blocks does not pin a runtime
-    /// worker. `zaz task` has no event loop, so this is the one place it waits.
+    /// worker. `zaz run-tasks` has no event loop, so this is the one place it waits.
     ///
     /// `cancel` stops the command that is running. The load then fails with a cancelled error.
     pub async fn load_task_only(
@@ -2115,9 +2116,9 @@ impl Engine {
     /// `log_format` is the format of the echoed output. The caller passes the one its own log
     /// lines use, since both go to one console. A reload leaves it as it is.
     ///
-    /// A `task_only` engine holds no services at all. `zaz task` runs tasks only, so no start, no
-    /// lifecycle hook, and no shutdown stop can reach a service. A group's dependents count it met
-    /// once its tasks pass.
+    /// A `task_only` engine holds no services at all. `zaz run-tasks` runs tasks only, so no start,
+    /// no lifecycle hook, and no shutdown stop can reach a service. A group's dependents count it
+    /// met once its tasks pass.
     pub(crate) fn from_prepared(
         prepared: Prepared,
         config_path: PathBuf,
@@ -2202,7 +2203,7 @@ impl Engine {
             ..Default::default()
         };
 
-        // Only `zaz task` prints a failed task's silenced lines, and only while it echoes.
+        // Only `zaz run-tasks` prints a failed task's silenced lines, and only while it echoes.
         let silenced_runs = (verbose_output && task_only).then(|| {
             Arc::new(std::sync::Mutex::new(
                 crate::silenced_runs::SilencedRuns::new(
@@ -3307,7 +3308,7 @@ impl Engine {
     /// drain comes first so that the run's unmarked lines reach the console before the failure
     /// block does.
     ///
-    /// A failed run prints. A run that passed drops its lines. So does a run that `zaz task`
+    /// A failed run prints. A run that passed drops its lines. So does a run that `zaz run-tasks`
     /// stopped with a signal of its own.
     fn settle_silenced_run(&mut self, completion: &TaskCompletion) {
         let Some(held) = self.silenced_runs.clone() else {
@@ -3334,8 +3335,8 @@ impl Engine {
         }
     }
 
-    /// Record that `zaz task` is stopping the run on a signal, so a task that exits non-zero from
-    /// that signal prints no silenced lines. Call it before signalling the tasks.
+    /// Record that `zaz run-tasks` is stopping the run on a signal, so a task that exits non-zero
+    /// from that signal prints no silenced lines. Call it before signalling the tasks.
     pub fn mark_interrupted(&mut self) {
         self.interrupted = true;
         let _ = self.stop_cause.set(Stopper::Interrupt);
@@ -12982,7 +12983,7 @@ command = "true"
         config_path
     }
 
-    /// `zaz task` runs tasks only. A group's passing tasks start none of its services, and its
+    /// `zaz run-tasks` runs tasks only. A group's passing tasks start none of its services, and its
     /// dependents still run. Catches a task completion that plans the group's service starts.
     #[tokio::test]
     async fn a_task_only_run_starts_no_service_and_still_runs_dependents() {
@@ -13022,8 +13023,8 @@ command = "true"
         );
     }
 
-    /// `zaz task` runs none of a service's hooks, so its exit runs no `stop_command` for a service
-    /// that never started. Catches a shutdown that stops every configured service.
+    /// `zaz run-tasks` runs none of a service's hooks, so its exit runs no `stop_command` for a
+    /// service that never started. Catches a shutdown that stops every configured service.
     #[tokio::test]
     async fn a_task_only_shutdown_runs_no_stop_command() {
         let temp_dir = tempfile::TempDir::new().unwrap();

@@ -100,6 +100,7 @@ fn assert_refused(what: &str, output: &Output, dir: &Path) {
 
 const COMMANDS: &[&[&str]] = &[
     &["status"],
+    &["show-env"],
     &["env"],
     &["restart"],
     &["restart-group", "--all"],
@@ -107,6 +108,7 @@ const COMMANDS: &[&[&str]] = &[
     &["reload"],
     &["stop"],
     &["start"],
+    &["run-daemon"],
     &["daemon"],
     &["mcp", "--autostart"],
     &[],

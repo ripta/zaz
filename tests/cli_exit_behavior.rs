@@ -184,7 +184,7 @@ fn start_daemon(current_dir: &Path, config_path: &Path, socket_path: &Path) -> C
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("failed to start zaz daemon")
+        .expect("failed to start zaz run-daemon")
 }
 
 fn wait_for_daemon(current_dir: &Path, socket_path: &Path) {
@@ -1341,7 +1341,7 @@ command = "touch {}"
     assert!(!dependent_marker.exists(), "the dependent group ran");
 }
 
-/// Runs `zaz task` with the log backend named, and kills it at the deadline. A hang then fails
+/// Runs `zaz run-tasks` with the log backend named, and kills it at the deadline. A hang then fails
 /// the test and cannot stall the suite.
 fn spawn_task_run(temp: &TempDir, backend: &str, command: &str) -> TaskRun {
     let config_path = write_task_config(temp, command);
@@ -1385,7 +1385,7 @@ fn spawn_task_run_with_user_config(
     TaskRun { child, out_path }
 }
 
-/// A `zaz task` child that is ended when the test ends, whether it passes, fails, or panics.
+/// A `zaz run-tasks` child that is ended when the test ends, whether it passes, fails, or panics.
 struct TaskRun {
     child: Child,
     out_path: std::path::PathBuf,
@@ -1430,7 +1430,7 @@ fn assert_noisy_task_completes(backend: &str) {
     let mut run = spawn_task_run(&temp, backend, &format!("seq {LINES}"));
 
     let status = run.child.wait_timeout(Duration::from_secs(30)).unwrap();
-    let status = status.unwrap_or_else(|| panic!("zaz task hung with {backend} logs"));
+    let status = status.unwrap_or_else(|| panic!("zaz run-tasks hung with {backend} logs"));
     let output = run.output();
 
     assert_eq!(
@@ -1491,8 +1491,8 @@ fn task_output_reaches_the_console_before_the_task_exits() {
     );
 }
 
-/// A run past its limit fails `zaz task`, and the console says why after the task's own output.
-/// Catches a limit line that reaches only the stored log, which `zaz task` discards on exit.
+/// A run past its limit fails `zaz run-tasks`, and the console says why after the task's own output.
+/// Catches a limit line that reaches only the stored log, which `zaz run-tasks` discards on exit.
 #[test]
 fn task_stopped_at_its_limit_exits_one_and_the_console_names_the_limit() {
     let temp = TempDir::new().unwrap();
@@ -1528,13 +1528,13 @@ fn write_silenced_config(temp: &TempDir, tasks: &[(&str, &str, &str)]) -> std::p
     path
 }
 
-/// Run `zaz task` to its end, failing the test at the deadline instead of hanging.
+/// Run `zaz run-tasks` to its end, failing the test at the deadline instead of hanging.
 fn finish_task_run(run: &mut TaskRun, what: &str) -> (Option<i32>, String) {
     let status = run
         .child
         .wait_timeout(Duration::from_secs(30))
         .unwrap()
-        .unwrap_or_else(|| panic!("zaz task hung: {what}"));
+        .unwrap_or_else(|| panic!("zaz run-tasks hung: {what}"));
 
     (status.code(), run.output())
 }
@@ -1728,7 +1728,7 @@ fn a_failing_task_past_the_buffer_bound_prints_its_newest_lines_and_counts_the_d
     );
 }
 
-/// A task that dies by a signal `zaz task` did not send is a failure, and prints its lines once.
+/// A task that dies by a signal `zaz run-tasks` did not send is a failure, and prints its lines once.
 #[test]
 fn a_silenced_task_killed_by_another_signal_prints_its_lines_once() {
     let temp = TempDir::new().unwrap();
@@ -1743,7 +1743,7 @@ fn a_silenced_task_killed_by_another_signal_prints_its_lines_once() {
     assert_eq!(output.matches("--- task 'doomed'").count(), 1, "{output}");
 }
 
-/// A task stopped because `zaz task` received a signal prints no silenced lines, though it
+/// A task stopped because `zaz run-tasks` received a signal prints no silenced lines, though it
 /// exits non-zero from that signal. Catches an interrupt that flushes the buffer.
 #[test]
 fn an_interrupted_silenced_task_prints_nothing() {

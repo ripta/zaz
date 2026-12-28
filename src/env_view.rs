@@ -1,4 +1,4 @@
-//! The text view of the loaded environment behind `zaz env`.
+//! The text view of the loaded environment behind `zaz show-env`.
 //!
 //! The report holds key names and sources, never values. A failed source's error text is the one
 //! place a command's stderr can appear.

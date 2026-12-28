@@ -44,8 +44,8 @@ reported="$("$zaz" --version)" || fail "the binary does not run"
 
 "$zaz" check || fail "zaz check failed"
 
-"$zaz" task || fail "zaz task failed"
-[ -e ran ] || fail "zaz task did not run its task"
+"$zaz" run-tasks || fail "zaz run-tasks failed"
+[ -e ran ] || fail "zaz run-tasks did not run its task"
 
 "$zaz" start || fail "zaz start failed"
 "$zaz" status || fail "zaz status does not see the daemon that zaz start left running"

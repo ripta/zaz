@@ -142,7 +142,7 @@ is left out, even when both were saved together.
 
 A run that no file change started has no changed files. The three then cover
 every file that the group's `patterns` and `ignore` select. That holds at
-startup, in `zaz task`, and on a reload, a change to a watched environment
+startup, in `zaz run-tasks`, and on a reload, a change to a watched environment
 source, a manual restart, or a restart that a dependency causes. So
 `go test ${zaz:dirs}` tests every directory with Go files at startup, and the
 changed directories after a save. The exception is a rerun of a task that a
@@ -202,7 +202,7 @@ should react when those files change.
 |-------|------|---------|-------|
 | `name` | string | required | Unique within the config; non-empty. |
 | `patterns` | array of glob | empty | Globs that select files to watch. |
-| `ignore` | array of glob | empty | Globs that exclude files from `patterns`, on top of the [default ignores](cli.md#zaz-ignores). |
+| `ignore` | array of glob | empty | Globs that exclude files from `patterns`, on top of the [default ignores](cli.md#zaz-list-default-ignores). |
 | `depends_on` | array of string | empty | Names of other groups that must be `Ready` before this one starts or restarts. See [Dependency order](#dependency-order). |
 | `working_dir` | string | unset | CWD for tasks/services; defaults to the config file's directory. A relative path resolves against the config directory. |
 | `env` | table | empty | Environment variables merged into every task and service in the group. |
@@ -225,7 +225,7 @@ config directory, so a pattern for a file outside it never fires.
 A group's `ignore` narrows only its own `patterns`. Another group whose
 `patterns` match the file still runs.
 
-The [default ignores](cli.md#zaz-ignores) apply to every group as well. They
+The [default ignores](cli.md#zaz-list-default-ignores) apply to every group as well. They
 cover version control directories, `node_modules/`, `target/`, and editor swap
 and backup files. A pattern that names such a file still never fires. They are
 tested only against the path below the config directory, so a project may itself
@@ -345,7 +345,7 @@ Tasks run to completion. Each task lives inside a group.
 | `command` | string | required | Shell command to run; non-empty. |
 | `on_change_only` | bool | `false` | When `true`, the task does not run on initial startup or on a group restart. A file change runs it, and so does a restart of the task itself. A [manual restart](#restarting-a-running-task) that stops a running one reruns it. |
 | `run_timeout` | string or duration | inherits | Time limit of a run. Takes `"auto"` or a duration. Unset takes the `[settings]` value. See [Time limits](#time-limits). |
-| `silence` | enum | `none` | Which output streams to hide from displays. Hidden lines stay in the log store, and the API returns them. `zaz task` prints them if the task fails. See [`Silence`](#silence). |
+| `silence` | enum | `none` | Which output streams to hide from displays. Hidden lines stay in the log store, and the API returns them. `zaz run-tasks` prints them if the task fails. See [`Silence`](#silence). |
 | `working_dir` | string | inherits | Overrides the group's `working_dir` for this task. A relative path resolves against the config directory. |
 | `env` | table | empty | Per-task variables; merged on top of the group's `env`. |
 | `env_file` | string | unset | `KEY=VALUE` file loaded into this task. |
@@ -440,7 +440,7 @@ the run ends or is stopped at its limit. A
 [manual restart](#restarting-a-running-task) does stop a run. Run time counts
 only while the machine is awake.
 
-[`zaz task`](cli.md#zaz-task) applies the same limits.
+[`zaz run-tasks`](cli.md#zaz-run-tasks) applies the same limits.
 
 #### Changing the limit of a run in flight
 
@@ -988,9 +988,9 @@ See [Relative `working_dir`](#relative-working_dir) and [Schema validation polic
 The hook commands run in their service's environment. Those are `ready_check`, `stop_command`, `kill_command`, and
 `cleanup_command`. They need no field of their own.
 
-`zaz env` and the `zaz_env` MCP tool show which variable names the running config loaded and from which source. They
-never show values. See [cli.md](cli.md#zaz-env) and [mcp.md](mcp.md). During a reload or a start, they show the
-environment as the apply began, since the new one takes effect once it commits.
+`zaz show-env` and the `zaz_env` MCP tool show which variable names the running config loaded and from which source.
+They never show values. See [cli.md](cli.md#zaz-show-env) and [mcp.md](mcp.md). During a reload or a start, they show
+the environment as the apply began, since the new one takes effect once it commits.
 
 ### When sources load
 
@@ -1063,7 +1063,7 @@ The base keeps these variables from the daemon's environment:
 
 Every other inherited variable is dropped at a level that uses `env_command`. That includes `KUBECONFIG` and
 `AWS_PROFILE` from the shell that launched the daemon. zaz logs the dropped names at info level, once per load and
-per level. It never logs values. `zaz env` lists them too.
+per level. It never logs values. `zaz show-env` lists them too.
 
 `env_passthrough` in `[settings]` adds names to the base. An entry is a variable name or a `PREFIX_*` pattern.
 
@@ -1217,7 +1217,7 @@ that rewrote the same bytes, or a bare `touch` leaves the environment alone and 
 an evaluation still covers every variable.
 
 When a watched refresh fails, the running environment stays in place. The failure shows as `env_refresh_error` in
-`zaz status`, the TUI, and `zaz env`, until a refresh succeeds. A save of code files in the same batch still runs
+`zaz status`, the TUI, and `zaz show-env`, until a refresh succeeds. A save of code files in the same batch still runs
 against the running environment.
 
 ### Things to know
@@ -1237,7 +1237,7 @@ against the running environment.
   own. Two members that share an `.envrc` can write the same `.direnv/` cache at once. So can your shell and zaz.
   zaz serializes only the evaluations inside one daemon.
 - **A missing `.envrc` reads as an empty environment.** `direnv export json` in a directory with no `.envrc` exits 0
-  with no output. A typo in `working_dir` therefore loads nothing. `zaz env` lists the source with `produced no
+  with no output. A typo in `working_dir` therefore loads nothing. `zaz show-env` lists the source with `produced no
   keys`. That is the signal to look for.
 - **An MCP reload can outlast the host's tool timeout.** `zaz_reload_config` waits for the evaluation. A cold Nix run
   can exceed a host's limit, so the agent sees a failed call for a reload that went through. `zaz_status` and `zaz_env`
@@ -1304,7 +1304,7 @@ not make the daemon busy.
 
 Controls which output streams a process hides from displays. A silenced line is
 still kept in the log store with a `silenced` mark, and the API returns it. The
-TUI and a foreground daemon's console leave it out. So does `zaz task`, unless
+TUI and a foreground daemon's console leave it out. So does `zaz run-tasks`, unless
 the task fails. See [Silenced lines](cli.md#silenced-lines) for how API readers
 see the mark.
 
@@ -1326,16 +1326,16 @@ footer of a hook, and every line the daemon writes itself, are never silenced.
 A reload that changes only `silence` applies to a running service's later
 lines. A running task keeps the value it started with.
 
-A task under `zaz task` that fails prints its silenced lines after it exits,
+A task under `zaz run-tasks` that fails prints its silenced lines after it exits,
 under a header naming the task and its group. The lines are the newest ones that
 fit under [`hot_memory_limit`](user-configuration.md#log_storage), and the
 header says how many older lines were dropped. A task that passes, or one stopped
-because `zaz task` received a signal, prints none of its silenced lines.
+because `zaz run-tasks` received a signal, prints none of its silenced lines.
 
-With `backend = "sqlite"`, the silenced lines of a passing `zaz task` run stay
+With `backend = "sqlite"`, the silenced lines of a passing `zaz run-tasks` run stay
 in the log store. Read them with a paginated read, one that sets `offset`,
 `limit`, or `search`, from a daemon on the same config. With the default
-`memory` backend they are gone when `zaz task` exits.
+`memory` backend they are gone when `zaz run-tasks` exits.
 
 ### `Signal`
 
@@ -1360,7 +1360,7 @@ is `SIGTERM`.
 | `plain` | Plain-text log lines without structured fields. |
 | `json` | Newline-delimited JSON; one event per line. |
 
-The format covers the console of `zaz daemon` and `zaz task`, and their
+The format covers the console of `zaz run-daemon` and `zaz run-tasks`, and their
 `--log-file`. It also covers the `--log-file` of the TUI and of `zaz start`.
 Every other command logs as `pretty`.
 

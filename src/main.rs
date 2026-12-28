@@ -566,7 +566,7 @@ async fn try_main() -> Result<()> {
     let explicit_log_paths = cli.log_file.iter().cloned().collect::<Vec<PathBuf>>();
 
     match cli.command {
-        Some(Commands::Task) => {
+        Some(Commands::RunTasks) => {
             prepare_log_files(&explicit_log_paths)?;
             let config = at_most_one_config(&cli.config)?;
             let config_path = find_config(&config, &current_dir)?;
@@ -579,7 +579,7 @@ async fn try_main() -> Result<()> {
             );
             run_tasks(&config_path).await
         }
-        Some(Commands::Daemon {
+        Some(Commands::RunDaemon {
             quiet,
             exit_when_stdin_closes,
         }) => {
@@ -633,7 +633,7 @@ async fn try_main() -> Result<()> {
             )?;
             show_status(&target, timestamps).await
         }
-        Some(Commands::Env { group, project }) => {
+        Some(Commands::ShowEnv { group, project }) => {
             prepare_log_files(&explicit_log_paths)?;
             _log_guard = init_tracing(
                 cli.debug,
@@ -725,7 +725,7 @@ async fn try_main() -> Result<()> {
                 find_config(&file.or(at_most_one_config(&cli.config)?), &current_dir)?;
             check_config(&config_path, json)
         }
-        Some(Commands::Ignores) => {
+        Some(Commands::ListDefaultIgnores) => {
             prepare_log_files(&explicit_log_paths)?;
             _log_guard = init_tracing(
                 cli.debug,
@@ -1211,8 +1211,8 @@ fn log_first_reply(socket_path: &Path, state: &DaemonState) {
     }
 }
 
-/// `zaz task` was stopped by a shutdown signal. The process exits with the code a shell reports
-/// for a death by that signal, which is 130 for Ctrl+C.
+/// `zaz run-tasks` was stopped by a shutdown signal. The process exits with the code a shell
+/// reports for a death by that signal, which is 130 for Ctrl+C.
 #[derive(Debug)]
 struct Interrupted(ShutdownSignal);
 
@@ -1855,7 +1855,7 @@ async fn show_env(
             }
             .into())
         }
-        other => handle_daemon_response(other, "env request", ""),
+        other => handle_daemon_response(other, "show-env request", ""),
     }
 }
 
@@ -2501,6 +2501,8 @@ pub(crate) fn build_daemon_args(
         })?));
     }
 
+    // The old name of `run-daemon`. A supervisor or client can launch a binary of another version
+    // than its own, in either direction, and every version knows this one.
     args.push(OsString::from("daemon"));
     args.push(OsString::from("--quiet"));
 
@@ -3284,7 +3286,7 @@ mod tests {
         Ok(())
     }
 
-    /// `zaz`, `zaz task`, `zaz daemon`, `zaz start`, `zaz check`, and
+    /// `zaz`, `zaz run-tasks`, `zaz run-daemon`, `zaz start`, `zaz check`, and
     /// `zaz mcp --autostart` all route their config through this one call.
     ///
     /// Bare `zaz` opens a TUI and never terminates on its own, so this is the

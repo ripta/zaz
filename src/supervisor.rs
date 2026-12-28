@@ -1,7 +1,7 @@
 //! Workspace supervisor: owns an ad-hoc working set of single-config child
 //! daemons.
 //!
-//! The supervisor spawns one ordinary `zaz daemon` per member config (ADR-0007),
+//! The supervisor spawns one ordinary foreground daemon per member config (ADR-0007),
 //! adopting a member whose hashed socket is already live rather than killing it.
 //! The single-config engine is untouched: each member keeps its own socket, so
 //! member-directory commands still resolve to the member's own daemon. Control
@@ -1115,7 +1115,7 @@ impl Supervisor {
             Some(project) if !project.is_empty() => project,
             _ => {
                 return ApiResponse::error(
-                    "workspace environment query requires a project (set `project`, or pass --project to `zaz env`)",
+                    "workspace environment query requires a project (set `project`, or pass --project to `zaz show-env`)",
                 )
             }
         };

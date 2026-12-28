@@ -18,7 +18,7 @@ reference it without hand-syncing.
 ```sh
 zaz check
 zaz                           # default TUI mode
-zaz daemon                    # foreground daemon
+zaz run-daemon                # foreground daemon
 zaz restart-group web         # rerun the typecheck, then restart vite
 ```
 

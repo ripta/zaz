@@ -244,8 +244,8 @@ pub(super) struct Overdue {
 }
 
 impl Overdue {
-    /// The warning for the task's log. `task_only` marks a `zaz task` run, which serves no socket
-    /// for a reload to arrive on.
+    /// The warning for the task's log. `task_only` marks a `zaz run-tasks` run, which serves no
+    /// socket for a reload to arrive on.
     pub(super) fn line(&self, pgid: u32, task_only: bool) -> String {
         let advice = match (self.task_removed, task_only) {
             (true, _) => "",
@@ -932,7 +932,7 @@ mod tests {
         engine.shutdown().await.unwrap();
     }
 
-    /// `zaz task` serves no socket, so no `zaz reload` can reach its runs.
+    /// `zaz run-tasks` serves no socket, so no `zaz reload` can reach its runs.
     #[tokio::test]
     async fn a_task_only_run_is_stopped_at_its_limit_and_its_warning_names_ctrl_c() {
         let project = Project::new(

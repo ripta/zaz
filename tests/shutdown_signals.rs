@@ -342,7 +342,7 @@ fn assert_task_run_stops_on(name: &str, exit_code: i32) {
     assert_eq!(
         status.code(),
         Some(exit_code),
-        "zaz task did not report the signal"
+        "zaz run-tasks did not report the signal"
     );
     assert!(!is_alive(&pid), "task {pid} was left running");
 }
@@ -369,9 +369,9 @@ name = "slow"
 command = "(trap '' TERM; exec sh -c 'echo $$ > {dir}/member.pid; exec sleep 60') & exec sleep 60"
 "#;
 
-/// `zaz task` escalates an interrupt by its own code, not the daemon's shutdown. Catches an
+/// `zaz run-tasks` escalates an interrupt by its own code, not the daemon's shutdown. Catches an
 /// interrupt that forgets a task's group once its leader is gone, which leaves the survivor
-/// running after `zaz task` has exited. The wait is the real grace period.
+/// running after `zaz run-tasks` has exited. The wait is the real grace period.
 #[test]
 fn task_run_kills_a_task_member_that_outlives_its_leader() {
     let project = Project::new(SURVIVOR_TASK_CONFIG);
@@ -385,7 +385,7 @@ fn task_run_kills_a_task_member_that_outlives_its_leader() {
     assert_eq!(
         status.code(),
         Some(143),
-        "zaz task did not report the signal"
+        "zaz run-tasks did not report the signal"
     );
     assert!(!is_alive(&member), "task member {member} was left running");
 }

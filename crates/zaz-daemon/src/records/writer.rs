@@ -284,7 +284,7 @@ impl Recorder {
         let unwritten = handle.shared.pending.load(Ordering::SeqCst)
             + handle.shared.dropped.load(Ordering::SeqCst);
         let cause = handle.shared.health().problem.clone();
-        // A daemon has already said why it cannot record. A `zaz task` run says it only here.
+        // A daemon has already said why it cannot record. A `zaz run-tasks` run says it only here.
         let unsaid = handle.writer == WriterKind::Task && cause.is_some();
 
         if unwritten == 0 && !unsaid {

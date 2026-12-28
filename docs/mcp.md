@@ -61,7 +61,7 @@ daemon is too old. Restart it to get the report.
 
 `watched_files` in `zaz_status` is the number of files the daemon watches. These are the files under
 the config directory that some group's `patterns` match and that neither that group's `ignore` nor a
-[default ignore](cli.md#zaz-ignores) matches, plus the
+[default ignore](cli.md#zaz-list-default-ignores) matches, plus the
 `env_file` and `env_watch` sources that exist and are watched. Each file counts once.
 
 It is `null` when the count is unknown, which is not the same as 0:
@@ -236,7 +236,7 @@ apply is left out.
 | `started_by` | What started a service or group run: `startup`, `file_change`, `manual_restart`, `service_restart`, `reload`, `dependency_ready`, `crash_restart`, or `unknown`. |
 | `spawned` | The processes a group run spawned, each with its `kind`, `name`, and `command`. |
 | `usage` | CPU time in microseconds, peak memory in bytes, page faults, and block I/O. The block I/O unit differs between systems. Left out when not measured, which is not zero. See [Resource usage](user-configuration.md#resource-usage). |
-| `writer` | `daemon`, or `zaz_task` for a `zaz task` run. |
+| `writer` | `daemon`, or `zaz_task` for a `zaz run-tasks` run. |
 | `version` | The version of zaz that wrote the record. |
 
 | `end` | Meaning |

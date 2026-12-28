@@ -75,10 +75,10 @@ launches it, the load fails with exit 127.
 ```sh
 zaz check                     # validates the config and runs no command
 zaz start                     # waits while direnv evaluates
-zaz env                       # key names each source loaded, never values
+zaz show-env                  # key names each source loaded, never values
 ```
 
-`zaz env` marks a source that loaded no keys as `produced no keys`. That is
+`zaz show-env` marks a source that loaded no keys as `produced no keys`. That is
 what a missing `.envrc` looks like, since direnv exits 0 and prints nothing
 there.
 

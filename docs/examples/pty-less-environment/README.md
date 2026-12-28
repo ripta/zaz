@@ -22,7 +22,7 @@ for log aggregators.
 
 ```sh
 zaz check
-zaz daemon                    # foreground daemon, no TUI
+zaz run-daemon                # foreground daemon, no TUI
 zaz start                     # background daemon, suitable for systemd
 ```
 
@@ -30,4 +30,4 @@ zaz start                     # background daemon, suitable for systemd
 
 - [../../configuration.md](../../configuration.md) — `no_pty`, `delay`,
   and the `Signal` and `LogFormat` enums.
-- [../../cli.md](../../cli.md) — `zaz daemon` vs. `zaz start`.
+- [../../cli.md](../../cli.md) — `zaz run-daemon` vs. `zaz start`.

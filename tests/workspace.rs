@@ -915,6 +915,34 @@ fn workspace_restart_with_a_bad_second_config_keeps_the_supervisor() {
 }
 
 #[test]
+fn workspace_show_env_and_env_select_a_member_alike() {
+    let ws = Workspace::new();
+    let (_, a_socket, b_socket) = start_two_members(&ws);
+
+    for (extra, code) in [(&["--project", "a"][..], 0), (&[][..], 1)] {
+        let [new, old] = ["show-env", "env"].map(|name| {
+            let mut args = vec![
+                OsStr::new("--socket"),
+                ws.ws_socket.as_os_str(),
+                OsStr::new(name),
+            ];
+            args.extend(extra.iter().map(OsStr::new));
+            let out = ws.run(&args);
+
+            (out.status.code(), stdout_of(&out), stderr_of(&out))
+        });
+
+        assert_eq!(new, old, "{extra:?}");
+        assert_eq!(new.0, Some(code), "{new:?}");
+        if code == 1 {
+            assert!(new.2.contains("`zaz show-env`"), "{}", new.2);
+        }
+    }
+
+    cleanup(&ws, &[&ws.ws_socket, &a_socket, &b_socket]);
+}
+
+#[test]
 fn workspace_restart_all_fans_out() {
     let ws = Workspace::new();
     let a = ws.member("a", long_running_config());
@@ -1432,7 +1460,7 @@ fn workspace_adopted_member_that_loses_its_token_recovers_after_a_rename_and_rel
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .expect("spawn zaz daemon");
+        .expect("spawn zaz run-daemon");
     let deadline = Instant::now() + Duration::from_secs(10);
     while !String::from_utf8_lossy(&ws.status(&adopted_sock).stdout).contains("Load error:") {
         assert!(

@@ -205,7 +205,7 @@ fn a_daemon_and_a_zaz_task_writing_one_database_lose_no_batch() {
         env.envs(),
         ["--config", config.to_str().unwrap(), "task"],
     );
-    assert!(output.status.success(), "zaz task failed: {output:?}");
+    assert!(output.status.success(), "zaz run-tasks failed: {output:?}");
 
     // Every one of the task's ten lines reaches the daemon's follow read, in `id` order.
     let deadline = std::time::Instant::now() + WAIT;

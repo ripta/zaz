@@ -9,7 +9,7 @@ environments, heavily inspired by `modd`.
 
 zaz watches files, runs tasks, and supervises long-running services. A
 background daemon owns process state and exposes a Unix socket API; the TUI,
-control commands, and MCP tool server are all clients of that daemon. `zaz task`
+control commands, and MCP tool server are all clients of that daemon. `zaz run-tasks`
 runs the tasks once without a daemon.
 
 ## Install
@@ -92,8 +92,8 @@ for the full schema.
 
 The daemon is the source of truth for process state. Plain `zaz` autostarts a
 daemon if needed and opens the TUI against it. `zaz start` launches a daemon
-in the background; `zaz stop` and `zaz status` manage and inspect it. `zaz
-daemon` runs the daemon in the foreground for direct supervision. `zaz task`
+in the background; `zaz stop` and `zaz status` manage and inspect it. `zaz run-daemon`
+runs the daemon in the foreground for direct supervision. `zaz run-tasks`
 runs the configured tasks once and exits without starting a daemon. Full
 command, flag, and exit-code reference lives in
 [docs/cli.md](docs/cli.md).

@@ -65,7 +65,8 @@ impl Cli {
         T: Into<OsString>,
     {
         let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
-        let cli = Self::try_parse_from(&args).map_err(|err| suggest_restart_group(err, &args))?;
+        let cli = Self::try_parse_from(&args)
+            .map_err(|err| suggest_current_names(suggest_restart_group(err, &args)))?;
 
         let leading = configs_before_subcommand(&args)?;
         if !leading.is_empty() && leading != cli.config {
@@ -100,6 +101,35 @@ fn suggest_restart_group(mut err: clap::Error, args: &[OsString]) -> clap::Error
             ContextValue::StyledStrs(vec![tip.into()]),
         );
     }
+
+    err
+}
+
+/// clap's typo tip matches hidden aliases, which are old names kept for scripts. Offer the command
+/// each one stands for.
+fn suggest_current_names(mut err: clap::Error) -> clap::Error {
+    let Some(ContextValue::Strings(offered)) = err.get(ContextKind::SuggestedSubcommand) else {
+        return err;
+    };
+
+    let root = Cli::command();
+    let mut names: Vec<String> = Vec::new();
+    for offer in offered {
+        let renamed = root.get_subcommands().find(|sub| {
+            sub.get_all_aliases().any(|alias| alias == offer)
+                && !sub.get_visible_aliases().any(|alias| alias == offer)
+        });
+        let name = renamed
+            .map_or(offer.as_str(), |sub| sub.get_name())
+            .to_string();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    err.insert(
+        ContextKind::SuggestedSubcommand,
+        ContextValue::Strings(names),
+    );
 
     err
 }
@@ -139,7 +169,7 @@ fn configs_before_subcommand(args: &[OsString]) -> Result<Vec<PathBuf>, clap::Er
 
 // CLI exit policy:
 //
-// - Query commands report state. `status` and `env` exit 0 when the daemon is
+// - Query commands report state. `status` and `show-env` exit 0 when the daemon is
 //   running, exit 3 for "not running" per the LSB/systemctl convention, and
 //   exit 1 for operational errors.
 // - Strict-mutating commands perform an action that requires a running daemon.
@@ -157,10 +187,12 @@ fn configs_before_subcommand(args: &[OsString]) -> Result<Vec<PathBuf>, clap::Er
 #[derive(Subcommand)]
 pub enum Commands {
     /// Run task commands once and exit
-    Task,
+    #[command(alias = "task")]
+    RunTasks,
 
     /// Run the daemon in the foreground
-    Daemon {
+    #[command(alias = "daemon")]
+    RunDaemon {
         /// Suppress process output logging
         #[arg(short, long)]
         quiet: bool,
@@ -190,7 +222,8 @@ pub enum Commands {
     },
 
     /// Show the environment key names the running config loaded, not their values
-    Env {
+    #[command(alias = "env")]
+    ShowEnv {
         /// Group to show (omit for all)
         group: Option<String>,
 
@@ -244,7 +277,8 @@ pub enum Commands {
     },
 
     /// Show default ignore patterns
-    Ignores,
+    #[command(alias = "ignores")]
+    ListDefaultIgnores,
 
     /// Run the MCP tool server over stdio
     Mcp {
@@ -280,6 +314,30 @@ mod tests {
         parse(line).unwrap_or_else(|e| panic!("{line}: {e}")).config
     }
 
+    /// Catches an old name dropped from its command, and an alias added to a command that keeps its
+    /// name, such as `status` or `mcp`.
+    #[test]
+    fn only_the_renamed_and_the_restart_commands_have_an_alias() {
+        let command = Cli::command();
+        let aliased: Vec<(&str, Vec<&str>)> = command
+            .get_subcommands()
+            .filter(|sub| sub.get_all_aliases().next().is_some())
+            .map(|sub| (sub.get_name(), sub.get_all_aliases().collect()))
+            .collect();
+
+        assert_eq!(
+            aliased,
+            [
+                ("run-tasks", vec!["task"]),
+                ("run-daemon", vec!["daemon"]),
+                ("show-env", vec!["env"]),
+                ("restart-group", vec!["rg"]),
+                ("restart-process", vec!["rp"]),
+                ("list-default-ignores", vec!["ignores"]),
+            ]
+        );
+    }
+
     #[test]
     fn clap_accepts_the_command_tree() {
         Cli::command().debug_assert();
@@ -288,11 +346,14 @@ mod tests {
     #[test]
     fn shared_flags_work_on_either_side_of_every_subcommand() {
         for command in [
+            "run-tasks",
             "task",
+            "run-daemon",
             "daemon",
             "start",
             "supervisor",
             "status",
+            "show-env",
             "env",
             "restart",
             "restart-group g",
@@ -302,6 +363,7 @@ mod tests {
             "stop",
             "reload",
             "check",
+            "list-default-ignores",
             "ignores",
             "mcp",
             "completions zsh",
@@ -392,6 +454,32 @@ mod tests {
             };
 
             assert!(!err.to_string().contains("restart-group"), "{line}: {err}");
+        }
+    }
+
+    /// clap's typo tip matches hidden aliases too. Catches a tip that offers an old name, or one
+    /// that offers a command twice.
+    #[test]
+    fn a_mistyped_command_is_offered_the_new_names_only() {
+        for (typed, offered) in [
+            ("deamon", &["run-daemon"][..]),
+            ("daemn", &["run-daemon"]),
+            ("ignore", &["list-default-ignores"]),
+            ("envs", &["show-env"]),
+            ("tasks", &["run-tasks", "status"]),
+        ] {
+            let Err(err) = parse(&format!("zaz {typed}")) else {
+                panic!("{typed} was accepted");
+            };
+            let Some(ContextValue::Strings(names)) = err.get(ContextKind::SuggestedSubcommand)
+            else {
+                panic!("{typed}: {err}");
+            };
+            let mut names = names.clone();
+            names.sort();
+
+            assert_eq!(err.exit_code(), 2, "{typed}");
+            assert_eq!(names, offered, "{typed}");
         }
     }
 

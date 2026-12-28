@@ -1,10 +1,10 @@
-//! The silenced lines of task runs under `zaz task`, held apart from the log store.
+//! The silenced lines of task runs under `zaz run-tasks`, held apart from the log store.
 //!
 //! A silenced line is stored and marked, and the console shows none of them. A task that fails
-//! is the exception: `zaz task` prints what the task silenced, once the task has exited. The store
-//! cannot serve that. Under the memory backend it evicts by process name across groups, and under
-//! SQLite it is the wrong place to look for lines that are being written. So each run keeps its own
-//! buffer here, keyed by group and task, since two groups can hold tasks of one name.
+//! is the exception: `zaz run-tasks` prints what the task silenced, once the task has exited. The
+//! store cannot serve that. Under the memory backend it evicts by process name across groups, and
+//! under SQLite it is the wrong place to look for lines that are being written. So each run keeps
+//! its own buffer here, keyed by group and task, since two groups can hold tasks of one name.
 
 use crate::api::LogLine;
 use crate::log_store::LogStore;
@@ -96,7 +96,7 @@ impl SilencedRuns {
 /// Print a failed run's silenced lines under a header that names the task and its group.
 ///
 /// A run that held no lines and dropped none prints nothing, since a header with no lines under it
-/// says nothing. A closed stdout, such as `zaz task | head`, drops the output.
+/// says nothing. A closed stdout, such as `zaz run-tasks | head`, drops the output.
 pub(crate) fn write_failed_run(
     out: &mut impl std::io::Write,
     format: LogFormat,

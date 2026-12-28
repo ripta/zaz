@@ -501,7 +501,7 @@ pub enum LogFormat {
 /// A silenced line is still kept in the log store, marked, and the API returns it. The TUI and the
 /// console leave it out.
 ///
-/// `zaz task` prints a failing task's silenced lines after it exits.
+/// `zaz run-tasks` prints a failing task's silenced lines after it exits.
 ///
 /// A passing task's are kept only under the `sqlite` backend. A paginated read from a daemon on
 /// the same config returns them.

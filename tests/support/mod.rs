@@ -104,7 +104,7 @@ pub fn own_uid() -> u32 {
 /// How long a command that is expected to return may run.
 const COMMAND_BOUND: Duration = Duration::from_secs(60);
 
-/// Run `command` to its end, and panic rather than hang when it does not end. A `zaz daemon` that
+/// Run `command` to its end, and panic rather than hang when it does not end. A `zaz run-daemon` that
 /// wrongly starts would otherwise run until the test run is killed.
 pub fn run_bounded(command: &mut Command) -> Output {
     let child = command

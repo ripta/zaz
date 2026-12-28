@@ -2,7 +2,7 @@
 //!
 //! The commands are stubs written into a temp directory that is put on the `PATH` of the zaz
 //! process, so each test controls exactly what the command prints and how it behaves. Most tests
-//! run `zaz task`, which evaluates the config the same way the daemon does and then runs the
+//! run `zaz run-tasks`, which evaluates the config the same way the daemon does and then runs the
 //! tasks, so a task that writes its environment to a file shows what reached it.
 
 mod support;
@@ -66,7 +66,7 @@ impl Project {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn zaz task")
+            .expect("spawn zaz run-tasks")
     }
 
     fn read(&self, name: &str) -> String {
