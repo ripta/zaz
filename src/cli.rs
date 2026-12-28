@@ -213,6 +213,10 @@ fn configs_before_subcommand(args: &[OsString]) -> Result<Vec<PathBuf>, clap::Er
 //   starts, and a failed workspace member. `start` and `restart` with 2+
 //   `--config` flags launch a workspace supervisor and follow the same
 //   idempotent-mutating contract.
+// - Standalone commands need no running daemon. `run-tasks`, `run-daemon`,
+//   `check`, `list-default-ignores`, `mcp`, `completions`, and `man` exit 0 on
+//   success and 1 on failure. `run-daemon` also exits 4 when another daemon
+//   serves its socket, and `run-tasks` exits 128 plus the signal that stopped it.
 //
 // New CLI commands must declare which category they belong to before
 // implementation so their exit behavior stays predictable in scripts.

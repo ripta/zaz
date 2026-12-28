@@ -19,7 +19,7 @@ a running daemon, validate config, and serve as an MCP tool over stdio. With no
 subcommand, `zaz` opens the TUI and autostarts a daemon when one is not already
 running.
 
-The subcommands fall into three exit-policy categories:
+Every subcommand falls into one of four exit-policy categories:
 
 - **Query** — `status`, `show-env`. Report state; `0` means running, `3` means not
   running, `1` means an operational error.
@@ -29,8 +29,11 @@ The subcommands fall into three exit-policy categories:
   postcondition; `0` once it holds, whether or not a daemon ran before. A daemon
   that runs can still fail [`zaz start`](#zaz-start) or
   [`zaz restart`](#zaz-restart).
-
-The categories are spelled out in `src/cli.rs` above the `Commands` enum.
+- **Standalone** — `run-tasks`, `run-daemon`, `check`, `list-default-ignores`,
+  `mcp`, `completions`, `man`. Need no running daemon; `0` on success, `1` on
+  failure. [`zaz run-daemon`](#zaz-run-daemon) also exits `4` when another daemon
+  serves its socket, and [`zaz run-tasks`](#zaz-run-tasks) exits `129`, `130`, or
+  `143` when a signal stops it.
 
 ## Generated surfaces
 
@@ -299,7 +302,12 @@ Mapping to subcommands:
 | `start` | running with its config loaded (already or just started) | start or config load failed, the daemon stopped answering while loading, or a workspace member failed | — |
 | `stop` | stopped (already or just stopped) | stop failed | — |
 | `run-tasks` | all tasks finished cleanly | any task failed | — |
+| `run-daemon` | stopped when asked to | the daemon could not start, or failed | — |
 | `check` | config is valid | config invalid or unreadable | — |
+| `list-default-ignores` | patterns printed | — | — |
+| `mcp` | the client closed the connection | the server could not start, or failed | — |
+| `completions` | script printed | — | — |
+| `man` | page printed | unknown subcommand name | — |
 
 `zaz run-daemon` exits `4` when another daemon already serves its socket.
 
