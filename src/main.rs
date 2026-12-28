@@ -2034,8 +2034,11 @@ impl std::error::Error for RestartFailed {
     }
 }
 
-/// `zaz restart`: `zaz stop` followed by `zaz start`, except that every config has to pass
-/// `zaz check` before anything stops.
+/// `zaz restart`: `zaz stop` followed by `zaz start`, with these differences.
+///
+/// - Every config has to pass `zaz check` before anything stops.
+/// - A stopped daemon that holds no lock has to give up its socket in time, or nothing starts.
+/// - With two or more configs it stops the workspace socket, where `zaz stop` takes one config.
 async fn restart_daemon(launch: &Launch) -> Result<()> {
     check_before_restart(launch.configs())?;
 

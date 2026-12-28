@@ -478,6 +478,30 @@ fn restart_says_that_no_daemon_runs_after_a_failed_start() {
     assert_eq!(project.holder(), None, "{stderr}");
 }
 
+/// Catches a failed start after a daemon that held no lock, where the error no longer says that the
+/// old daemon may still be stopping its services.
+#[test]
+fn restart_says_that_the_old_daemon_may_still_stop_services_after_a_failed_start() {
+    let project = Project::new();
+    project.write_config(&format!(
+        "[settings]\nenv_file = \"absent.env\"\n\n{}",
+        config_with_group("first")
+    ));
+    let fake = FakeDaemon::serve(&project.socket(), Lock::Missing, OnShutdown::RemoveSocket);
+
+    let output = project.run(&["restart"]);
+    let stderr = stderr_string(&output);
+
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("env_file_missing"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("{NONE_RUNNING}, though the old one {WARNING}")),
+        "{stderr}"
+    );
+    assert_eq!(fake.shutdowns(), 1, "{stderr}");
+    assert_eq!(project.holder(), None, "{stderr}");
+}
+
 /// Catches `zaz restart web` restarting the daemon, and a refusal that does not name the command
 /// which restarts a group.
 #[test]

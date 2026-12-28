@@ -279,7 +279,8 @@ zaz follows the LSB / `systemctl` convention:
 - `1` — operational error (failed to start, API call failed, validation
   failed, I/O error, etc.).
 - `2` — usage error: an unknown command or flag, a wrong set of arguments, or an
-  empty `--project`. Nothing was done.
+  empty `--project`. Nothing was done. A second `--config` on a command that
+  takes one config exits `1`, not `2`.
 - `3` — "not running" (queried daemon is absent).
 - `4` — "already running": `zaz run-daemon` found another daemon serving its
   socket. A launcher reads this as a concurrent start, not a crash, and
@@ -921,9 +922,17 @@ names `zaz restart-group web`.
 
 Before it stops anything, `restart` runs the check of
 [`zaz check`](#zaz-check) on every `--config`. A config that fails prints the
-same errors and leaves the old daemon running. This is its one difference from
-typing the two commands. A config can pass the check and still fail to load, for
-example when an `env_file` is missing. The old daemon is gone by then.
+same errors and leaves the old daemon running. A config can pass the check and
+still fail to load, for example when an `env_file` is missing. The old daemon is
+gone by then.
+
+`restart` differs from typing the two commands in these ways:
+
+- It checks every config before it stops anything.
+- A stopped daemon that holds no lock has 5 s to give up its socket. When the
+  socket is still served then, `restart` starts nothing and exits `1`.
+- With two or more `--config` flags, it stops the workspace supervisor.
+  `zaz stop` takes one `--config` at most.
 
 The new daemon, and each service it runs, takes the environment of the shell
 that ran `zaz restart`, as it does after `zaz start`. That shell can be an
@@ -933,12 +942,15 @@ The stop loses the logs the old daemon held in memory and its status times, and
 disconnects its clients.
 
 A daemon that takes no lock, such as one from v2026.7.1, cannot say when it has
-exited. `restart` waits for it to give up its socket, warns that it may still be
-stopping its services, and starts the new one.
+exited. `restart` warns that it may still be stopping its services, and waits up
+to 5 s for it to give up its socket. It then starts the new one. A socket still
+served after 5 s is a failed stop.
 
 With two or more `--config` flags, `restart` replaces the
 [workspace supervisor](mcp.md#workspace-supervisor) at the socket `zaz start`
-would use.
+would use. A member daemon that the old supervisor adopted keeps running, as it
+does after [`zaz stop`](#zaz-stop). The new supervisor adopts it again, so
+`restart` does not replace that daemon.
 
 Exits `1` when a config fails the check, when the stop fails, or when the new
 daemon does not start. A failed stop starts no new daemon. When a failed start

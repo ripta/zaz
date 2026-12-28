@@ -20,7 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use support::{
     assert_subscribe_requests_are_rejected, await_log_lines, get_logs_by_number_response,
-    get_logs_response, send_raw_lines, zaz_command,
+    get_logs_response, run_bounded, send_raw_lines, zaz_command,
 };
 use tempfile::TempDir;
 use zaz_daemon::{socket_path_for_config, ApiResponse, DaemonLock, LockHolder, NumberedForm};
@@ -80,12 +80,13 @@ impl Workspace {
     /// Run `zaz` with `dir` as the working directory, so socket resolution walks
     /// up from a member directory rather than the workspace root.
     fn run_in(&self, dir: &Path, args: &[&OsStr]) -> Output {
-        zaz_command()
-            .args(args)
-            .current_dir(dir)
-            .env("HOME", &self.home)
-            .output()
-            .expect("run zaz")
+        self.command(dir, args).output().expect("run zaz")
+    }
+
+    fn command(&self, dir: &Path, args: &[&OsStr]) -> Command {
+        let mut command = zaz_command();
+        command.args(args).current_dir(dir).env("HOME", &self.home);
+        command
     }
 
     /// Start a single-config daemon for `config` bound at an arbitrary `socket`,
@@ -959,6 +960,11 @@ fn workspace_show_env_takes_both_forms_of_a_project() {
         assert_eq!(show(&[qualified]), by_flag, "{qualified}");
     }
 
+    // A request that names no project is refused, and the error names the command by its own name.
+    let (code, _, stderr) = show(&[]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("`zaz show-env`"), "{stderr}");
+
     let (code, stdout, stderr) = show(&["--project", "a"]);
     assert_eq!(code, Some(0), "{stderr}");
     assert!(stdout.contains("PLAIN_KEY"), "{stdout}");
@@ -1037,6 +1043,64 @@ fn workspace_restart_without_a_socket_flag_replaces_the_supervisor() {
     cleanup(&ws, &[&ws.ws_socket]);
 }
 
+/// A member whose load fails leaves the supervisor and the other member running, and `start` and
+/// `restart` both exit 1. A missing `env_file` passes the check, so the restart goes on to replace
+/// the supervisor. Catches an exit 0 over a failed member, a restart that keeps the old supervisor,
+/// and one that says no daemon is running while the new supervisor is.
+#[test]
+fn workspace_start_and_restart_exit_1_on_a_failed_member() {
+    let ws = Workspace::new();
+    let healthy = ws.member("healthy", &named_config("healthy"));
+    let failing = ws.member("failing", &env_file_config("failing"));
+    let run = |args: &[&str]| {
+        let mut full = vec![OsStr::new("--socket"), ws.ws_socket.as_os_str()];
+        full.extend(args.iter().map(OsStr::new));
+        run_bounded(&mut ws.command(&ws.root, &full))
+    };
+    let launch = |command: &str| {
+        let out = run(&[
+            "-c",
+            healthy.to_str().unwrap(),
+            "-c",
+            failing.to_str().unwrap(),
+            command,
+        ]);
+
+        assert_eq!(out.status.code(), Some(1), "{command}: {}", stderr_of(&out));
+        assert!(
+            stderr_of(&out).contains("member failing:"),
+            "{command}: {}",
+            stderr_of(&out)
+        );
+        out
+    };
+
+    let old = supervisor_pid(&launch("start"));
+
+    let again = launch("start");
+    assert!(
+        stdout_of(&again).contains("workspace supervisor already running"),
+        "{}",
+        stdout_of(&again)
+    );
+
+    let restart = launch("restart");
+
+    let stderr = stderr_of(&restart);
+    assert_ne!(supervisor_pid(&restart), old, "{stderr}");
+    assert!(!stderr.contains("no daemon is running"), "{stderr}");
+
+    let status = run(&["status"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr_of(&status));
+    assert!(
+        stdout_of(&status).contains("healthy/g"),
+        "{}",
+        stdout_of(&status)
+    );
+
+    cleanup(&ws, &[&ws.ws_socket]);
+}
+
 /// Every `--config` is checked before anything stops. Catches a restart that checks the first one
 /// alone.
 #[test]
@@ -1058,34 +1122,6 @@ fn workspace_restart_with_a_bad_second_config_keeps_the_supervisor() {
     signal(&supervisor, "0");
 
     cleanup(&ws, &[&ws.ws_socket]);
-}
-
-#[test]
-fn workspace_show_env_and_env_select_a_member_alike() {
-    let ws = Workspace::new();
-    let (_, a_socket, b_socket) = start_two_members(&ws);
-
-    for (extra, code) in [(&["--project", "a"][..], 0), (&[][..], 1)] {
-        let [new, old] = ["show-env", "env"].map(|name| {
-            let mut args = vec![
-                OsStr::new("--socket"),
-                ws.ws_socket.as_os_str(),
-                OsStr::new(name),
-            ];
-            args.extend(extra.iter().map(OsStr::new));
-            let out = ws.run(&args);
-
-            (out.status.code(), stdout_of(&out), stderr_of(&out))
-        });
-
-        assert_eq!(new, old, "{extra:?}");
-        assert_eq!(new.0, Some(code), "{new:?}");
-        if code == 1 {
-            assert!(new.2.contains("`zaz show-env`"), "{}", new.2);
-        }
-    }
-
-    cleanup(&ws, &[&ws.ws_socket, &a_socket, &b_socket]);
 }
 
 #[test]

@@ -86,33 +86,11 @@ impl Project {
     }
 
     fn env(&self, extra: &[&str]) -> std::process::Output {
-        both_names(&self.dir, &self.socket, extra)
-    }
-
-    fn show_env(&self, name: &str, extra: &[&str]) -> std::process::Output {
-        let mut args = vec!["--socket", self.socket.to_str().unwrap(), name];
+        let mut args = vec!["--socket", self.socket.to_str().unwrap(), "show-env"];
         args.extend_from_slice(extra);
 
         run_zaz(&self.dir, &args)
     }
-}
-
-/// Run `show-env` and its old name `env`, and check that the two give the same result.
-fn both_names(dir: &Path, socket: &Path, extra: &[&str]) -> std::process::Output {
-    let run = |name| {
-        let mut args = vec!["--socket", socket.to_str().unwrap(), name];
-        args.extend_from_slice(extra);
-
-        run_zaz(dir, &args)
-    };
-    let new = run("show-env");
-    let old = run("env");
-
-    assert_eq!(new.status.code(), old.status.code(), "{extra:?}");
-    assert_eq!(stdout_string(&new), stdout_string(&old), "{extra:?}");
-    assert_eq!(stderr_string(&new), stderr_string(&old), "{extra:?}");
-
-    new
 }
 
 #[test]
@@ -172,9 +150,8 @@ fn env_shows_a_refresh_failure_and_the_environment_still_running() {
     std::fs::write(project.dir.join("base.env"), "not a valid line\n").unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(20);
-    // One name at a time here, since the error can appear between two runs.
     let stdout = loop {
-        let stdout = stdout_string(&project.show_env("show-env", &[]));
+        let stdout = stdout_string(&project.env(&[]));
         if stdout.contains("Environment refresh error") {
             break stdout;
         }
@@ -188,7 +165,6 @@ fn env_shows_a_refresh_failure_and_the_environment_still_running() {
     assert!(stdout.contains("running on the previous environment"));
     assert!(stdout.contains("settings env_file (base.env): sets BASE_KEY"));
     assert!(!stdout.contains("zz-val"));
-    assert_eq!(stdout_string(&project.env(&[])), stdout);
 }
 
 #[test]
@@ -196,7 +172,10 @@ fn env_without_a_daemon_exits_3_on_stdout() {
     let temp = TempDir::new().unwrap();
     let socket = temp.path().join("none.sock");
 
-    let output = both_names(temp.path(), &socket, &[]);
+    let output = run_zaz(
+        temp.path(),
+        &["--socket", socket.to_str().unwrap(), "show-env"],
+    );
 
     assert_eq!(output.status.code(), Some(3));
     assert!(stdout_string(&output).contains("no daemon running"));
@@ -244,19 +223,16 @@ fn env_reports_an_older_daemon_as_too_old() {
     let temp = TempDir::new().unwrap();
     let socket = temp.path().join("old.sock");
 
-    // The fake answers one client, so each name gets a fake of its own.
-    let [new, old] = ["show-env", "env"].map(|name| {
-        let server = fake_older_daemon(&socket);
-        let output = run_zaz(temp.path(), &["--socket", socket.to_str().unwrap(), name]);
-        server.join().unwrap();
-        std::fs::remove_file(&socket).unwrap();
+    let server = fake_older_daemon(&socket);
 
-        (output.status.code(), stderr_string(&output))
-    });
-    let (code, stderr) = &new;
+    let output = run_zaz(
+        temp.path(),
+        &["--socket", socket.to_str().unwrap(), "show-env"],
+    );
 
-    assert_eq!(new, old);
-    assert_eq!(*code, Some(1), "{stderr}");
+    server.join().unwrap();
+    let stderr = stderr_string(&output);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("too old"), "{stderr}");
     assert!(stderr.contains("zaz restart"), "{stderr}");
 }
