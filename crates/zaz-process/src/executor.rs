@@ -1,18 +1,15 @@
 //! Command execution.
 
-use crate::capture::leader_has_exited;
 use crate::groups::{GroupGuard, GroupRegistry, RunStop};
 use crate::pty::ManagedChild;
+use crate::reaper::Usage;
 use crate::{ProcessError, SignalHandler};
 use nix::sys::signal::Signal;
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::io;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
 use tokio::signal::unix::{signal, Signal as UnixSignal, SignalKind};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -38,6 +35,9 @@ pub struct CommandOutput {
 
     /// Signal that killed the process, when it died by one. Such a process has no exit code.
     pub signal: Option<i32>,
+
+    /// What the command used. Absent when it was not measured, which is not zero.
+    pub usage: Option<Usage>,
 }
 
 /// Names a signal number for a message, such as `9 (SIGKILL)`. A number nix does not know stays
@@ -157,7 +157,7 @@ impl Executor {
         Ok(child)
     }
 
-    /// Spawn a service's command without a PTY.
+    /// Spawn a command with its output on pipes.
     fn spawn_piped(&self, command: &str) -> Result<ManagedChild, ProcessError> {
         let mut cmd = std::process::Command::new(&self.shell);
         cmd.arg("-c").arg(command);
@@ -170,39 +170,6 @@ impl Executor {
         cmd.envs(&self.env);
 
         let child = ManagedChild::spawn_piped(cmd)?;
-
-        self.note_spawn(child.id(), command);
-
-        Ok(child)
-    }
-
-    /// Spawn a run-to-completion command, which tokio reaps.
-    fn spawn_regular(&self, command: &str) -> Result<tokio::process::Child, ProcessError> {
-        let mut cmd = Command::new(&self.shell);
-        cmd.arg("-c").arg(command);
-
-        if let Some(dir) = &self.working_dir {
-            cmd.current_dir(dir);
-        }
-
-        cmd.env_clear();
-        cmd.envs(&self.env);
-
-        // Create new process group
-        unsafe {
-            cmd.pre_exec(|| {
-                nix::unistd::setpgid(nix::unistd::Pid::from_raw(0), nix::unistd::Pid::from_raw(0))
-                    .map_err(std::io::Error::other)?;
-                Ok(())
-            });
-        }
-
-        let child = cmd
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .stdin(Stdio::null())
-            .spawn()
-            .map_err(ProcessError::Spawn)?;
 
         self.note_spawn(child.id(), command);
 
@@ -254,8 +221,7 @@ impl Executor {
     /// has it before the run starts. Signalling a run that has already been handed to
     /// another task is otherwise impossible.
     pub fn spawn_streaming(&self, command: &str) -> Result<StreamingRun, ProcessError> {
-        // For run-to-completion commands, we use regular spawn to capture output
-        let child = self.spawn_regular(command)?;
+        let child = self.spawn_piped(command)?;
 
         let pgid = child.id();
 
@@ -269,12 +235,14 @@ impl Executor {
 
 /// A spawned run-to-completion command that has not been driven yet.
 ///
-/// `spawn_regular` puts every command in its own process group, so `pgid` is the group to
-/// signal to reach the command and everything it started.
+/// Every command leads its own process group, so `pgid` is the group to signal to reach the command
+/// and everything it started.
 pub struct StreamingRun {
-    child: tokio::process::Child,
-    pgid: Option<u32>,
+    // Fields drop in this order. An undriven run's group has to leave the registry before the child
+    // is reaped, or a stop of the registry could signal a recycled group ID.
     tracked: Option<GroupGuard>,
+    child: ManagedChild,
+    pgid: Option<u32>,
 }
 
 impl StreamingRun {
@@ -329,8 +297,10 @@ impl StreamingRun {
         let pgid = self.pgid;
         let mut tracked = self.tracked;
 
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
+        let (stdout, stderr) = match child.take_pipes() {
+            Some(pipes) => (pipes.stdout, pipes.stderr),
+            None => (None, None),
+        };
 
         // Use unbounded channels to prevent deadlock when child produces lots of output
         let (stdout_tx, mut stdout_rx) = mpsc::unbounded_channel();
@@ -376,7 +346,7 @@ impl StreamingRun {
         // Process output as it arrives
         tracing::debug!("streaming run: entering select loop");
         {
-            let exited = leader_exit(pgid, &mut children);
+            let exited = leader_exit(&child, &mut children);
             tokio::pin!(exited);
             let mut looked_at = Instant::now();
 
@@ -385,10 +355,8 @@ impl StreamingRun {
                 // looked for here too, so something that prints without pause cannot hold the run
                 // open past its leader.
                 if looked_at.elapsed() >= STOP_POLL_INTERVAL {
-                    if let Some(pid) = pgid {
-                        if leader_has_exited(pid).map_err(ProcessError::Spawn)? {
-                            break;
-                        }
+                    if child.has_exited() {
+                        break;
                     }
                     looked_at = Instant::now();
                 }
@@ -404,10 +372,7 @@ impl StreamingRun {
                         on_output(OutputLine::Stderr(line.clone()));
                         stderr_lines.push(line);
                     }
-                    exited = &mut exited => {
-                        exited.map_err(ProcessError::Spawn)?;
-                        break;
-                    }
+                    _ = &mut exited => break,
                 }
             }
         }
@@ -489,16 +454,27 @@ impl StreamingRun {
             }
         }
 
-        let status = child.wait().await.map_err(ProcessError::Spawn)?;
+        // The leader has been seen to exit, so the first try takes it. A status that something else
+        // took still counts as reaped, with nothing known.
+        let ended = loop {
+            if let Some(ended) = child.reap() {
+                break ended;
+            }
+            tokio::time::sleep(STOP_POLL_INTERVAL).await;
+        };
+        let exit_code = ended.status.and_then(|status| status.code());
 
-        tracing::debug!(exit_code = ?status.code(), "streaming run: returning");
+        tracing::debug!(?exit_code, "streaming run: returning");
         // Always return output, even on non-zero exit.
         // Caller can check exit_code to determine success/failure.
         Ok(CommandOutput {
             stdout: stdout_lines,
             stderr: stderr_lines,
-            exit_code: status.code(),
-            signal: std::os::unix::process::ExitStatusExt::signal(&status),
+            exit_code,
+            signal: ended
+                .status
+                .and_then(|status| std::os::unix::process::ExitStatusExt::signal(&status)),
+            usage: ended.usage,
         })
     }
 }
@@ -508,18 +484,12 @@ impl StreamingRun {
 /// The zombie leader keeps its process group ID taken, so a signal to the group can never reach
 /// a recycled ID. Each SIGCHLD prompts one check. The listener exists before the first check, so
 /// an exit between a check and the wait still wakes it.
-async fn leader_exit(pid: Option<u32>, children: &mut UnixSignal) -> io::Result<()> {
-    let Some(pid) = pid else {
-        return Ok(());
-    };
-
-    while !leader_has_exited(pid)? {
+async fn leader_exit(child: &ManagedChild, children: &mut UnixSignal) {
+    while !child.has_exited() {
         if children.recv().await.is_none() {
             tokio::time::sleep(STOP_POLL_INTERVAL).await;
         }
     }
-
-    Ok(())
 }
 
 /// A line of output from a running command.
@@ -778,5 +748,52 @@ pub(super) mod tests {
             .unwrap();
 
         assert_eq!(output.exit_code, Some(0));
+    }
+
+    /// Catches a status taken by another waiter surfacing as a run that could not spawn.
+    #[tokio::test]
+    async fn a_status_taken_by_another_waiter_is_lost_not_an_error() {
+        let run = Executor::new(Some("/bin/sh".to_string()))
+            .spawn_streaming("exit 3")
+            .unwrap();
+        let pid = nix::unistd::Pid::from_raw(run.pgid().unwrap() as i32);
+        nix::sys::wait::waitpid(pid, None).unwrap();
+
+        let output = run.collect().await.expect("a lost status is not an error");
+
+        assert_eq!((output.exit_code, output.signal), (None, None));
+        assert_eq!(output.usage, None);
+    }
+
+    /// Catches a reaper that loses a status or a usage to another run's.
+    #[tokio::test]
+    async fn runs_that_end_together_each_keep_their_own_status_and_usage() {
+        let executor = Executor::new(Some("/bin/sh".to_string()));
+        let runs: Vec<_> = (0..20)
+            .map(|_| {
+                let executor = executor.clone();
+                tokio::spawn(async move { executor.run("exit 3").await })
+            })
+            .collect();
+
+        for run in runs {
+            let output = run.await.unwrap().unwrap();
+            assert_eq!(output.exit_code, Some(3));
+            assert!(output.usage.is_some());
+        }
+    }
+
+    /// Catches a peak taken in the kernel's unit, which would miss by 1024 on one system or the
+    /// other. The command holds one buffer of 64 MiB.
+    #[tokio::test]
+    async fn the_peak_memory_of_a_run_is_in_bytes() {
+        let output = Executor::new(Some("/bin/sh".to_string()))
+            .run("dd if=/dev/zero of=/dev/null bs=67108864 count=1")
+            .await
+            .unwrap();
+
+        assert_eq!(output.exit_code, Some(0));
+        let peak = output.usage.expect("a reaped run has usage").peak_rss_bytes;
+        assert!((64 << 20..1 << 30).contains(&peak), "{peak}");
     }
 }

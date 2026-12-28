@@ -167,6 +167,36 @@ pub struct Figures {
     pub left_out: LeftOut,
 }
 
+/// What the processes of one run used, as `wait4` on the run's shell gave it.
+///
+/// It covers the shell and every descendant that was waited for on the way up to it. A record holds
+/// all of it or none of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageReport {
+    /// CPU time spent in user code, in microseconds.
+    pub cpu_user_us: u64,
+
+    /// CPU time the kernel spent on the processes' behalf, in microseconds.
+    pub cpu_system_us: u64,
+
+    /// The peak resident set size of the largest single process, not of all of them together. On
+    /// Linux it also counts the memory of the zaz that started the run, so a small command can
+    /// report zaz's own size.
+    pub peak_rss_bytes: u64,
+
+    /// Page faults served without I/O.
+    pub minor_faults: u64,
+
+    /// Page faults that needed I/O.
+    pub major_faults: u64,
+
+    /// Block input as the kernel of the recording host counts it. The unit differs between systems.
+    pub block_input: u64,
+
+    /// Block output, counted the same way.
+    pub block_output: u64,
+}
+
 /// One record, as it was written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunReport {
@@ -186,6 +216,10 @@ pub struct RunReport {
     /// How long a service took to pass its readiness check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready_ms: Option<u64>,
+
+    /// Absent when it was not measured, which is not zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageReport>,
 
     pub end: EndKind,
 
@@ -255,6 +289,17 @@ pub struct RecordsReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Catches a record from an older daemon failing to parse, or reading as one that used nothing.
+    #[test]
+    fn a_run_from_before_usage_was_measured_has_none() {
+        let run: RunReport = serde_json::from_str(
+            r#"{"id":1,"started_at":1,"finished_at":2,"end":"exit","writer":"daemon","version":"v"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(run.usage, None);
+    }
 
     /// Catches a default that claims recording, or a read store, for a daemon that said neither.
     #[test]

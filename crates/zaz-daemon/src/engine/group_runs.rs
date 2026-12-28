@@ -194,6 +194,7 @@ impl Engine {
             stopper,
             trigger: Some(run.trigger),
             ready: None,
+            usage: None,
             spawned: run.spawned,
         });
     }

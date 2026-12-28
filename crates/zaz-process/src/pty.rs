@@ -1,6 +1,7 @@
 //! PTY (pseudo-terminal) support for interactive processes.
 
 use crate::reaper::{Ended, Leader};
+use crate::shell;
 use crate::{ProcessError, SignalHandler};
 use nix::sys::signal::Signal;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -16,7 +17,7 @@ pub struct OutputPipes {
     pub stderr: Option<tokio::process::ChildStderr>,
 }
 
-/// A service's process, which may be running in a PTY.
+/// The process of a command: a task, a hook, a probe, or a service, which may be running in a PTY.
 ///
 /// zaz reaps it by pid. Neither std nor tokio nor the PTY library holds a handle that could wait
 /// on it, so no code path can take the status first.
@@ -116,13 +117,12 @@ impl ManagedChild {
     pub(crate) fn spawn_piped(mut command: std::process::Command) -> Result<Self, ProcessError> {
         use std::os::unix::process::CommandExt;
 
-        let mut child = command
+        command
             .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(ProcessError::Spawn)?;
+            .stderr(Stdio::piped());
+        let mut child = shell::spawn(&mut command).map_err(ProcessError::Spawn)?;
 
         let pid = child.id();
         let leader = Leader::new(pid);
@@ -148,7 +148,7 @@ impl ManagedChild {
                 io: ChildIo::Pipes(pipes),
             }),
             Err(e) => {
-                // A service whose output nobody reads would block, so it does not stay.
+                // A command whose output nobody reads would block, so it does not stay.
                 let _ = SignalHandler::send_to_group(pid as i32, Signal::SIGKILL);
 
                 Err(ProcessError::Spawn(e))

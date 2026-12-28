@@ -2222,6 +2222,7 @@ mod tests {
             finished: EpochMillis::from_millis(2),
             duration: Duration::from_millis(1),
             ready: None,
+            usage: None,
             end: RunEnd::Exited(0),
             stopper: None,
             trigger: None,

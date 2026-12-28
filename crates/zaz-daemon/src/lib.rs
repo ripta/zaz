@@ -49,7 +49,7 @@ pub use records::{
     read_records, store_path, DefinitionState, EndKind, Figures, LeftOut, Outcomes, Record,
     RecordKind, RecordTarget, Recorder, RecordingReport, RecordingState, RecordsReport, RunEnd,
     RunKind, RunReport, SpawnedKind, SpawnedProcess, Stopper, StoreRead, StoredRecord, TriggerKind,
-    WriterKind, FLUSH_BOUND,
+    UsageReport, WriterKind, FLUSH_BOUND,
 };
 pub use run_record::{RunRecord, SpawnedGroup};
 pub use server::{

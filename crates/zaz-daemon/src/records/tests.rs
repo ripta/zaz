@@ -69,6 +69,7 @@ fn run(group: &str, name: &str) -> Record {
         finished: EpochMillis::from_millis(3_000),
         duration: Duration::from_millis(1_500),
         ready: None,
+        usage: None,
         end: RunEnd::Exited(0),
         stopper: None,
         trigger: None,
@@ -543,6 +544,60 @@ fn a_store_without_the_ready_column_is_read_and_then_given_it() {
     let read = read_records(&fixture.path(), &[RecordKind::Task]).unwrap();
     assert_eq!(read[0].record, ready);
     assert_eq!(read[1].record, run("g", "old"));
+}
+
+/// A store made before resource usage has none of its columns, and one that a build left part way
+/// may have some. Catches either failing to read, or to take a record.
+#[test]
+fn a_store_without_the_usage_columns_is_read_and_then_given_them() {
+    const COLUMNS: [&str; 7] = [
+        "cpu_user_us",
+        "cpu_system_us",
+        "peak_rss_bytes",
+        "minor_faults",
+        "major_faults",
+        "block_input",
+        "block_output",
+    ];
+    let used = Usage {
+        cpu_user: Duration::from_micros(1),
+        cpu_system: Duration::from_micros(2),
+        peak_rss_bytes: 3,
+        minor_faults: 4,
+        major_faults: 5,
+        block_input: 6,
+        block_output: 7,
+    };
+    let with_usage = |name: &str| Record {
+        usage: Some(used),
+        ..run("g", name)
+    };
+
+    for missing in [&COLUMNS[..], &COLUMNS[3..]] {
+        let fixture = Fixture::new();
+        fixture
+            .open()
+            .insert([with_usage("old")].iter(), WriterKind::Daemon)
+            .unwrap();
+        for column in missing {
+            fixture
+                .raw()
+                .execute_batch(&format!("ALTER TABLE records DROP COLUMN {column}"))
+                .unwrap();
+        }
+
+        let read = read_records(&fixture.path(), &[RecordKind::Task]).unwrap();
+        assert_eq!(read[0].record, run("g", "old"), "{missing:?}");
+
+        fixture
+            .open()
+            .insert([with_usage("new")].iter(), WriterKind::Daemon)
+            .unwrap();
+
+        let read = read_records(&fixture.path(), &[RecordKind::Task]).unwrap();
+        assert_eq!(read[0].record, with_usage("new"), "{missing:?}");
+        assert_eq!(read[1].record, run("g", "old"), "{missing:?}");
+    }
 }
 
 /// Catches eviction by age alone, which would take a rarely run task's history first.

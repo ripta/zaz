@@ -10,6 +10,7 @@ use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
 use rusqlite::{params, params_from_iter, Connection, OpenFlags};
 use sha2::{Digest, Sha256};
+use zaz_process::Usage;
 
 use super::{Limits, Record, RecordKind, RunEnd, Stopper, StoredRecord, TriggerKind, WriterKind};
 use crate::error::RecordsError;
@@ -21,6 +22,19 @@ use crate::time::EpochMillis;
 pub(super) const CURRENT_VERSION: i32 = 1;
 
 const CONFIG_PATH_KEY: &str = "config_path";
+
+/// The columns of `records` that the table did not start with, in the order they were added. All are
+/// nullable integers.
+const ADDED_COLUMNS: &[&str] = &[
+    "ready_ms",
+    "cpu_user_us",
+    "cpu_system_us",
+    "peak_rss_bytes",
+    "minor_faults",
+    "major_faults",
+    "block_input",
+    "block_output",
+];
 
 /// The store of the config at `config_path`, under the state directory `state_base`.
 ///
@@ -188,7 +202,14 @@ fn raise(path: &Path, config_path: &Path, limits: &Limits) -> Result<(), Records
                  version TEXT,
                  trigger_kind TEXT,
                  spawned TEXT,
-                 ready_ms INTEGER
+                 ready_ms INTEGER,
+                 cpu_user_us INTEGER,
+                 cpu_system_us INTEGER,
+                 peak_rss_bytes INTEGER,
+                 minor_faults INTEGER,
+                 major_faults INTEGER,
+                 block_input INTEGER,
+                 block_output INTEGER
              );
              CREATE INDEX records_process ON records (kind, group_name, name, id);
              CREATE TABLE store (key TEXT PRIMARY KEY, value BLOB);",
@@ -212,14 +233,24 @@ fn raise(path: &Path, config_path: &Path, limits: &Limits) -> Result<(), Records
 /// Add the columns that a build before them left out. Older builds name the columns they insert,
 /// so they go on writing to the store.
 fn add_missing_columns(path: &Path, conn: &Connection) -> Result<(), RecordsError> {
-    if sqlite::has_column(conn, "records", "ready_ms").map_err(sql_error(path))? {
+    let missing = |conn: &Connection| -> Result<Vec<&str>, RecordsError> {
+        let mut missing = Vec::new();
+        for &column in ADDED_COLUMNS {
+            if !sqlite::has_column(conn, "records", column).map_err(sql_error(path))? {
+                missing.push(column);
+            }
+        }
+
+        Ok(missing)
+    };
+    if missing(conn)?.is_empty() {
         return Ok(());
     }
 
-    // Looked at again under the write lock, since another process may have just added it.
+    // Looked at again under the write lock, since another process may have just added some.
     let tx = sqlite::begin_immediate(conn).map_err(sql_error(path))?;
-    if !sqlite::has_column(&tx, "records", "ready_ms").map_err(sql_error(path))? {
-        tx.execute_batch("ALTER TABLE records ADD COLUMN ready_ms INTEGER")
+    for column in missing(&tx)? {
+        tx.execute_batch(&format!("ALTER TABLE records ADD COLUMN {column} INTEGER"))
             .map_err(sql_error(path))?;
     }
 
@@ -324,9 +355,11 @@ impl Store {
                 .prepare_cached(
                     "INSERT INTO records (kind, group_name, name, command, started_ms,
                          finished_ms, duration_ms, end_kind, exit_code, signal, end_text,
-                         stop_reason, writer, version, trigger_kind, spawned, ready_ms)
+                         stop_reason, writer, version, trigger_kind, spawned, ready_ms, cpu_user_us,
+                         cpu_system_us, peak_rss_bytes, minor_faults, major_faults, block_input,
+                         block_output)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                         ?16, ?17)",
+                         ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
                 )
                 .map_err(sql_error(path))?;
 
@@ -334,6 +367,7 @@ impl Store {
                 let (end_kind, exit_code, signal, end_text) = end_columns(&record.end);
                 let spawned = (!record.spawned.is_empty())
                     .then(|| serde_json::to_string(&record.spawned).unwrap_or_default());
+                let usage = record.usage;
 
                 insert
                     .execute(params![
@@ -354,6 +388,13 @@ impl Store {
                         record.trigger.map(TriggerKind::as_str),
                         spawned,
                         record.ready.map(millis),
+                        usage.map(|u| micros(u.cpu_user)),
+                        usage.map(|u| micros(u.cpu_system)),
+                        usage.map(|u| signed(u.peak_rss_bytes)),
+                        usage.map(|u| signed(u.minor_faults)),
+                        usage.map(|u| signed(u.major_faults)),
+                        usage.map(|u| signed(u.block_input)),
+                        usage.map(|u| signed(u.block_output)),
                     ])
                     .map_err(sql_error(path))?;
             }
@@ -369,6 +410,10 @@ fn signed(value: u64) -> i64 {
 
 fn millis(duration: Duration) -> i64 {
     signed(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn micros(duration: Duration) -> i64 {
+    signed(u64::try_from(duration.as_micros()).unwrap_or(u64::MAX))
 }
 
 type EndColumns<'a> = (&'static str, Option<i32>, Option<i32>, Option<&'a str>);
@@ -408,6 +453,42 @@ fn parse_end(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunEnd> {
     })
 }
 
+/// A record holds all of its usage or none of it, so a record with any part absent has none.
+fn parse_usage(
+    column: impl Fn(&str) -> rusqlite::Result<Option<u64>>,
+) -> rusqlite::Result<Option<Usage>> {
+    let (
+        Some(cpu_user),
+        Some(cpu_system),
+        Some(peak_rss_bytes),
+        Some(minor_faults),
+        Some(major_faults),
+        Some(block_input),
+        Some(block_output),
+    ) = (
+        column("cpu_user_us")?,
+        column("cpu_system_us")?,
+        column("peak_rss_bytes")?,
+        column("minor_faults")?,
+        column("major_faults")?,
+        column("block_input")?,
+        column("block_output")?,
+    )
+    else {
+        return Ok(None);
+    };
+
+    Ok(Some(Usage {
+        cpu_user: Duration::from_micros(cpu_user),
+        cpu_system: Duration::from_micros(cpu_system),
+        peak_rss_bytes,
+        minor_faults,
+        major_faults,
+        block_input,
+        block_output,
+    }))
+}
+
 fn parse_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRecord> {
     let unsigned = |column: &str| -> rusqlite::Result<u64> {
         let value: Option<i64> = row.get(column)?;
@@ -418,12 +499,15 @@ fn parse_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRecord> {
         .and_then(|json| serde_json::from_str(&json).ok())
         .unwrap_or_default();
 
-    // A reader does not alter a store, so one written before this column has none to read.
-    let ready = match row.get::<_, Option<i64>>("ready_ms") {
-        Ok(value) => value.and_then(|v| u64::try_from(v).ok()),
-        Err(rusqlite::Error::InvalidColumnName(_)) => None,
-        Err(e) => return Err(e),
+    // A reader does not alter a store, so one written before a column was added has none to read.
+    let added = |column: &str| -> rusqlite::Result<Option<u64>> {
+        match row.get::<_, Option<i64>>(column) {
+            Ok(value) => Ok(value.and_then(|v| u64::try_from(v).ok())),
+            Err(rusqlite::Error::InvalidColumnName(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
     };
+    let ready = added("ready_ms")?;
 
     Ok(StoredRecord {
         id: row.get("id")?,
@@ -436,6 +520,7 @@ fn parse_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRecord> {
             finished: EpochMillis::from_millis(unsigned("finished_ms")?),
             duration: Duration::from_millis(unsigned("duration_ms")?),
             ready: ready.map(Duration::from_millis),
+            usage: parse_usage(added)?,
             end: parse_end(row)?,
             stopper: text("stop_reason")?.map(|reason| Stopper::parse(&reason)),
             trigger: text("trigger_kind")?.map(|kind| TriggerKind::parse(&kind)),

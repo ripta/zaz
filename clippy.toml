@@ -1,1 +1,8 @@
 msrv = "1.80"
+
+# zaz reaps every process of a command by pid. Tokio's handles would hand a pid zaz has reaped to
+# tokio's own reaper, which could then take the status of whatever reused it.
+disallowed-types = [
+    { path = "tokio::process::Command", reason = "spawn through std and reap with zaz-process's reaper" },
+    { path = "tokio::process::Child", reason = "spawn through std and reap with zaz-process's reaper" },
+]

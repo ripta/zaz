@@ -464,6 +464,11 @@ async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> T
                         finished: finished_at,
                         duration,
                         ready: None,
+                        usage: result
+                            .as_ref()
+                            .ok()
+                            .and_then(Option::as_ref)
+                            .and_then(|output| output.usage),
                         end,
                         stopper: stopper_of(&ctx.watch.marks, stopper.as_ref(), &ctx.stop_cause),
                         trigger: None,
@@ -579,9 +584,7 @@ fn observed_end(
         Ok(Some(output)) => match (output.exit_code, output.signal) {
             (Some(code), _) => RunEnd::Exited(code),
             (None, Some(signal)) => RunEnd::Signaled(signal),
-            (None, None) => {
-                RunEnd::Unobserved("the process ended with no exit code or signal".to_string())
-            }
+            (None, None) => RunEnd::Unobserved("the exit status was lost".to_string()),
         },
         Err(e) if spawn_failed => RunEnd::NeverSpawned(e.to_string()),
         Err(e) => RunEnd::Unobserved(e.to_string()),
@@ -3124,6 +3127,7 @@ impl Engine {
             finished: now,
             duration: Duration::ZERO,
             ready: None,
+            usage: None,
             end: RunEnd::NeverSpawned(format!("variable expansion failed: {error}")),
             stopper: None,
             trigger: None,
@@ -6111,6 +6115,7 @@ mod tests {
             stderr: Vec::new(),
             exit_code,
             signal,
+            usage: None,
         };
 
         assert_eq!(

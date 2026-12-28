@@ -1070,6 +1070,10 @@ fn records_returns_what_the_daemon_answers_on_its_socket() {
         value
     };
     assert_eq!(comparable(&tool), comparable(&expected));
+    assert!(
+        tool.records[0].usage.is_some(),
+        "the tool gave no usage: {response}"
+    );
     assert_eq!(tool.figures[0].matched, 1);
 }
 

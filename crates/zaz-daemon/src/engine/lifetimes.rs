@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use zaz_process::ServiceExitInfo;
+use zaz_process::{ServiceExitInfo, Usage};
 
 use super::{ManagedGroup, TriggerContext, TriggerSource};
 use crate::records::{Record, RecordKind, Recorder, RunEnd, Stopper, TriggerKind};
@@ -37,6 +37,7 @@ struct Ending {
     finished: EpochMillis,
     duration: Duration,
     ready: Option<Duration>,
+    usage: Option<Usage>,
 }
 
 /// What started the services of `group` for a run of `context`.
@@ -84,6 +85,7 @@ pub(super) fn begin_lifetime(
             finished: started,
             duration: replaced.at.elapsed(),
             ready: None,
+            usage: None,
         };
         record(group, idx, replaced, ending, to);
     }
@@ -131,6 +133,7 @@ pub(super) fn record_end(
         finished,
         duration: exit.duration,
         ready: group.services[idx].ready_after(),
+        usage: exit.usage,
     };
 
     record(group, idx, lifetime, ending, to);
@@ -159,6 +162,7 @@ pub(super) fn give_up_on(group: &mut ManagedGroup, idx: usize, to: Recording<'_>
             finished: to.clock.now(),
             duration: lifetime.at.elapsed(),
             ready: group.services[idx].ready_after(),
+            usage: None,
         };
         record(group, idx, lifetime, ending, to);
     }
@@ -184,6 +188,7 @@ pub(super) fn never_spawned(
         finished: now,
         duration: Duration::ZERO,
         ready: None,
+        usage: None,
     };
 
     record(group, idx, lifetime, ending, to);
@@ -201,6 +206,7 @@ fn record(group: &ManagedGroup, idx: usize, lifetime: Lifetime, ending: Ending, 
         finished: ending.finished,
         duration: ending.duration,
         ready: ending.ready,
+        usage: ending.usage,
         end: ending.end,
         stopper: lifetime.stopper,
         trigger: Some(lifetime.trigger),
@@ -434,6 +440,49 @@ mod tests {
         }
     }
 
+    /// Catches an end that leaves usage out, on a PTY or on pipes, and by itself or by a stop.
+    #[tokio::test]
+    async fn every_service_end_records_its_usage() {
+        #[derive(Debug, Clone, Copy)]
+        enum By {
+            Itself,
+            Shutdown,
+            Reload,
+        }
+
+        for no_pty in [false, true] {
+            for by in [By::Itself, By::Shutdown, By::Reload] {
+                let mut group = test_service_group("svc", "sleep 30");
+                if matches!(by, By::Itself) {
+                    group.services[0].command = "sleep 0.2; exit 3".to_string();
+                }
+                group.services[0].no_pty = no_pty;
+                let mut run = Recorded::new(create_test_engine(vec![group.clone()]));
+                spawned(&mut run, &["svc"]).await;
+                let old = pid(&run.engine, "svc");
+
+                match by {
+                    By::Itself => respawned(&mut run, "svc", old).await,
+                    By::Shutdown => {}
+                    By::Reload => {
+                        group.services[0].command = "sleep 31".to_string();
+                        let prepared = changed(&run, group);
+                        run.engine.apply_prepared(prepared).await;
+                        respawned(&mut run, "svc", old).await;
+                    }
+                }
+                run.engine.shutdown().await.unwrap();
+
+                let records = run.records(RecordKind::Service).await;
+                let first = &records[0];
+                assert!(
+                    first.usage.is_some_and(|usage| usage.peak_rss_bytes > 0),
+                    "no_pty={no_pty} {by:?}: {first:?}"
+                );
+            }
+        }
+    }
+
     /// Catches a stop that claims a process which had already exited by itself.
     #[tokio::test]
     async fn an_exit_that_no_poll_saw_before_a_stop_has_no_stopper() {
@@ -494,6 +543,7 @@ mod tests {
             panic!("expected one unobserved end, got {lives:?}");
         };
         assert!(why.contains("outlived"), "{why}");
+        assert_eq!(run.records(RecordKind::Service).await[0].usage, None);
     }
 
     /// Run the test `name` of this module in a process of its own, and say whether this is that
@@ -620,6 +670,7 @@ mod tests {
             "{lives:?}"
         );
         assert_eq!(lives.len(), 2);
+        assert_eq!(run.records(RecordKind::Service).await[0].usage, None);
     }
 
     /// The service's `working_dir` is removed after its first spawn, so each crash restart fails
