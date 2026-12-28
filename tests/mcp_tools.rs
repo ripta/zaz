@@ -10,10 +10,10 @@ mod support;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-use support::{reap_daemons, zaz_bin, StartedDaemon};
+use support::{reap_daemons, zaz_command, StartedDaemon};
 use tempfile::TempDir;
 use zaz_mcp::{
     ConfigReport, EnvSourceKindReport, EnvStartReport, EnvToolReport, GroupsReport, LogsReport,
@@ -63,7 +63,7 @@ fn unique_socket_path(temp: &TempDir, label: &str) -> PathBuf {
 }
 
 fn spawn_mcp(socket_str: &str, cwd: &Path) -> Child {
-    Command::new(zaz_bin())
+    zaz_command()
         .args(["--socket", socket_str, "mcp"])
         .current_dir(cwd)
         .stdin(Stdio::piped())
@@ -659,7 +659,7 @@ impl StartedWorkspace {
             ws_socket,
         };
 
-        let output = Command::new(zaz_bin())
+        let output = zaz_command()
             .args([
                 "-c",
                 a.to_str().unwrap(),
@@ -698,7 +698,7 @@ impl StartedWorkspace {
     fn wait_ready(&self) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            let output = Command::new(zaz_bin())
+            let output = zaz_command()
                 .args(["--socket", self.ws_socket.to_str().unwrap(), "status"])
                 .current_dir(&self.root)
                 .env("HOME", &self.home)
@@ -717,7 +717,7 @@ impl StartedWorkspace {
 
 impl Drop for StartedWorkspace {
     fn drop(&mut self) {
-        let _ = Command::new(zaz_bin())
+        let _ = zaz_command()
             .args(["--socket", self.ws_socket.to_str().unwrap(), "stop"])
             .current_dir(&self.root)
             .env("HOME", &self.home)
@@ -741,7 +741,7 @@ fn mcp_workspace_status_adds_up_its_members_counts() {
         counts(report) == (json!(3), json!(1), json!(2))
     });
 
-    let output = Command::new(zaz_bin())
+    let output = zaz_command()
         .args(["--config", "b/zaz.toml", "stop"])
         .current_dir(&ws.root)
         .env("HOME", &ws.home)

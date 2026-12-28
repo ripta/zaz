@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-use support::zaz_bin;
+use support::zaz_command;
 use tempfile::TempDir;
 
 struct Project {
@@ -67,7 +67,7 @@ impl Project {
     }
 
     fn command(&self, subcommand: &[&str]) -> Command {
-        let mut command = Command::new(zaz_bin());
+        let mut command = zaz_command();
         command
             .arg("--config")
             .arg(self.path().join("zaz.toml"))

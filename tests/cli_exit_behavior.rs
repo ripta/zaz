@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use support::{
-    run_zaz, stderr_string, stdout_string, wait_for_socket_gone, zaz_bin, StartedDaemon,
+    run_zaz, stderr_string, stdout_string, wait_for_socket_gone, zaz_command, StartedDaemon,
 };
 use tempfile::TempDir;
 use zaz_daemon::{ApiRequest, ApiResponse, DaemonState, DaemonStatus, EpochMillis};
@@ -171,7 +171,7 @@ fn task_returns_nonzero_when_any_task_fails() {
 }
 
 fn start_daemon(current_dir: &Path, config_path: &Path, socket_path: &Path) -> Child {
-    Command::new(zaz_bin())
+    zaz_command()
         .args([
             "--config",
             config_path.to_str().expect("config path should be utf-8"),
@@ -1116,7 +1116,7 @@ fn spawn_task_run_with_user_config(
     let out_path = temp.path().join("task.out");
     let out = std::fs::File::create(&out_path).unwrap();
 
-    let child = Command::new(zaz_bin())
+    let child = zaz_command()
         .args(["--config", config_path.to_str().unwrap(), "task"])
         .current_dir(temp.path())
         .env("XDG_CONFIG_HOME", &config_home)
@@ -1565,7 +1565,7 @@ silence = "all"
     let out_path = temp.path().join("daemon.out");
     let out = std::fs::File::create(&out_path).unwrap();
     let _daemon = KilledOnDrop(
-        Command::new(zaz_bin())
+        zaz_command()
             .args([
                 "--config",
                 config_path.to_str().unwrap(),

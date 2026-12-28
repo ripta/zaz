@@ -14,7 +14,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use support::{own_uid, reap_daemons, run_bounded, stderr_string, stdout_string, zaz_bin};
+use support::{own_uid, reap_daemons, run_bounded, stderr_string, stdout_string, zaz_command};
 use tempfile::TempDir;
 use zaz_daemon::{ApiResponse, DaemonLock};
 
@@ -46,7 +46,7 @@ impl Fixture {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(zaz_bin());
+        let mut command = zaz_command();
         command
             .args(args)
             .current_dir(self.path("p"))
