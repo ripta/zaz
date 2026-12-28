@@ -29,8 +29,21 @@ pub struct StatusReport {
     /// this moment. It is `null` only when the time cannot be formatted.
     #[schemars(extend("format" = "date-time"))]
     pub now: Option<String>,
-    /// Number of files currently being watched.
-    pub watched_files: usize,
+    /// The number of files the daemon watches.
+    ///
+    /// These are the files that a group's `patterns` match and its `ignore` does not, and the
+    /// `env_file` and `env_watch` sources that are watched. Each file counts once.
+    ///
+    /// It is `null` when unknown, which is not 0: before the first count ends, while no config is
+    /// loaded, after a reload that changes patterns, ignores, or sources until the new count ends,
+    /// after a failed count, and from a daemon that predates the count.
+    ///
+    /// For a workspace it is the sum of the members' counts, so a file under two members counts
+    /// twice. It is then `null` while any member's count is unknown or members are still attaching.
+    ///
+    /// The number does not prove that saves are seen. It can lag for a directory that Linux is not
+    /// watching.
+    pub watched_files: Option<usize>,
     /// Unix milliseconds of the most recent file-change event, if any. It is the same moment as
     /// `last_change_at`.
     pub last_change_ms: Option<u64>,
@@ -75,7 +88,7 @@ pub struct StatusReport {
     pub members: Vec<MemberReport>,
 }
 
-/// When one workspace member's daemon started.
+/// When one workspace member's daemon started, and how many files it watches.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct MemberReport {
     /// The member's project token, or its config path when it failed to load, as in
@@ -83,13 +96,17 @@ pub struct MemberReport {
     pub member: String,
     /// When the member's daemon process started, as an RFC 3339 UTC string with milliseconds.
     /// Every time of that member's processes resets when its daemon restarts. It is `null` when
-    /// unknown: the member failed to attach or collided, never replied, or predates the field.
+    /// unknown: the member failed to attach or collided, did not reply, or predates the field.
     /// A member that replied with a load error still reports its start.
     #[schemars(extend("format" = "date-time"))]
     pub daemon_started_at: Option<String>,
     /// Milliseconds from `daemon_started_at` to `now`, never negative. It is `null` when
     /// `daemon_started_at` is.
     pub daemon_started_age_ms: Option<u64>,
+    /// The number of files this member watches. It is `null` when unknown: the member failed to
+    /// attach or collided, did not reply, has no config loaded, has no finished count, or predates
+    /// the count.
+    pub watched_files: Option<usize>,
 }
 
 /// A coded failure to load a config.
@@ -615,7 +632,7 @@ impl StatusReport {
         Self {
             daemon_status: state.status.into(),
             now: rfc3339(now),
-            watched_files: state.watched_files,
+            watched_files: state.watched_file_count,
             last_change_ms: state.last_change.map(EpochMillis::as_millis),
             last_change_at,
             last_change_age_ms,
@@ -655,6 +672,7 @@ impl StatusReport {
                         member: m.member.clone(),
                         daemon_started_at,
                         daemon_started_age_ms,
+                        watched_files: m.watched_file_count,
                     }
                 })
                 .collect(),
@@ -1102,7 +1120,7 @@ mod tests {
         DaemonState {
             status: DaemonStatus::Running,
             groups,
-            watched_files: 17,
+            watched_file_count: Some(17),
             last_change: Some(EpochMillis::from_millis(1_700_000_000_000)),
             daemon_started_at: Some(EpochMillis::from_millis(1_699_999_000_000)),
             ..Default::default()
@@ -1262,6 +1280,7 @@ mod tests {
         let value = serde_json::to_value(StatusReport::from_state(&state, NOW)).unwrap();
 
         for key in [
+            "watched_files",
             "last_change_at",
             "last_change_age_ms",
             "daemon_started_at",
@@ -1294,14 +1313,17 @@ mod tests {
                 zaz_daemon::MemberState {
                     member: "api".to_string(),
                     daemon_started_at: Some(EpochMillis::from_millis(1_700_000_001_000)),
+                    watched_file_count: Some(12),
                 },
                 zaz_daemon::MemberState {
                     member: "/repo/web/zaz.toml".to_string(),
                     daemon_started_at: None,
+                    watched_file_count: None,
                 },
                 zaz_daemon::MemberState {
                     member: "wild".to_string(),
                     daemon_started_at: Some(EpochMillis::from_millis(u64::MAX)),
+                    watched_file_count: Some(0),
                 },
             ],
             ..Default::default()
@@ -1321,9 +1343,29 @@ mod tests {
         assert_eq!(report.members[2].daemon_started_at, None);
         assert_eq!(report.members[2].daemon_started_age_ms, None);
 
+        let counts: Vec<_> = report.members.iter().map(|m| m.watched_files).collect();
+        assert_eq!(counts, [Some(12), None, Some(0)]);
+
         let value = serde_json::to_value(&report).unwrap();
+        assert!(value["members"][1].get("watched_files").is_some());
+        assert!(value["members"][1]["watched_files"].is_null());
         assert!(value["members"][1].get("daemon_started_at").is_some());
         assert!(value["members"][1]["daemon_started_age_ms"].is_null());
+    }
+
+    /// Catches an unknown count reported as 0, which reads as broken file watching.
+    #[test]
+    fn an_unknown_count_is_null_and_a_known_zero_is_zero() {
+        let mut state = DaemonState::default();
+        let count = |state: &DaemonState| {
+            let report = StatusReport::from_state(state, NOW);
+            serde_json::to_value(report).unwrap()["watched_files"].clone()
+        };
+
+        assert_eq!(count(&state), serde_json::Value::Null);
+
+        state.set_watched_file_count(Some(0));
+        assert_eq!(count(&state), serde_json::json!(0));
     }
 
     #[test]
@@ -1447,7 +1489,7 @@ mod tests {
     fn status_report_flattens_tasks_and_services() {
         let report: StatusReport = StatusReport::from_state(&sample_state(), NOW);
         assert!(matches!(report.daemon_status, DaemonStatusReport::Running));
-        assert_eq!(report.watched_files, 17);
+        assert_eq!(report.watched_files, Some(17));
         assert_eq!(report.last_change_ms, Some(1_700_000_000_000));
         assert_eq!(report.groups.len(), 1);
         let backend = &report.groups[0];

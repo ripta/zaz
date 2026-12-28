@@ -7,10 +7,12 @@ description = "File watching for zaz"
 
 [dependencies]
 globset.workspace = true
+libc.workspace = true
 notify.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+walkdir.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

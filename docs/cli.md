@@ -725,7 +725,7 @@ backward clock step, shows `0s ago`.
 
 `Daemon started:` follows the status line. In a workspace the supervisor has no start of its own,
 so a `Members:` list shows each member's daemon start, or `start unknown` for a member that failed
-to attach, never replied, or is too old to report one. `Last change:` shows the age of the last file
+to attach, did not reply, or is too old to report one. `Last change:` shows the age of the last file
 change.
 
 `--timestamps` adds each time as local time with its UTC offset, in the systemd form, such as

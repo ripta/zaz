@@ -137,8 +137,9 @@ automatically when a watcher fires:
 | `${zaz:prefix}` | Deepest directory that is an ancestor of every changed file. |
 
 In a group's commands, the changed files are the ones that group's own
-`patterns` and `ignore` select. A file that only another group matches is left
-out, even when both were saved together.
+`patterns` and `ignore` select. `${zaz:files}`, `${zaz:dirs}`, and
+`${zaz:prefix}` hold only those files. A file that only another group matches
+is left out, even when both were saved together.
 
 `${zaz:root}` errors at expansion time if the runtime context has not
 recorded a config root; in normal CLI use this is always set.

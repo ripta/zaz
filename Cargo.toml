@@ -33,6 +33,7 @@ indexmap = { version = "2", features = ["serde"] }
 # File watching
 notify = "7"
 globset = "0.4"
+walkdir = "2"
 
 # Content hashing
 sha2 = "0.10"
