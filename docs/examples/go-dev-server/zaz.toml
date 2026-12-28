@@ -10,7 +10,7 @@ ignore = ["**/*_test.go", "**/testdata/**", "build/**"]
 
   [[group.task]]
   name = "fmt"
-  command = "gofmt -l ./..."
+  command = "gofmt -l ."
 
   [[group.task]]
   name = "test"

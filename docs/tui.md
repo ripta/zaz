@@ -225,7 +225,7 @@ Manual scrolling disables follow mode for the affected logs / pane until
 | `t` | Toggle between compact and full timestamps |
 
 `R` is `Shift+r`; the lowercase `r` only restarts the current selection.
-Clearing logs is a per-client view cutoff per phase 7 / phase 12 — the
+Clearing logs is a per-client view cutoff — the
 daemon's stored log is unchanged, and switching processes or relaunching
 the TUI shows previously cleared lines again. The cutoff is a line number, so
 a cleared view stays cleared when the daemon drops old lines or a burst

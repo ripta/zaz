@@ -6,7 +6,7 @@ differences that survive the translation.
 
 | Guide | Source tool | Coverage |
 |-------|-------------|----------|
-| [modd.md](modd.md) | [modd](https://github.com/cortesi/modd) | Required v1 coverage. zaz cites modd as inspiration; phase 9 implemented the parity features the guide leans on. |
+| [modd.md](modd.md) | [modd](https://github.com/cortesi/modd) | Every modd directive that has a zaz equivalent, and the behavior that changes. |
 | [foreman.md](foreman.md) | foreman / overmind / Procfile | Workflow mapping only. zaz is not a Procfile runner; the guide covers the overlap and is explicit about what does not translate. |
 
 The worked example referenced from the modd guide lives at

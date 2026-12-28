@@ -52,14 +52,15 @@ supports explicit `depends_on` declarations between groups.
 
 ## Component Architecture
 
-A single daemon serves exactly one config. The CLI reaches it over a Unix socket
-regardless of mode:
+A single daemon serves exactly one config. The TUI, the control commands, and the
+MCP server reach it over a Unix socket. `zaz task` is the exception. It runs the
+tasks in its own process and needs no daemon.
 
 ```text
 ┌─────────────────────────────────────────────────────────────────┐
 │                         zaz CLI                                  │
 │  ┌──────────────┐  ┌──────────────┐  ┌──────────────────────┐  │
-│  │   TUI Mode   │  │  Daemon Mode │  │  One-shot Mode (-p)  │  │
+│  │     TUI      │  │   Commands   │  │      MCP Server      │  │
 │  └──────┬───────┘  └──────┬───────┘  └──────────┬───────────┘  │
 └─────────┼─────────────────┼─────────────────────┼───────────────┘
           │                 │                     │
@@ -70,7 +71,7 @@ regardless of mode:
 │  ┌─────────────┐  ┌─────────────┐  ┌─────────────────────────┐ │
 │  │   Config    │  │    File     │  │    Process Manager      │ │
 │  │   Parser    │  │   Watcher   │  │  ┌─────┐ ┌─────┐       │ │
-│  │ (TOML/JSON) │  │  (notify)   │  │  │Prep │ │Service│ ...  │ │
+│  │ (TOML/JSON) │  │  (notify)   │  │  │Task │ │Service│ ...  │ │
 │  └─────────────┘  └─────────────┘  │  └─────┘ └─────┘       │ │
 │                                     └─────────────────────────┘ │
 │  ┌─────────────┐  ┌─────────────┐  ┌─────────────────────────┐ │
