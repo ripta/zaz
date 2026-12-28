@@ -1096,6 +1096,12 @@ A relative `working_dir` on a group, task, or service resolves against the confi
 the directory the daemon started in. A config that relied on that now points somewhere else. Use `zaz check`, which
 prints the absolute config path, to confirm which directory applies.
 
+A task or service whose `working_dir` does not exist fails to start. zaz checks the directory when the process starts,
+so an earlier group's task may create it.
+
+An `env_command` is the exception. It runs while the config loads, in its level's working directory. A missing directory
+there fails the load, before any task can create it.
+
 ### `env_file` format
 
 An `env_file` uses a portable subset of the dotenv format. dotenv has no specification, and its implementations
@@ -1326,6 +1332,39 @@ is `SIGTERM`.
 | `pretty` | Human-readable structured logs (default). |
 | `plain` | Plain-text log lines without structured fields. |
 | `json` | Newline-delimited JSON; one event per line. |
+
+The format covers the console of `zaz daemon` and `zaz task`, and their
+`--log-file`. It also covers the `--log-file` of the TUI and of `zaz start`.
+Every other command logs as `pretty`.
+
+zaz reads the format once, when a process starts. Restart the daemon to change
+it. A reload does not. A config that cannot be parsed logs as `pretty`.
+
+Under `json`, process output is JSON too. Each line has these keys, and leaves
+out any that do not apply:
+
+| Key | Value |
+|-----|-------|
+| `timestamp` | RFC 3339 time in UTC. |
+| `pid` | The zaz process that wrote the line. |
+| `source` | `zaz` for zaz's own lines, `process` for the output of a task or service. |
+| `level` | `ERROR`, `WARN`, `INFO`, or `DEBUG`. Only on events zaz logs. |
+| `target` | The zaz module that logged the event. |
+| `group`, `process` | Whose output the line is, or which process it is about. |
+| `stream` | `stdout`, `stderr`, or `combined` for a PTY. Only on process output. |
+| `message` | The text of the line. |
+| `fields` | The structured fields of an event. |
+
+```json
+{"timestamp":"2026-12-27T23:35:21.237Z","pid":4242,"source":"process","group":"api","process":"server","stream":"stdout","message":"listening on :8080"}
+```
+
+Two outputs can still hold other text. An error that ends a command prints to
+stderr as `Error: ...`. Every project's background daemon appends to one
+`daemon-output.log`, so that file mixes the formats of those projects.
+
+A [workspace supervisor](mcp.md#workspace-supervisor) has no config of its own.
+It uses the format that all its members share, and `pretty` when they differ.
 
 ## Duration parsing
 

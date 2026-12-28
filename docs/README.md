@@ -7,7 +7,7 @@ material.
 | Document | Purpose |
 |----------|---------|
 | [configuration.md](configuration.md) | Project config (`zaz.toml`/`zaz.json`) reference. |
-| [user-configuration.md](user-configuration.md) | Per-user preferences and XDG paths. |
+| [user-configuration.md](user-configuration.md) | Per-user preferences, XDG paths, and run records. |
 | [cli.md](cli.md) | CLI command and flag reference. |
 | [tui.md](tui.md) | TUI styles, modes, and keyboard shortcuts. |
 | [mcp.md](mcp.md) | MCP tool server (`zaz mcp`). |

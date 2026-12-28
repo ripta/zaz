@@ -69,16 +69,6 @@ pub fn parse_ansi(input: &str) -> Line<'static> {
     }
 }
 
-/// Parse a string with ANSI codes, prepending spans before the parsed content.
-///
-/// This is useful for adding prefixes (timestamp, process name) before parsed log content.
-pub fn parse_ansi_with_prefix(prefix_spans: Vec<Span<'static>>, content: &str) -> Line<'static> {
-    let content_line = parse_ansi(content);
-    let mut all_spans = prefix_spans;
-    all_spans.extend(content_line.spans);
-    Line::from(all_spans)
-}
-
 /// Apply ANSI SGR codes to a style.
 fn apply_ansi_codes(style: Style, codes: &str) -> Style {
     // Empty codes string means reset (ESC[m is equivalent to ESC[0m)
@@ -236,20 +226,6 @@ mod tests {
         assert_eq!(line.spans.len(), 2);
         assert_eq!(line.spans[0].style.fg, Some(Color::Red));
         assert_eq!(line.spans[1].style.fg, None);
-    }
-
-    #[test]
-    fn test_parse_with_prefix() {
-        let prefix = vec![
-            Span::styled("12:00:00 ", Style::default().fg(Color::DarkGray)),
-            Span::styled("[server] ", Style::default().fg(Color::DarkGray)),
-        ];
-        let line = parse_ansi_with_prefix(prefix, "\x1b[32mStarted\x1b[0m");
-        assert_eq!(line.spans.len(), 3);
-        assert_eq!(line.spans[0].content, "12:00:00 ");
-        assert_eq!(line.spans[1].content, "[server] ");
-        assert_eq!(line.spans[2].content, "Started");
-        assert_eq!(line.spans[2].style.fg, Some(Color::Green));
     }
 
     #[test]

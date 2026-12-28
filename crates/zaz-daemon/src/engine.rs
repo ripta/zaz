@@ -8,6 +8,7 @@ use crate::env::{self, GroupEnv, ProcessRef};
 use crate::evaluate::{self, EvaluatedEnv, Prepared};
 use crate::log_storage::{LogQuery, LogQueryResult, NumberedRead};
 use crate::log_store::LogSender;
+use crate::notify::Notifier;
 use crate::records::{Record, RecordKind, Recorder, RunEnd, Stopper, TriggerKind};
 use crate::run_record::SpawnLedger;
 use crate::sources::{self, SourceIndex};
@@ -24,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Notify};
-use zaz_config::{Config, Group, LogStorageBackend, RestartHold};
+use zaz_config::{Config, Group, LogFormat, LogStorageBackend, RestartHold};
 use zaz_process::{
     describe_signal, CancelHandle, CommandOutput, Executor, ExpiredDeadline, GroupRegistry,
     HookOutputGuard, HookRun, KillAction, LiveSilence, OutputLine, OutputPipes, ProcessError,
@@ -39,6 +40,7 @@ mod group_runs;
 mod holds;
 mod lifetimes;
 mod limits;
+mod notices;
 mod reruns;
 mod restarts;
 mod starts;
@@ -133,7 +135,7 @@ struct TaskExecutionContext {
     /// Set for a `zaz task` run, which prints its warning and words it differently.
     console: Option<Console>,
     /// Where the warning of a long run may also be shown.
-    notification_config: zaz_config::NotificationConfig,
+    notifier: Notifier,
 }
 
 /// Where a running service's output comes from.
@@ -299,14 +301,28 @@ struct TaskLogSender {
 
 /// Where `zaz task` prints the lines of its own that its user has to see. Process output reaches
 /// the console through the log store, which prints no line the daemon writes.
-type Console = Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>>;
+#[derive(Clone)]
+struct Console {
+    out: Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>>,
+    format: LogFormat,
+}
+
+impl Console {
+    fn new(out: Box<dyn std::io::Write + Send>, format: LogFormat) -> Self {
+        Self {
+            out: Arc::new(std::sync::Mutex::new(out)),
+            format,
+        }
+    }
+}
 
 fn print_to(console: &Console, line: &LogLine) {
     let mut out = console
+        .out
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    echo_line(&mut *out, line);
+    echo_line(&mut *out, console.format, line);
 }
 
 type SharedSilencedRuns = Arc<std::sync::Mutex<crate::silenced_runs::SilencedRuns>>;
@@ -328,8 +344,11 @@ impl TaskLogSender {
 
 /// Print a line to the console echo. A closed stdout, such as `zaz task | head`, drops the line.
 /// A drain can run on a reader's thread, where a panic would end the reader and block its child.
-pub(crate) fn echo_line(out: &mut impl std::io::Write, log: &LogLine) {
-    let _ = writeln!(out, "[{}] {}", log.process, log.content);
+pub(crate) fn echo_line(out: &mut impl std::io::Write, format: LogFormat, log: &LogLine) {
+    let _ = match format {
+        LogFormat::Json => writeln!(out, "{}", crate::json_line::JsonLine::log(log).render()),
+        LogFormat::Pretty | LogFormat::Plain => writeln!(out, "[{}] {}", log.process, log.content),
+    };
 }
 
 /// The log line for one line of a task's output, marked by the `silence` the task started with.
@@ -415,15 +434,12 @@ async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> T
                 }
                 let _ = log_tx.send(line).await;
 
-                crate::notify::send_notification(
-                    &ctx.notification_config,
-                    crate::notify::NotifyEvent::task_overdue(
-                        &ctx.task_name,
-                        &ctx.group_name,
-                        warning.elapsed,
-                        warning.limit,
-                    ),
-                );
+                ctx.notifier.send(crate::notify::NotifyEvent::task_overdue(
+                    &ctx.task_name,
+                    &ctx.group_name,
+                    warning.elapsed,
+                    warning.limit,
+                ));
             }
         }
 
@@ -592,7 +608,7 @@ fn observed_end(
 }
 
 /// Why zaz decided to stop a task's run, if it did. A stop of this run alone claims it before
-/// its first signal, and no such claim follows a stop of the registry, so it is read first.
+/// its first signal, and no such claim follows a stop of the registry. So it is read first.
 fn stopper_of(
     marks: &limits::RunMarks,
     run: Option<&RunStop>,
@@ -1510,8 +1526,11 @@ pub struct Engine {
     /// Groups whose next task completion should not cascade to dependents.
     suppress_task_completion_cascade: std::collections::HashSet<String>,
 
-    /// Notification configuration from user config.
-    notification_config: zaz_config::NotificationConfig,
+    /// Sends the notifications the user config asks for.
+    notifier: Notifier,
+
+    /// Work was asked for since the last "all ready" notification.
+    ready_notice_owed: bool,
 
     /// The watched sources of the running config, by the path the watcher reports.
     sources: SourceIndex,
@@ -1540,6 +1559,9 @@ pub struct Engine {
     /// `zaz task` run holds them. A foreground daemon echoes no marked line and prints nothing on
     /// failure.
     silenced_runs: Option<SharedSilencedRuns>,
+
+    /// The format of the output this engine echoes to the console.
+    log_format: LogFormat,
 
     /// Whether `zaz task` is stopping the run because it received a signal. A task that exits
     /// non-zero from that signal prints no silenced lines.
@@ -1722,6 +1744,9 @@ struct ManagedGroup {
     /// replaces no boot, so it leaves them. A service that reads `Failed` alone says nothing, since
     /// it still does after a new run of the group has replaced its failed boot.
     failed_boot: Vec<bool>,
+
+    /// Which services, by index, crashed and have not run long since. Each had its notification.
+    crash_told: Vec<bool>,
 
     /// Which build of the group this is. A run records the generation it spawned under, and a
     /// finish from an older generation than the group's current one is a carried result.
@@ -2005,7 +2030,9 @@ impl Engine {
             &CancelHandle::new(),
         )?;
 
-        Self::from_prepared(prepared, config_path, true, false)
+        let log_format = prepared.config.settings.log_format;
+
+        Self::from_prepared(prepared, config_path, true, log_format, false)
     }
 
     /// Create a task-only engine, awaiting the load and evaluation of its config.
@@ -2032,7 +2059,9 @@ impl Engine {
 
         let prepared = rx.await.unwrap_or(Err(DaemonError::EvaluationPanicked))?;
 
-        Self::from_prepared(prepared, config_path, true, true)
+        let log_format = prepared.config.settings.log_format;
+
+        Self::from_prepared(prepared, config_path, true, log_format, true)
     }
 
     /// Create a new engine from a loaded configuration.
@@ -2050,10 +2079,13 @@ impl Engine {
             &CancelHandle::new(),
         )?;
 
+        let log_format = config.settings.log_format;
+
         Self::from_prepared(
             Prepared { config, evaluated },
             config_path,
             verbose_output,
+            log_format,
             false,
         )
     }
@@ -2062,6 +2094,9 @@ impl Engine {
     ///
     /// `config_path` must be absolute. This does no source reads, so it is quick.
     ///
+    /// `log_format` is the format of the echoed output. The caller passes the one its own log
+    /// lines use, since both go to one console. A reload leaves it as it is.
+    ///
     /// A `task_only` engine holds no services at all. `zaz task` runs tasks only, so no start, no
     /// lifecycle hook, and no shutdown stop can reach a service. A group's dependents count it met
     /// once its tasks pass.
@@ -2069,6 +2104,7 @@ impl Engine {
         prepared: Prepared,
         config_path: PathBuf,
         verbose_output: bool,
+        log_format: LogFormat,
         task_only: bool,
     ) -> Result<Self, DaemonError> {
         let Prepared {
@@ -2084,7 +2120,7 @@ impl Engine {
 
         // Load user config for notification settings
         let user_config = zaz_config::load_user_config();
-        let notification_config = user_config.notifications;
+        let notifier = Notifier::new(user_config.notifications);
 
         // Determine the config directory for variable expansion
         let config_dir = config_path.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -2165,7 +2201,7 @@ impl Engine {
             if verbose_output {
                 store = store.with_verbose_callback(move |log| {
                     if !log.silenced {
-                        echo_line(&mut std::io::stdout().lock(), log);
+                        echo_line(&mut std::io::stdout().lock(), log_format, log);
                     }
                 });
             }
@@ -2239,11 +2275,7 @@ impl Engine {
             stop_cause: Arc::default(),
             runs: HashMap::new(),
             warn_after: WARN_AFTER,
-            console: task_only.then(|| {
-                let out: Box<dyn std::io::Write + Send> = Box::new(std::io::stdout());
-
-                Arc::new(std::sync::Mutex::new(out))
-            }),
+            console: task_only.then(|| Console::new(Box::new(std::io::stdout()), log_format)),
             ledger,
             ledger_pruned_at: Instant::now(),
             pending_tasks: HashMap::new(),
@@ -2252,7 +2284,8 @@ impl Engine {
             task_completion_tx,
             task_wake: Arc::new(Notify::new()),
             suppress_task_completion_cascade: std::collections::HashSet::new(),
-            notification_config,
+            notifier,
+            ready_notice_owed: true,
             sources,
             refresh_tx: None,
             stale_groups: HashSet::new(),
@@ -2260,6 +2293,7 @@ impl Engine {
             clock,
             last_generation: 0,
             silenced_runs,
+            log_format,
             interrupted: false,
             next_start_id: 0,
             owed_service_actions: VecDeque::new(),
@@ -3187,6 +3221,8 @@ impl Engine {
         silence: zaz_config::Silence,
         files: &[PathBuf],
     ) {
+        self.ready_notice_owed = true;
+
         let task_id = format!("{}:{}", group_name, task_name);
 
         if self.running_tasks.contains(&task_id) {
@@ -3224,7 +3260,7 @@ impl Engine {
             clock: self.clock.clone(),
             watch,
             console: self.console.clone(),
-            notification_config: self.notification_config.clone(),
+            notifier: self.notifier.clone(),
         };
 
         if let Some(held) = &self.silenced_runs {
@@ -3276,6 +3312,7 @@ impl Engine {
             if !completion.success && !self.interrupted {
                 crate::silenced_runs::write_failed_run(
                     &mut std::io::stdout().lock(),
+                    self.log_format,
                     &completion.group_name,
                     &completion.task_name,
                     &run,
@@ -3462,7 +3499,7 @@ impl Engine {
                 // No rerun of it can follow, so none may keep the group from being computed.
                 self.pending_tasks.remove(&completion.task_id);
             } else if let Some(event) = completion_event(&completion, stopped) {
-                crate::notify::send_notification(&self.notification_config, event);
+                self.notifier.send(event);
             }
 
             // The rerun a restart owes settles the group, so this run does not.
@@ -3528,22 +3565,15 @@ impl Engine {
                             .remove(&completion.group_name);
                         let any_failed = new_status == GroupStatus::Failed;
 
-                        // Send notification for group completion
                         if any_failed {
-                            crate::notify::send_notification(
-                                &self.notification_config,
-                                crate::notify::NotifyEvent::group_failed(&completion.group_name),
-                            );
+                            self.notifier.send(crate::notify::NotifyEvent::group_failed(
+                                &completion.group_name,
+                            ));
                             self.fail_group_run(&completion.group_name, &completion.task_id);
 
                             // Queue the failure cascade for this group
                             failed_groups.push(completion.group_name.clone());
                         } else {
-                            crate::notify::send_notification(
-                                &self.notification_config,
-                                crate::notify::NotifyEvent::group_complete(&completion.group_name),
-                            );
-
                             // Queue service action: start if not yet started, signal if already
                             // running. A group without services still queues, so it reaches
                             // `Ready` and releases its dependents.
@@ -3824,6 +3854,7 @@ impl Engine {
 
         self.process_task_completions().await;
         self.drain_task_logs();
+        self.notify_when_settled();
 
         !self
             .groups
@@ -3869,6 +3900,7 @@ impl Engine {
     /// One pass of [`Engine::check_services`] as of `now`.
     async fn check_services_at(&mut self, now: Instant) -> Result<(), DaemonError> {
         self.check_groups(now, Stopping::NONE).await;
+        self.notify_when_settled();
 
         Ok(())
     }
@@ -3878,6 +3910,10 @@ impl Engine {
     /// A group in `stopping` has its exits unrecorded, its starts unspawned, and its readiness
     /// unsettled. The apply that is stopping it owns the group until the commit.
     async fn check_groups(&mut self, now: Instant, stopping: Stopping<'_>) {
+        // A start planned before this pass can spawn within it, and one the pass plans is still
+        // there at its end, so both ends look.
+        self.note_work();
+
         // A dead group's ID can be handed to an unrelated process, so the ledger lets go of it
         // within a second of its death.
         if self.ledger_pruned_at.elapsed() >= LEDGER_PRUNE_CADENCE {
@@ -3891,6 +3927,7 @@ impl Engine {
         self.release_held_restarts(now, stopping);
         self.settle_groups(stopping).await;
         self.release_restarts_and_run(stopping).await;
+        self.note_work();
 
         self.update_state();
     }
@@ -3938,11 +3975,21 @@ impl Engine {
                     continue;
                 }
 
+                if service.has_run_long(now) {
+                    group.crash_told[idx] = false;
+                }
+
                 match service.check() {
                     Some(exit_info) => {
+                        let name = service.name().to_string();
+                        if let Some(event) =
+                            notices::crash_event(group, group_name, idx, &exit_info)
+                        {
+                            self.notifier.send(event);
+                        }
+
                         // The record and the pending start are written in the step that sees
                         // the exit, so a poll cancelled later cannot lose them.
-                        let name = service.name().to_string();
                         let log_msg = starts::record_exit(
                             group,
                             idx,
@@ -4044,10 +4091,8 @@ impl Engine {
         if !all_ready {
             tracing::warn!(group = %group_name, "group failed to become ready");
 
-            crate::notify::send_notification(
-                &self.notification_config,
-                crate::notify::NotifyEvent::group_failed(group_name),
-            );
+            self.notifier
+                .send(crate::notify::NotifyEvent::group_failed(group_name));
             self.cascade_failure(group_name, Failure::Boot, stopping);
 
             return;
@@ -4196,7 +4241,7 @@ impl Engine {
             .unwrap_or(Duration::ZERO)
     }
 
-    /// Name every process group this run spawned that is still alive, then close the run record.
+    /// Name every process group this run spawned that is still alive, then close the crash record.
     ///
     /// A group killed a moment ago can still be on its way out, so the stragglers get
     /// [`KILL_GRACE`] before they are reported. Each service is reaped and recorded meanwhile. On
@@ -5851,6 +5896,7 @@ fn build_managed_group(
         lifetimes: (0..service_count).map(|_| None).collect(),
         parked_by: None,
         failed_boot: vec![false; service_count],
+        crash_told: vec![false; service_count],
         generation: 0,
         pending_ready: None,
         reached_ready: false,
@@ -6177,8 +6223,14 @@ mod tests {
         .unwrap();
 
         KillOnDrop(
-            Engine::from_prepared(Prepared { config, evaluated }, config_path, false, true)
-                .unwrap(),
+            Engine::from_prepared(
+                Prepared { config, evaluated },
+                config_path,
+                false,
+                LogFormat::Pretty,
+                true,
+            )
+            .unwrap(),
         )
     }
 
@@ -10137,10 +10189,14 @@ stop_timeout = "1s"
             }
         }
 
-        echo_line(&mut Closed, &LogLine::stdout("p", "line"));
+        echo_line(
+            &mut Closed,
+            LogFormat::Pretty,
+            &LogLine::stdout("p", "line"),
+        );
 
         let mut out = Vec::new();
-        echo_line(&mut out, &LogLine::stdout("p", "line"));
+        echo_line(&mut out, LogFormat::Pretty, &LogLine::stdout("p", "line"));
         assert_eq!(out, b"[p] line\n");
     }
 
@@ -12265,7 +12321,7 @@ command = "true"
             clock: clock.clone(),
             watch: RunRecord::new("g", "t", limits::RunLimit::Auto, &[], WARN_AFTER).1,
             console: None,
-            notification_config: engine.notification_config.clone(),
+            notifier: engine.notifier.clone(),
         };
         let log_tx = TaskLogSender {
             tx: engine.log_sender(),

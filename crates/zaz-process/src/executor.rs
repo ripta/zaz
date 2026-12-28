@@ -159,17 +159,16 @@ impl Executor {
 
     /// Spawn a command with its output on pipes.
     fn spawn_piped(&self, command: &str) -> Result<ManagedChild, ProcessError> {
-        let mut cmd = std::process::Command::new(&self.shell);
-        cmd.arg("-c").arg(command);
+        let child = ManagedChild::spawn_piped(&self.shell, &self.env, |cmd| {
+            cmd.arg("-c").arg(command);
 
-        if let Some(dir) = &self.working_dir {
-            cmd.current_dir(dir);
-        }
+            if let Some(dir) = &self.working_dir {
+                cmd.current_dir(dir);
+            }
 
-        cmd.env_clear();
-        cmd.envs(&self.env);
-
-        let child = ManagedChild::spawn_piped(cmd)?;
+            cmd.env_clear();
+            cmd.envs(&self.env);
+        })?;
 
         self.note_spawn(child.id(), command);
 
@@ -512,6 +511,58 @@ pub(super) mod tests {
     use super::*;
 
     const PROBE: &str = "printf '%s' \"${ZAZ_TEST_ABSENT-unset}\"";
+
+    fn executor_in(shell: &str, dir: &str) -> Executor {
+        Executor::new(Some(shell.to_string())).with_working_dir(dir.to_string())
+    }
+
+    fn spawn_error<T>(spawned: Result<T, ProcessError>) -> String {
+        spawned.err().expect("the spawn went ahead").to_string()
+    }
+
+    /// Catches a task, or a hook, whose working directory is missing or is a file failing with an
+    /// error that names no path.
+    #[tokio::test]
+    async fn a_run_to_completion_names_a_bad_working_dir() {
+        for dir in ["/nonexistent-zaz-dir", "/bin/sh"] {
+            let error = spawn_error(executor_in("/bin/sh", dir).spawn_streaming("true"));
+            assert!(
+                error.contains(&format!("working directory {dir} is not a directory")),
+                "{error}"
+            );
+        }
+    }
+
+    /// The same for a service without a PTY, under a shell given by path and by bare name.
+    #[tokio::test]
+    async fn a_piped_spawn_names_a_bad_working_dir() {
+        for shell in ["/bin/sh", "sh"] {
+            let error =
+                spawn_error(executor_in(shell, "/nonexistent-zaz-dir").spawn("true", false));
+            assert!(
+                error.contains("working directory /nonexistent-zaz-dir is not a directory"),
+                "{error}"
+            );
+        }
+    }
+
+    /// Catches a missing shell blamed on a working directory that is there.
+    #[tokio::test]
+    async fn a_missing_shell_is_not_blamed_on_the_working_dir() {
+        let executor = executor_in("/nonexistent-zaz-shell", "/tmp");
+        let error = executor
+            .spawn_streaming("true")
+            .err()
+            .expect("the spawn went ahead");
+
+        match error {
+            ProcessError::Spawn(e) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+                assert_eq!(e.raw_os_error(), Some(libc::ENOENT), "{e}");
+            }
+            other => panic!("expected a spawn failure, got {other}"),
+        }
+    }
 
     /// The hook hears about a command spawned either way, with the group a signal would reach.
     /// Catches a spawn path that bypasses the hook, which would leave its group unrecorded.

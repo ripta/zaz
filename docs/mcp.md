@@ -3,8 +3,8 @@
 `zaz mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io)
 tool server over stdio. It is a thin client of the daemon's Unix socket API,
 so an AI assistant configured with the server can ask the running daemon for
-state, read process logs, and trigger restarts without the operator having
-to switch to a terminal and copy output back.
+state, read process logs and run records, and trigger restarts without the
+operator having to switch to a terminal and copy output back.
 
 ## Running the server
 
@@ -16,9 +16,10 @@ zaz mcp --config ./zaz.toml      # explicit config override (derives the socket)
 ```
 
 The daemon must already be running, or `--autostart` must be passed; otherwise
-tool calls return an actionable error telling the user to start one. The
-global `--debug`, `--log-file`, `--socket`, and `--config` flags work the same
-way as on every other `zaz` subcommand.
+tool calls return an actionable error telling the user to start one. It names the
+socket, and says to run `zaz` or `zaz start` with any `--socket` or `--config`
+that `zaz mcp` was given. The global `--debug`, `--log-file`, `--socket`, and
+`--config` flags work the same way as on every other `zaz` subcommand.
 
 The MCP server uses stdout as its JSON-RPC channel, so logs are always
 written to stderr or to `--log-file`. Never redirect stdout when invoking
@@ -31,6 +32,7 @@ written to stderr or to `--log-file`. Never redirect stdout when invoking
 | `zaz_status` | (none) | Daemon state, all groups and processes (pid, exit code, duration), with when each last started and finished. A process owed a restart has `restart_owed`. See [Freshness](#freshness). `watched_files` is the count of [watched files](#watched-files). |
 | `zaz_list_groups` | (none) | Slim group listing: name, status, task and service counts. |
 | `zaz_logs` | `name?`, `offset?`, `limit?`, `search?` | Paginated log lines for one process, or `*` for all. Includes silenced lines, marked by `silenced`. |
+| `zaz_records` | `kind`, `group`, `name?`, `project?`, `limit?`, `before?`, `outcomes?` | Stored records of a task, service, or group, newest first, with p50, p95, and max durations of a task or group. See [Run records](#run-records). |
 | `zaz_env` | `project?`, `group?` | Environment variable names the running config loaded, and the source of each. Never values. |
 | `zaz_config` | (none) | Parsed config: settings, variables, groups, tasks, services. |
 | `zaz_restart_group` | `name` | Restart one group. An idle `on_change_only` task does not run. |
@@ -113,10 +115,13 @@ Every time is held in daemon memory, so a daemon restart resets them all. An age
 for a task that passed before the restart, and `daemon_started_at` says when that happened. An
 `on_change_only` task stays unknown until the next file change, or a `zaz_restart_process` of it.
 
-To find a past finish after a restart, query `zaz_logs` for the task's name. Each completion writes
-a log line. The lines survive a restart only with the SQLite backend. The default `memory` backend
-loses them on exit. Even then only recent lines remain, since the store caps the lines it keeps per
-process. The caps are `max_lines_per_process` and `max_size`, and the hot buffer has its own cap,
+To find a past finish after a restart, query [`zaz_records`](#run-records). Records survive a
+restart under either log backend.
+
+For what a past run printed, query `zaz_logs` for the task's name. The lines survive a restart only
+with the SQLite backend. The default `memory` backend loses them on exit. Even then only recent
+lines remain, since the store caps the lines it keeps per process. The caps are
+`max_lines_per_process` and `max_size`, and the hot buffer has its own cap,
 `hot_max_lines_per_process`. See
 [user-configuration.md#log_storage](user-configuration.md#log_storage).
 
@@ -148,6 +153,135 @@ returns silenced lines, and its counts include them. A `silenced` of false can
 also mean unknown, because a daemon that predates the mark reports false for
 every line. Lines stored before the upgrade, or written by an older build, also
 report false.
+
+### Run records
+
+`zaz_records` reads the stored records of one task, service, or group. See
+[`[records]`](user-configuration.md#records) for what is recorded, where it is kept, and for how
+long.
+
+- `kind` is `task`, `service`, or `group`.
+- `group` is the group's name. `name` is the task or service. A group query takes no `name`.
+- `limit` is the most records to return. It is 100 by default and at most 1,000. A larger value
+  reads as 1,000, and 0 returns the figures alone.
+- `before` reads older records. Pass the `next_before` of the last answer, which is there only when
+  older records exist.
+- `outcomes` is `successes`, the default, or `all`. It picks the runs the figures cover.
+
+The arguments `{"kind": "task", "group": "backend", "name": "test", "limit": 1}` give an answer like
+this one, trimmed:
+
+```json
+{
+  "now": "2026-12-26T16:53:47.136Z",
+  "kind": "task",
+  "group": "backend",
+  "name": "test",
+  "recording": { "state": "on", "since": "2026-12-26T16:53:37.091Z", "since_age_ms": 10045 },
+  "store": "read",
+  "records": [
+    {
+      "id": 3,
+      "command": "sleep 0.2; echo ok",
+      "started_at": "2026-12-26T16:53:45.106Z",
+      "finished_at": "2026-12-26T16:53:45.319Z",
+      "duration_ms": 213,
+      "end": "exit",
+      "exit_code": 0,
+      "usage": {
+        "cpu_user_us": 1433,
+        "cpu_system_us": 2320,
+        "peak_rss_bytes": 2605056,
+        "minor_faults": 579,
+        "major_faults": 4,
+        "block_input": 0,
+        "block_output": 0
+      },
+      "writer": "daemon",
+      "version": "2026.7.1"
+    }
+  ],
+  "next_before": 3,
+  "definition": "current",
+  "figures": [
+    {
+      "command": "sleep 0.2; echo ok",
+      "outcomes": "successes",
+      "last": 100,
+      "matched": 2,
+      "measured": 2,
+      "p50_ms": 213,
+      "p95_ms": 214,
+      "max_ms": 214,
+      "left_out": { "other_definition": 0, "outcome": 0, "no_duration": 0 }
+    }
+  ]
+}
+```
+
+Besides its `id`, `started_at`, and `finished_at`, a record has these fields. A field that does not
+apply is left out.
+
+| Field | Meaning |
+|-------|---------|
+| `command` | The command as written in the config. A group record has none. |
+| `duration_ms` | Time the machine was awake. Left out when no process started. |
+| `ready_ms` | How long a service took to pass its `ready_check`. |
+| `end` | How the run ended: see below. `exit_code`, `signal`, or `end_text` goes with it. |
+| `stopped_by` | Why zaz stopped the run: `limit`, `shutdown`, `interrupt`, `restart`, `file_change`, `reload`, `dependency_cascade`, or `unknown`. |
+| `started_by` | What started a service or group run: `startup`, `file_change`, `manual_restart`, `service_restart`, `reload`, `dependency_ready`, `crash_restart`, or `unknown`. |
+| `spawned` | The processes a group run spawned, each with its `kind`, `name`, and `command`. |
+| `usage` | CPU time in microseconds, peak memory in bytes, page faults, and block I/O. The block I/O unit differs between systems. Left out when not measured, which is not zero. See [Resource usage](user-configuration.md#resource-usage). |
+| `writer` | `daemon`, or `zaz_task` for a `zaz task` run. |
+| `version` | The version of zaz that wrote the record. |
+
+| `end` | Meaning |
+|-------|---------|
+| `exit` | The process exited with `exit_code`. |
+| `signal` | The process died on `signal`. |
+| `never_spawned` | No process started. `end_text` says why. |
+| `unobserved` | A process started, and zaz could not learn how it ended. |
+| `ready`, `failed`, `cut` | A group run became ready, failed, or was cut short. |
+| `unknown` | A newer zaz wrote an end that this one does not know. |
+
+The figures are p50, p95, and max durations over the last 100 successful runs of the current
+definition. A success is a run that exited 0 and was not stopped by zaz, or a group run that became
+ready.
+
+- A task has one entry, for its current `command`.
+- A group has one entry for each set of processes its current definition spawns. `runs` names the
+  kinds of run that spawn the set: `daemon`, `file_change`, and `zaz_task`. Equal sets merge.
+- A service has records and no figures.
+
+`matched` counts the runs that passed every filter, and `measured` the newest of those that the
+figures cover. `left_out` counts the rest, under `other_definition`, `outcome`, or `no_duration`.
+When no run matched, `p50_ms`, `p95_ms`, and `max_ms` are left out. `unplaced` counts the group runs
+that a newer zaz wrote and this one cannot place in any entry. Zero matched and zero left out, with
+`unplaced` at 0, means no recorded run. That is not the same as never ran.
+
+A name that is no longer in the config still reads, and `definition` is `absent`. The figures then
+follow the newest record's command, or for a group what its recent runs spawned. The query also
+answers while the daemon is starting or has a config error, and `definition` is then `not_loaded`.
+
+`recording.state` tells whether new runs are recorded:
+
+| State | Meaning |
+|-------|---------|
+| `on` | Runs are recorded. |
+| `off` | `enabled = false`. No store is read, so older records may still be on disk. |
+| `unavailable` | zaz cannot record. `reason` says why. |
+| `unknown` | The daemon did not say. It does not mean that runs are recorded. |
+
+`store` says where the records came from:
+
+- `read`: from the store.
+- `missing`: no store file exists yet.
+- `not_opened`: the daemon reads no store, so records may still be on disk.
+- `unknown`: the daemon did not say.
+
+`dropped` counts records this daemon lost, and `waiting` counts records it has not written yet. A
+daemon started by an older zaz answers with an error that says the daemon is too old. Restart it to
+get the records.
 
 ## Client configuration
 
@@ -268,3 +402,7 @@ take a structured `project` parameter to target one member; a log query without
 a `project` is rejected rather than fanned out, since each member keeps its own
 log database. A `zaz_env` query without a `project` is rejected for the same reason: each member
 loads its own environment, and merging them would put one project's key names beside another's.
+
+`zaz_records` also targets one member, and each member keeps its own records. Set `project`, or give
+`group` as `project/group`. A query with neither is rejected, and the error names the projects. There
+is no view across members.

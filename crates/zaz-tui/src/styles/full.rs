@@ -13,7 +13,6 @@
 //! - PgUp/PgDn: Scroll logs by page
 
 use super::{KeyResult, PaneLayout, SelectedProcess, StyleRenderer};
-use crate::ansi;
 use crate::app::{App, ConnectionStatus, Focus};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
@@ -496,7 +495,6 @@ impl FullStyle {
             .map(|entry| match entry {
                 Some(paged) => {
                     let is_match = app.logs.is_search_match(&paged.log.content);
-                    let is_daemon_log = paged.log.source == crate::daemon::LogSource::Daemon;
 
                     let timestamp = paged.log.format_timestamp(
                         reference_day,
@@ -516,23 +514,7 @@ impl FullStyle {
                         ),
                     ];
 
-                    // Build the log line with ANSI color parsing
-                    let line = if is_daemon_log {
-                        let mut spans = prefix_spans;
-                        spans.push(Span::styled(
-                            format!("[zaz] {}", paged.log.content),
-                            Style::default()
-                                .fg(Color::Magenta)
-                                .add_modifier(Modifier::DIM),
-                        ));
-                        Line::from(spans)
-                    } else if app.user_config.log_colors.preserve_ansi {
-                        ansi::parse_ansi_with_prefix(prefix_spans, &paged.log.content)
-                    } else {
-                        let mut spans = prefix_spans;
-                        spans.push(Span::raw(paged.log.content.clone()));
-                        Line::from(spans)
-                    };
+                    let line = app.log_colors.line(prefix_spans, &paged.log);
 
                     if is_match {
                         ListItem::new(line).style(Style::default().add_modifier(Modifier::REVERSED))

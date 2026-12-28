@@ -4,6 +4,7 @@
 
 pub mod ansi;
 mod app;
+mod colors;
 pub mod daemon;
 mod error;
 mod events;

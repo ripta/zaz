@@ -49,6 +49,15 @@ impl Shared {
     fn health(&self) -> MutexGuard<'_, Health> {
         self.health.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Move an accepted record to the dropped count.
+    ///
+    /// It is added there before it leaves `pending`, and a reader loads `pending` first. A read
+    /// in the middle of a move can then count the record twice, but can never miss it.
+    fn drop_pending(&self) {
+        self.dropped.fetch_add(1, Ordering::SeqCst);
+        self.pending.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Default)]
@@ -140,11 +149,13 @@ impl Recorder {
             }
         };
 
+        let waiting = handle.shared.pending.load(Ordering::SeqCst);
+
         RecordsReader {
             path: Some(handle.path.clone()),
             recording,
             dropped: handle.shared.dropped.load(Ordering::SeqCst),
-            waiting: handle.shared.pending.load(Ordering::SeqCst),
+            waiting,
         }
     }
 
@@ -231,8 +242,7 @@ impl Recorder {
         match handle.tx.try_send(Message::Record(Box::new(record))) {
             Ok(()) => {}
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                handle.shared.pending.fetch_sub(1, Ordering::SeqCst);
-                handle.shared.dropped.fetch_add(1, Ordering::SeqCst);
+                handle.shared.drop_pending();
             }
         }
     }
@@ -347,11 +357,14 @@ impl Writer {
                     let _ = self.shared.closing.set(Instant::now() + self.limits.flush);
                 }
             }
+            // Read before the channel is emptied. A writer that sees it set has then taken every
+            // record sent before the close. Read after, a record and a close that came in between
+            // would leave the record in the channel as the thread exits.
+            let closing = self.shared.closing.get().copied();
             while let Ok(message) = self.rx.try_recv() {
                 self.take(message);
             }
 
-            let closing = self.shared.closing.get().copied();
             let due = closing.is_some() || Instant::now() >= self.retry_at;
             if due && (self.store.is_none() || !self.backlog.is_empty()) {
                 self.write();
@@ -399,8 +412,7 @@ impl Writer {
         if self.backlog.len() >= self.limits.backlog_records
             || self.backlog_bytes + bytes > self.limits.backlog_bytes
         {
-            self.shared.pending.fetch_sub(1, Ordering::SeqCst);
-            self.shared.dropped.fetch_add(1, Ordering::SeqCst);
+            self.shared.drop_pending();
             return;
         }
 
@@ -513,6 +525,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::records::{read_records, RecordKind, RunEnd};
     use crate::store_path;
 
     /// A writer with no thread, which a test drives by hand.
@@ -611,6 +624,47 @@ mod tests {
 
         writer.succeeded();
         assert!(since(&writer) > marked);
+    }
+
+    /// Catches an exit that leaves a record in the channel, such as a closing writer that takes one
+    /// message a turn and leaves once its backlog is empty. It cannot force a record and a close
+    /// into the middle of a turn, since the loop calls out to nothing there.
+    #[test]
+    fn a_closing_writer_empties_the_channel_before_it_exits() {
+        let dir = TempDir::new().unwrap();
+        let (tx, rx) = sync_channel(2);
+        let mut writer = writer(&dir);
+        writer.rx = rx;
+        let path = writer.path.clone();
+        writer
+            .shared
+            .closing
+            .set(Instant::now() + writer.limits.flush)
+            .unwrap();
+        for name in ["a", "b"] {
+            let record = Record {
+                kind: RecordKind::Task,
+                group: "g".to_string(),
+                name: name.to_string(),
+                command: None,
+                started: EpochMillis::from_millis(1),
+                finished: EpochMillis::from_millis(2),
+                duration: Duration::from_millis(1),
+                ready: None,
+                usage: None,
+                end: RunEnd::Exited(0),
+                stopper: None,
+                trigger: None,
+                spawned: Vec::new(),
+            };
+            writer.shared.pending.fetch_add(1, Ordering::SeqCst);
+            tx.send(Message::Record(Box::new(record))).unwrap();
+        }
+
+        writer.run();
+
+        let written = read_records(&path, &[RecordKind::Task]).unwrap();
+        assert_eq!(written.len(), 2);
     }
 
     /// Catches an upkeep step that sweeps every sibling, which would keep a queued record waiting.

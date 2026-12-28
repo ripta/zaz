@@ -56,7 +56,11 @@ impl McpError {
     /// Returns `None` for terminal errors with no actionable recovery.
     pub fn hint(&self) -> Option<&'static str> {
         match self {
-            Self::DaemonNotRunning { .. } => Some("start it with `zaz` or `zaz start`"),
+            // `zaz mcp` may have been pointed at a socket that a bare start would not use.
+            Self::DaemonNotRunning { .. } => Some(
+                "start it with `zaz` or `zaz start`, adding any `--socket` or `--config` that \
+                 `zaz mcp` was given",
+            ),
             Self::NoConfig { .. } => {
                 Some("run `zaz mcp` from a project directory containing zaz.toml or zaz.json")
             }
@@ -85,7 +89,13 @@ mod tests {
         let err = McpError::DaemonNotRunning {
             socket: PathBuf::from("/tmp/zaz.sock"),
         };
-        assert_eq!(err.hint(), Some("start it with `zaz` or `zaz start`"));
+        assert_eq!(
+            err.hint(),
+            Some(
+                "start it with `zaz` or `zaz start`, adding any `--socket` or `--config` that \
+                 `zaz mcp` was given"
+            )
+        );
     }
 
     #[test]

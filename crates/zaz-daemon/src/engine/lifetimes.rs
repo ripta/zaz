@@ -111,6 +111,13 @@ pub(super) fn claim_stop(group: &mut ManagedGroup, idx: usize, stopper: Stopper)
     }
 }
 
+/// Whether zaz stopped the process whose end has not been recorded yet.
+pub(super) fn was_stopped(group: &ManagedGroup, idx: usize) -> bool {
+    group.lifetimes[idx]
+        .as_ref()
+        .is_some_and(|lifetime| lifetime.stopper.is_some())
+}
+
 /// Record the lifetime that `exit` ended, unless something already has.
 pub(super) fn record_end(
     group: &mut ManagedGroup,
@@ -303,21 +310,6 @@ mod tests {
         assert_eq!(record.end, TERM);
         assert_eq!(record.stopper, Some(Stopper::Shutdown));
         assert_eq!(record.trigger, Some(TriggerKind::Startup));
-    }
-
-    #[tokio::test]
-    async fn an_interrupt_is_named_as_the_stopper() {
-        let group = test_service_group("svc", "sleep 30");
-        let mut run = Recorded::new(create_test_engine(vec![group]));
-        spawned(&mut run, &["svc"]).await;
-
-        run.engine.mark_interrupted();
-        run.engine.shutdown().await.unwrap();
-
-        assert_eq!(
-            lifetimes_of(&run, "svc").await,
-            [(TERM, Some(Stopper::Interrupt), TriggerKind::Startup)]
-        );
     }
 
     /// Catches a restart that records the wrong reason on the process it stops, or the wrong cause

@@ -76,9 +76,8 @@ impl ManagedChild {
         if let Some(dir) = working_dir {
             // The library runs the command in the home directory when `dir` is missing.
             if !std::path::Path::new(dir).is_dir() {
-                return Err(ProcessError::Spawn(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("working directory {dir} is not a directory"),
+                return Err(ProcessError::Spawn(shell::bad_working_dir(
+                    std::path::Path::new(dir),
                 )));
             }
 
@@ -111,18 +110,26 @@ impl ManagedChild {
         })
     }
 
-    /// Spawn `command` with its output on pipes, no stdin, and a process group of its own.
+    /// Spawn `shell`, as `configure` sets it up, with its output on pipes, no stdin, and a process
+    /// group of its own.
     ///
     /// It has to run inside a tokio runtime, which drives the pipes.
-    pub(crate) fn spawn_piped(mut command: std::process::Command) -> Result<Self, ProcessError> {
+    pub(crate) fn spawn_piped(
+        shell: &str,
+        env: &HashMap<OsString, OsString>,
+        configure: impl Fn(&mut std::process::Command),
+    ) -> Result<Self, ProcessError> {
         use std::os::unix::process::CommandExt;
 
-        command
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = shell::spawn(&mut command).map_err(ProcessError::Spawn)?;
+        let mut child = shell::spawn(shell, env, |command| {
+            configure(command);
+            command
+                .process_group(0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+        })
+        .map_err(ProcessError::Spawn)?;
 
         let pid = child.id();
         let leader = Leader::new(pid);

@@ -90,7 +90,7 @@ impl RunRecord {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
             Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "could not read the previous run record");
+                tracing::warn!(path = %path.display(), error = %e, "could not read the previous crash record");
                 let _ = std::fs::remove_file(path);
                 return None;
             }
@@ -101,7 +101,7 @@ impl RunRecord {
         match serde_json::from_str(&text) {
             Ok(record) => Some(record),
             Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "the previous run record is not valid");
+                tracing::warn!(path = %path.display(), error = %e, "the previous crash record is not valid");
                 None
             }
         }
@@ -318,7 +318,7 @@ impl Inner {
         };
 
         if let Err(e) = write_atomically(&file.path, &record) {
-            tracing::warn!(path = %file.path.display(), error = %e, "could not write the run record");
+            tracing::warn!(path = %file.path.display(), error = %e, "could not write the crash record");
         }
     }
 }

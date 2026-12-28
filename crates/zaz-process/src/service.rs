@@ -1,6 +1,7 @@
 //! Service process management.
 
 use crate::executor::{CommandOutput, OutputLine, StreamingRun};
+use crate::groups::{GroupRegistry, RunStop};
 use crate::pty::{ManagedChild, OutputPipes};
 use crate::reaper::Usage;
 use crate::{Executor, ProcessError, SignalHandler};
@@ -102,6 +103,13 @@ pub struct ServiceExitInfo {
     pub usage: Option<Usage>,
 }
 
+impl ServiceExitInfo {
+    /// Whether the run lasted long enough to reset the crash backoff.
+    pub fn ran_long(&self) -> bool {
+        self.duration > MAX_RESTART_DELAY
+    }
+}
+
 /// State of a service process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceState {
@@ -118,13 +126,23 @@ pub enum ServiceState {
     Stopping,
 }
 
+/// Make `run` killable from outside its driver, by recording its group in a registry of its own.
+///
+/// A kill through the handle cannot reach the group once the driver has moved on to reap its leader.
+fn killable(run: StreamingRun) -> (StreamingRun, Option<RunStop>) {
+    let run = run.tracked_in(&GroupRegistry::new());
+    let group = run.stopper();
+
+    (run, group)
+}
+
 /// A lifecycle hook process the daemon started for this service.
 ///
 /// The run itself is driven by a detached task, so a cancelled poll can never drop the
 /// child. The service keeps only what the stop deadline needs: the process group to
 /// signal, and the flag that task raises once the run is over.
 struct TrackedHook {
-    pgid: u32,
+    group: RunStop,
     finished: Arc<AtomicBool>,
 }
 
@@ -142,9 +160,9 @@ struct OutlivingHook {
 /// How far a stop or kill hook's driver has got with the hook's output.
 ///
 /// The hook's process can be done while its driver is still forwarding what it printed, and its
-/// footer always comes after. `finished` cannot say when that ends: it also guards a kill against
-/// a reused process group, so it rises with the process. A shutdown waits on `done` instead, and
-/// reads `forwarded` to tell a driver that is still making progress from one that stalled.
+/// footer always comes after. `finished` cannot say when that ends, since it rises with the process.
+/// A shutdown waits on `done` instead, and reads `forwarded` to tell a driver that is still making
+/// progress from one that stalled.
 #[derive(Debug, Clone, Default)]
 struct HookOutput {
     done: Arc<AtomicBool>,
@@ -214,11 +232,10 @@ impl Drop for FinishedOnDrop {
 /// A cleanup hook the daemon started for this service.
 ///
 /// The hook has no stop deadline. Its owner decides when it ends, by letting it run or by
-/// killing its process group. Two flags describe it. `finished` rises when the run ends, and
-/// guards a kill against a process group the system may have reused. `done` rises once the
-/// driver has logged the hook's footer, and gates the spawn the hook precedes.
+/// killing its process group. Two flags describe it. `finished` rises when the run ends. `done`
+/// rises once the driver has logged the hook's footer, and gates the spawn the hook precedes.
 struct TrackedCleanup {
-    pgid: Option<u32>,
+    group: Option<RunStop>,
     finished: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
 }
@@ -266,7 +283,7 @@ impl Drop for CleanupDoneGuard {
 /// process group to kill if the window closes on a probe still running, the flags that task
 /// raises, and whatever the probe printed if it reported not-ready.
 struct TrackedProbe {
-    pgid: Option<u32>,
+    group: Option<RunStop>,
     finished: Arc<AtomicBool>,
     passed: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<String>>>,
@@ -601,12 +618,12 @@ impl Service {
     ///
     /// A cleanup hook gets no stop deadline and no timeout.
     pub fn begin_cleanup(&mut self, command: &str) -> Result<CleanupRun, ProcessError> {
-        let run = self.executor.spawn_streaming(command)?;
+        let (run, group) = killable(self.executor.spawn_streaming(command)?);
         let finished = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
 
         self.cleanup = Some(TrackedCleanup {
-            pgid: run.pgid(),
+            group,
             finished: Arc::clone(&finished),
             done: Arc::clone(&done),
         });
@@ -634,9 +651,10 @@ impl Service {
         let Some(cleanup) = &self.cleanup else {
             return false;
         };
-        let Some(pgid) = cleanup.pgid else {
+        let Some(group) = &cleanup.group else {
             return false;
         };
+        let pgid = group.pgid();
 
         if cleanup.finished.load(Ordering::Acquire) {
             return false;
@@ -644,17 +662,19 @@ impl Service {
 
         tracing::warn!(name = %self.config.name(), pgid, "killing the cleanup hook");
 
-        if let Err(e) = SignalHandler::send_to_group(pgid as i32, Signal::SIGKILL) {
-            tracing::warn!(
-                name = %self.config.name(),
-                pgid,
-                error = %e,
-                "could not kill the cleanup hook; it has most likely already exited"
-            );
-            return false;
+        match group.signal_group(Signal::SIGKILL) {
+            Some(Ok(())) => true,
+            Some(Err(e)) => {
+                tracing::warn!(
+                    name = %self.config.name(),
+                    pgid,
+                    error = %e,
+                    "could not kill the cleanup hook; it has most likely already exited"
+                );
+                false
+            }
+            None => false,
         }
-
-        true
     }
 
     /// Spawn a stop or kill hook with the given fully expanded command, recording its
@@ -664,16 +684,16 @@ impl Service {
     /// the poll tick that started it. The cleanup hook does not go through this: it runs
     /// before a spawn, when no stop timeout is running, and `begin_cleanup` owns it.
     pub fn begin_hook(&mut self, command: &str) -> Result<HookRun, ProcessError> {
-        let run = self.executor.spawn_streaming(command)?;
+        let (run, group) = killable(self.executor.spawn_streaming(command)?);
         let finished = Arc::new(AtomicBool::new(false));
 
         // A second stop can begin while the first one's hook is still running. That hook
         // keeps its own bound rather than being forgotten when the slot is reused.
         self.set_aside_running_hook();
 
-        if let Some(pgid) = run.pgid() {
+        if let Some(group) = group {
             self.hook = Some(TrackedHook {
-                pgid,
+                group,
                 finished: Arc::clone(&finished),
             });
         }
@@ -915,14 +935,14 @@ impl Service {
             ready.attempts += 1;
         }
 
-        let run = self.executor.spawn_streaming(command)?;
+        let (run, group) = killable(self.executor.spawn_streaming(command)?);
         let finished = Arc::new(AtomicBool::new(false));
         let passed = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
 
         if let Some(ready) = self.ready.as_mut() {
             ready.probe = Some(TrackedProbe {
-                pgid: run.pgid(),
+                group,
                 finished: Arc::clone(&finished),
                 passed: Arc::clone(&passed),
                 failure: Arc::clone(&failure),
@@ -948,9 +968,10 @@ impl Service {
             return false;
         }
 
-        let Some(pgid) = probe.pgid else {
+        let Some(group) = &probe.group else {
             return false;
         };
+        let pgid = group.pgid();
 
         tracing::warn!(
             name = %self.config.name(),
@@ -958,17 +979,19 @@ impl Service {
             "ready timeout expired with a check still running, killing it"
         );
 
-        if let Err(e) = SignalHandler::send_to_group(pgid as i32, Signal::SIGKILL) {
-            tracing::warn!(
-                name = %self.config.name(),
-                pgid = pgid,
-                error = %e,
-                "could not kill readiness check; it has most likely already exited"
-            );
-            return false;
+        match group.signal_group(Signal::SIGKILL) {
+            Some(Ok(())) => true,
+            Some(Err(e)) => {
+                tracing::warn!(
+                    name = %self.config.name(),
+                    pgid = pgid,
+                    error = %e,
+                    "could not kill readiness check; it has most likely already exited"
+                );
+                false
+            }
+            None => false,
         }
-
-        true
     }
 
     /// Start the service with the given fully expanded command.
@@ -1270,27 +1293,29 @@ impl Service {
         match expired {
             ExpiredDeadline::Stop => tracing::warn!(
                 name = %self.config.name(),
-                pgid = hook.pgid,
+                pgid = hook.group.pgid(),
                 "stop timeout expired with a lifecycle hook still running, killing it"
             ),
             ExpiredDeadline::Kill => tracing::warn!(
                 name = %self.config.name(),
-                pgid = hook.pgid,
+                pgid = hook.group.pgid(),
                 "kill timeout expired with the kill command still running, killing it"
             ),
         }
 
-        if let Err(e) = SignalHandler::send_to_group(hook.pgid as i32, Signal::SIGKILL) {
-            tracing::warn!(
-                name = %self.config.name(),
-                pgid = hook.pgid,
-                error = %e,
-                "could not kill lifecycle hook; it has most likely already exited"
-            );
-            return false;
+        match hook.group.signal_group(Signal::SIGKILL) {
+            Some(Ok(())) => true,
+            Some(Err(e)) => {
+                tracing::warn!(
+                    name = %self.config.name(),
+                    pgid = hook.group.pgid(),
+                    error = %e,
+                    "could not kill lifecycle hook; it has most likely already exited"
+                );
+                false
+            }
+            None => false,
         }
-
-        true
     }
 
     /// How long the latest process took to pass its readiness check, when it did.
@@ -1324,6 +1349,15 @@ impl Service {
         })
     }
 
+    /// Whether the running process has lasted long enough, as of `now`, to reset the crash
+    /// backoff.
+    pub fn has_run_long(&self, now: Instant) -> bool {
+        self.is_running()
+            && self
+                .last_start
+                .is_some_and(|started| now.saturating_duration_since(started) > MAX_RESTART_DELAY)
+    }
+
     /// Whether this service has ever spawned a process, running now or not.
     ///
     /// A service whose process has exited may still have left something running, such as a
@@ -1337,9 +1371,8 @@ impl Service {
     /// Returns `Some(ServiceExitInfo)` if the service has exited, `None` if still running.
     pub fn check(&mut self) -> Option<ServiceExitInfo> {
         let exit = self.reap()?;
-        let ran_long = exit.duration > MAX_RESTART_DELAY;
 
-        if ran_long || exit.exit_code == Some(0) {
+        if exit.ran_long() || exit.exit_code == Some(0) {
             // Reset backoff on long run or clean exit
             self.restart_delay = MIN_RESTART_DELAY;
         } else if !self.stop_requested {
@@ -1692,6 +1725,26 @@ mod tests {
         );
     }
 
+    /// Catches a hook whose working directory is missing failing with an error that names no path.
+    #[tokio::test]
+    async fn a_hook_names_a_missing_working_dir() {
+        let executor = Executor::new(Some("/bin/sh".to_string()))
+            .with_working_dir("/nonexistent-zaz-dir".to_string());
+        let mut service = Service::new(service_with_cleanup("sleep 30", None), executor);
+
+        let error = service
+            .begin_cleanup("true")
+            .err()
+            .expect("the hook was spawned");
+
+        assert!(
+            error
+                .to_string()
+                .contains("working directory /nonexistent-zaz-dir is not a directory"),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn test_begin_cleanup_omits_variables_absent_from_the_service_env() {
         std::env::set_var("ZAZ_TEST_HOOK_ABSENT", "inherited");
@@ -1832,6 +1885,54 @@ mod tests {
         service.arm_stop_deadline();
 
         assert!(!service.has_stop_deadline());
+    }
+
+    /// A driver reaps its shell before it raises the finished flag. Catches a kill that lands in
+    /// between and signals a group ID that is no longer the run's.
+    ///
+    /// Each run leaves a member behind in its group, so a signal sent after the reap is delivered,
+    /// and the kill says so. The flag's guard is held, which keeps the run inside that gap.
+    #[tokio::test]
+    async fn test_no_kill_signals_the_group_of_a_reaped_hook_cleanup_or_probe() {
+        let leaves_a_member = "sleep 30 >/dev/null 2>&1 & exit 0";
+        let mut service = ready_service(Some("unused"), None, None);
+        service.arm_readiness();
+
+        let hook = service.begin_hook(leaves_a_member).unwrap();
+        let cleanup = service.begin_cleanup(leaves_a_member).unwrap();
+        let probe = service.begin_ready_probe(leaves_a_member).unwrap();
+        let _groups = [&hook.run, &cleanup.run, &probe.run]
+            .map(|run| KillGroup(run.pgid().expect("a started run has a group")));
+
+        let HookRun {
+            run: hook,
+            _guard: _hook_guard,
+            ..
+        } = hook;
+        let CleanupRun {
+            run: cleanup,
+            _guard: _cleanup_guard,
+            ..
+        } = cleanup;
+        let ReadyProbeRun {
+            run: probe,
+            _guard: _probe_guard,
+            ..
+        } = probe;
+
+        for run in [hook, cleanup, probe] {
+            assert_eq!(run.collect().await.unwrap().exit_code, Some(0));
+        }
+
+        assert_eq!(
+            [
+                service.kill_running_hook(ExpiredDeadline::Stop),
+                service.kill_cleanup(),
+                service.kill_running_probe(),
+            ],
+            [false; 3],
+            "hook, cleanup, and probe, in that order"
+        );
     }
 
     #[tokio::test]

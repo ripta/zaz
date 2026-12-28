@@ -1607,3 +1607,17 @@ silence = "all"
     assert!(!echoed.lines().any(|l| l.starts_with("[hush]")), "{echoed}");
     assert!(!echoed.contains("silenced output"), "{echoed}");
 }
+
+/// Catches a bare `--log-file` name being refused, since its parent is the empty path.
+#[test]
+fn a_bare_log_file_name_is_written_in_the_current_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = support::run_zaz(dir.path(), &["--log-file", "zaz.log", "ignores"]);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(dir.path().join("zaz.log").exists());
+}

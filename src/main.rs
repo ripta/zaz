@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use zaz::cli::{Cli, Commands};
-use zaz_config::{load_user_config, ConfigError, TuiStylePreference, UserConfig};
+use zaz_config::{
+    load_user_config, read_log_format, ConfigError, LogColorConfig, LogFormat, TuiStylePreference,
+    UserConfig,
+};
 use zaz_daemon::{
     discover_config_upward, resolve_target, resolve_workspace_socket, ApiRequest, ApiResponse,
     Client, ConfigOrigin, DaemonError, DaemonHost, DaemonState, DaemonTarget, Engine,
@@ -27,7 +30,7 @@ mod status_view;
 mod supervisor;
 
 use lifeline::Lifeline;
-use logfmt::WithPid;
+use logfmt::{LineFormat, LogFormats, WithPid};
 use signals::{ShutdownSignal, ShutdownSignals};
 use startup::{
     busy_note, check_daemon_availability, is_already_running, lock_socket, print_load_error,
@@ -43,6 +46,7 @@ pub struct TuiOptions {
     pub no_autostart: bool,
     pub stop_on_exit: bool,
     pub disable_animations: bool,
+    pub log_colors: LogColorConfig,
 }
 
 impl TuiOptions {
@@ -62,6 +66,18 @@ impl TuiOptions {
             no_autostart: cli.no_autostart || user_config.no_autostart,
             stop_on_exit: cli.stop_on_exit,
             disable_animations: user_config.disable_animations,
+            log_colors: user_config.log_colors.clone(),
+        }
+    }
+
+    /// The user config the TUI app runs with, which holds only what the app reads.
+    fn app_config(&self) -> UserConfig {
+        UserConfig {
+            no_autostart: self.no_autostart,
+            disable_animations: self.disable_animations,
+            tui_style: Some(self.style),
+            log_colors: self.log_colors.clone(),
+            ..UserConfig::default()
         }
     }
 }
@@ -74,6 +90,7 @@ fn init_tracing(
     debug: bool,
     is_tui_mode: bool,
     log_file: Option<&Path>,
+    formats: LogFormats,
 ) -> Option<tracing_appender::non_blocking::WorkerGuard> {
     use std::io::IsTerminal;
     use tracing_subscriber::prelude::*;
@@ -87,12 +104,18 @@ fn init_tracing(
     let console_color =
         console_is_terminal && std::env::var_os("NO_COLOR").map_or(true, |v| v.is_empty());
     let console_format = || {
-        WithPid::when(
+        let pretty = WithPid::when(
             !console_is_terminal,
             tracing_subscriber::fmt::format().with_target(false),
-        )
+        );
+
+        LineFormat::new(formats.console, pretty, false)
     };
-    let file_format = || WithPid::when(true, tracing_subscriber::fmt::format());
+    let file_format = || {
+        let pretty = WithPid::when(true, tracing_subscriber::fmt::format());
+
+        LineFormat::new(formats.file, pretty, true)
+    };
 
     match (is_tui_mode, log_file) {
         // TUI mode with file logging: log to file only
@@ -196,6 +219,19 @@ fn init_tracing_stderr(
                 .init();
             None
         }
+    }
+}
+
+/// The format of a workspace process, which has no config of its own. It is the one every member
+/// uses, and the default when they differ.
+fn shared_log_format(configs: &[PathBuf]) -> LogFormat {
+    let mut formats = configs.iter().map(|config| read_log_format(config));
+    let first = formats.next().unwrap_or_default();
+
+    if formats.all(|format| format == first) {
+        first
+    } else {
+        LogFormat::default()
     }
 }
 
@@ -339,8 +375,11 @@ fn prune_debug_log_dirs_with_budget(paths: &[PathBuf], budget_bytes: u64) -> Res
 
     let mut by_dir: BTreeMap<PathBuf, HashSet<String>> = BTreeMap::new();
     for path in paths {
-        let Some(parent) = path.parent() else {
-            continue;
+        // A bare file name has an empty parent, which cannot be read as a directory.
+        let parent = match path.parent() {
+            Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+            Some(parent) => parent,
+            None => continue,
         };
         let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
@@ -529,9 +568,15 @@ async fn try_main() -> Result<()> {
     match cli.command {
         Some(Commands::Task) => {
             prepare_log_files(&explicit_log_paths)?;
-            _log_guard = init_tracing(cli.debug, false, cli.log_file.as_deref());
             let config = at_most_one_config(&cli.config)?;
             let config_path = find_config(&config, &current_dir)?;
+            let log_format = read_log_format(&config_path);
+            _log_guard = init_tracing(
+                cli.debug,
+                false,
+                cli.log_file.as_deref(),
+                LogFormats::everywhere(log_format),
+            );
             run_tasks(&config_path).await
         }
         Some(Commands::Daemon {
@@ -539,9 +584,15 @@ async fn try_main() -> Result<()> {
             exit_when_stdin_closes,
         }) => {
             prepare_log_files(&explicit_log_paths)?;
-            _log_guard = init_tracing(cli.debug, false, cli.log_file.as_deref());
             let config = at_most_one_config(&cli.config)?;
             let config_path = find_config(&config, &current_dir)?;
+            let log_format = read_log_format(&config_path);
+            _log_guard = init_tracing(
+                cli.debug,
+                false,
+                cli.log_file.as_deref(),
+                LogFormats::everywhere(log_format),
+            );
             let target = resolve_command_target(&config, cli.socket.clone(), &current_dir)?;
             let lifeline = if exit_when_stdin_closes {
                 Lifeline::watch_stdin()?
@@ -549,7 +600,7 @@ async fn try_main() -> Result<()> {
                 Lifeline::none()
             };
 
-            run_daemon(&config_path, target.socket(), quiet, lifeline).await
+            run_daemon(&config_path, target.socket(), quiet, log_format, lifeline).await
         }
         Some(Commands::Start) => {
             let daemon_log_file =
@@ -563,7 +614,20 @@ async fn try_main() -> Result<()> {
             log_paths.push(daemon_output_log.clone());
             prepare_log_files(&log_paths)?;
 
-            _log_guard = init_tracing(cli.debug, false, cli.log_file.as_deref());
+            let log_format = if cli.config.len() >= 2 {
+                shared_log_format(&cli.config)
+            } else {
+                read_log_format(&find_config(
+                    &at_most_one_config(&cli.config)?,
+                    &current_dir,
+                )?)
+            };
+            _log_guard = init_tracing(
+                cli.debug,
+                false,
+                cli.log_file.as_deref(),
+                LogFormats::file_only(log_format),
+            );
 
             if cli.config.len() >= 2 {
                 let socket_path = resolve_workspace_socket(cli.socket.clone(), &current_dir)?;
@@ -591,13 +655,23 @@ async fn try_main() -> Result<()> {
         }
         Some(Commands::Supervisor { quiet }) => {
             prepare_log_files(&explicit_log_paths)?;
-            _log_guard = init_tracing(cli.debug, false, cli.log_file.as_deref());
+            _log_guard = init_tracing(
+                cli.debug,
+                false,
+                cli.log_file.as_deref(),
+                LogFormats::everywhere(shared_log_format(&cli.config)),
+            );
             let socket_path = resolve_workspace_socket(cli.socket.clone(), &current_dir)?;
             supervisor::run_supervisor(&cli.config, &socket_path, cli.debug, quiet).await
         }
         Some(Commands::Status { timestamps }) => {
             prepare_log_files(&explicit_log_paths)?;
-            _log_guard = init_tracing(cli.debug, false, cli.log_file.as_deref());
+            _log_guard = init_tracing(
+                cli.debug,
+                false,
+                cli.log_file.as_deref(),
+                LogFormats::default(),
+            );
             let target = resolve_command_target(
                 &at_most_one_config(&cli.config)?,
                 cli.socket.clone(),
@@ -607,7 +681,12 @@ async fn try_main() -> Result<()> {
         }
         Some(Commands::Env { group, project }) => {
             prepare_log_files(&explicit_log_paths)?;
-            _log_guard = init_tracing(cli.debug, false, cli.log_file.as_deref());
+            _log_guard = init_tracing(
+                cli.debug,
+                false,
+                cli.log_file.as_deref(),
+                LogFormats::default(),
+            );
             let target = resolve_command_target(
                 &at_most_one_config(&cli.config)?,
                 cli.socket.clone(),
@@ -617,7 +696,12 @@ async fn try_main() -> Result<()> {
         }
         Some(Commands::Restart { group }) => {
             prepare_log_files(&explicit_log_paths)?;
-            _log_guard = init_tracing(cli.debug, false, cli.log_file.as_deref());
+            _log_guard = init_tracing(
+                cli.debug,
+                false,
+                cli.log_file.as_deref(),
+                LogFormats::default(),
+            );
             let target = resolve_command_target(
                 &at_most_one_config(&cli.config)?,
                 cli.socket.clone(),
@@ -627,7 +711,12 @@ async fn try_main() -> Result<()> {
         }
         Some(Commands::Stop) => {
             prepare_log_files(&explicit_log_paths)?;
-            _log_guard = init_tracing(cli.debug, false, cli.log_file.as_deref());
+            _log_guard = init_tracing(
+                cli.debug,
+                false,
+                cli.log_file.as_deref(),
+                LogFormats::default(),
+            );
             let target = resolve_command_target(
                 &at_most_one_config(&cli.config)?,
                 cli.socket.clone(),
@@ -637,7 +726,12 @@ async fn try_main() -> Result<()> {
         }
         Some(Commands::Reload) => {
             prepare_log_files(&explicit_log_paths)?;
-            _log_guard = init_tracing(cli.debug, false, cli.log_file.as_deref());
+            _log_guard = init_tracing(
+                cli.debug,
+                false,
+                cli.log_file.as_deref(),
+                LogFormats::default(),
+            );
             let target = resolve_command_target(
                 &at_most_one_config(&cli.config)?,
                 cli.socket.clone(),
@@ -647,14 +741,24 @@ async fn try_main() -> Result<()> {
         }
         Some(Commands::Check { config, json }) => {
             prepare_log_files(&explicit_log_paths)?;
-            _log_guard = init_tracing(cli.debug, false, cli.log_file.as_deref());
+            _log_guard = init_tracing(
+                cli.debug,
+                false,
+                cli.log_file.as_deref(),
+                LogFormats::default(),
+            );
             let config_path =
                 find_config(&config.or(at_most_one_config(&cli.config)?), &current_dir)?;
             check_config(&config_path, json)
         }
         Some(Commands::Ignores) => {
             prepare_log_files(&explicit_log_paths)?;
-            _log_guard = init_tracing(cli.debug, false, cli.log_file.as_deref());
+            _log_guard = init_tracing(
+                cli.debug,
+                false,
+                cli.log_file.as_deref(),
+                LogFormats::default(),
+            );
             show_ignores()
         }
         Some(Commands::Mcp { autostart }) => {
@@ -748,12 +852,22 @@ async fn try_main() -> Result<()> {
         }
         Some(Commands::Completions { shell }) => {
             prepare_log_files(&explicit_log_paths)?;
-            _log_guard = init_tracing(cli.debug, false, cli.log_file.as_deref());
+            _log_guard = init_tracing(
+                cli.debug,
+                false,
+                cli.log_file.as_deref(),
+                LogFormats::default(),
+            );
             generate_completions(shell)
         }
         Some(Commands::Man { command }) => {
             prepare_log_files(&explicit_log_paths)?;
-            _log_guard = init_tracing(cli.debug, false, cli.log_file.as_deref());
+            _log_guard = init_tracing(
+                cli.debug,
+                false,
+                cli.log_file.as_deref(),
+                LogFormats::default(),
+            );
             generate_man(command.as_deref())
         }
         None => {
@@ -773,7 +887,12 @@ async fn try_main() -> Result<()> {
             }
             log_paths.push(daemon_output_log.clone());
             prepare_log_files(&log_paths)?;
-            _log_guard = init_tracing(cli.debug, true, tui_log_file.as_deref());
+            _log_guard = init_tracing(
+                cli.debug,
+                true,
+                tui_log_file.as_deref(),
+                LogFormats::file_only(read_log_format(&config_path)),
+            );
             let user_config = load_user_config();
             let tui_options = TuiOptions::from_cli_and_user_config(&cli, &user_config);
             run_tui(
@@ -1126,6 +1245,7 @@ async fn run_daemon(
     config_path: &Path,
     socket_path: &Path,
     quiet: bool,
+    log_format: LogFormat,
     lifeline: Lifeline,
 ) -> Result<()> {
     // Held for the daemon's life. A live daemon holds it however slowly it answers, so a second
@@ -1179,7 +1299,7 @@ async fn run_daemon(
     // The daemon binds knowing only its config path. The config loads and evaluates off the loop,
     // so launchers get a `Starting` reply however long that takes, and a config that fails to load
     // leaves the daemon up for a fix and a reload.
-    let (mut host, mut outcomes) = DaemonHost::new(config_path, !quiet)?;
+    let (mut host, mut outcomes) = DaemonHost::new(config_path, !quiet, log_format)?;
     let (command_tx, mut command_rx) = mpsc::channel::<EngineCommand>(32);
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
     let (triggered_tx, mut triggered_rx) = mpsc::channel::<()>(1);
@@ -1209,8 +1329,8 @@ async fn run_daemon(
             host.record_run_at(run_record);
         }
         None => tracing::warn!(
-            "no state directory for the run record: set XDG_STATE_HOME or HOME to an absolute \
-             path. This run is not recorded"
+            "no state directory for the crash record: set XDG_STATE_HOME or HOME to an absolute \
+             path. This daemon keeps no crash record"
         ),
     }
 
@@ -2328,14 +2448,7 @@ async fn run_tui(
     // Create TUI app
     use zaz_tui::{App, QuitAction, TuiStyle};
     let style = TuiStyle::from(options.style);
-    let user_config = zaz_config::UserConfig {
-        no_autostart: options.no_autostart,
-        disable_animations: options.disable_animations,
-        tui_style: Some(options.style),
-        log_colors: zaz_config::LogColorConfig::default(),
-        notifications: zaz_config::NotificationConfig::default(),
-        log_storage: zaz_config::LogStorageConfig::default(),
-    };
+    let user_config = options.app_config();
 
     let config_name = config_path
         .file_name()
@@ -2395,6 +2508,20 @@ mod tests {
 
         assert!(Cli::try_parse_from(["zaz", "--timestamps"]).is_err());
         assert!(Cli::try_parse_from(["zaz", "start", "--timestamps"]).is_err());
+    }
+
+    /// Catches a `[log_colors]` table that is parsed and then dropped on the way to the TUI.
+    #[test]
+    fn the_users_log_colors_reach_the_app() {
+        let mut user_config = UserConfig::default();
+        user_config.log_colors.preserve_ansi = false;
+        user_config.log_colors.rules.clear();
+        let options = TuiOptions::from_cli_and_user_config(&parse_cli(&["zaz"]), &user_config);
+
+        let log_colors = options.app_config().log_colors;
+
+        assert!(!log_colors.preserve_ansi);
+        assert!(log_colors.rules.is_empty());
     }
 
     #[test]

@@ -301,8 +301,14 @@ pub async fn run(opts: McpRunOptions) -> Result<(), McpError> {
     Ok(())
 }
 
+/// The message is all a client shows, so it ends in the error's hint.
 fn into_error(err: McpError) -> ErrorData {
-    ErrorData::internal_error(err.to_string(), None)
+    let message = match err.hint() {
+        Some(hint) => format!("{err}; {hint}"),
+        None => err.to_string(),
+    };
+
+    ErrorData::internal_error(message, None)
 }
 
 #[cfg(test)]
@@ -609,6 +615,23 @@ mod tests {
         assert!(error.message.contains("too old"), "{}", error.message);
         assert!(error.message.contains("zaz stop"), "{}", error.message);
         assert!(!error.message.contains("hint:"), "{}", error.message);
+    }
+
+    /// Catches a hint that stops at the error type, so a client is never told what to do.
+    #[test]
+    fn an_error_with_a_hint_ends_in_it() {
+        for error in [
+            McpError::DaemonNotRunning {
+                socket: PathBuf::from("/tmp/zaz.sock"),
+            },
+            McpError::NoConfig {
+                start_dir: PathBuf::from("/tmp/elsewhere"),
+            },
+        ] {
+            let expected = format!("{error}; {}", error.hint().unwrap());
+
+            assert_eq!(into_error(error).message, expected);
+        }
     }
 
     #[test]
