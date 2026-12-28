@@ -6,6 +6,7 @@
 //! Default location: `~/.config/zaz/config.toml` (following XDG Base Directory spec)
 
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 /// User-level configuration preferences.
@@ -280,17 +281,24 @@ pub enum TuiStylePreference {
 /// Get the path to the user configuration file.
 ///
 /// Uses XDG Base Directory specification:
-/// - `$XDG_CONFIG_HOME/zaz/config.toml` if set
+/// - `$XDG_CONFIG_HOME/zaz/config.toml` if set to an absolute path
 /// - Otherwise `~/.config/zaz/config.toml`
 pub fn user_config_path() -> PathBuf {
-    let config_dir = if let Ok(xdg_config) = std::env::var("XDG_CONFIG_HOME") {
-        PathBuf::from(xdg_config)
-    } else if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(".config")
-    } else {
+    config_path_from(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+/// The XDG Base Directory specification has a relative value ignored, and an empty one is relative.
+/// Either would send the lookup into the working directory, and miss the file under `home`.
+fn config_path_from(xdg: Option<OsString>, home: Option<OsString>) -> PathBuf {
+    let absolute = |value: Option<OsString>| value.map(PathBuf::from).filter(|p| p.is_absolute());
+
+    let config_dir = absolute(xdg)
+        .or_else(|| absolute(home).map(|home| home.join(".config")))
         // Fallback to current directory (unlikely to be used)
-        PathBuf::from(".")
-    };
+        .unwrap_or_else(|| PathBuf::from("."));
 
     config_dir.join("zaz").join("config.toml")
 }
@@ -387,6 +395,40 @@ tui_style = "full"
         let path = user_config_path();
         let path_str = path.to_string_lossy();
         assert!(path_str.contains("zaz") && path_str.contains("config.toml"));
+    }
+
+    /// Catches a set but unusable `XDG_CONFIG_HOME` hiding the config under `HOME`, along with
+    /// every setting in it.
+    #[test]
+    fn a_config_home_that_is_not_absolute_is_passed_over() {
+        let home = Some(OsString::from("/home/someone"));
+        let expected = PathBuf::from("/home/someone/.config/zaz/config.toml");
+
+        for xdg in ["", "relative"] {
+            assert_eq!(
+                config_path_from(Some(OsString::from(xdg)), home.clone()),
+                expected,
+                "XDG_CONFIG_HOME={xdg:?}"
+            );
+        }
+
+        assert_eq!(
+            config_path_from(None, Some(OsString::new())),
+            PathBuf::from("./zaz/config.toml")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_home_that_is_not_utf8_is_used() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let xdg = OsString::from_vec(b"/conf\xff".to_vec());
+
+        assert_eq!(
+            config_path_from(Some(xdg.clone()), None),
+            PathBuf::from(xdg).join("zaz/config.toml")
+        );
     }
 
     #[test]
