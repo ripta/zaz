@@ -38,9 +38,9 @@ pub(super) struct RestartState {
     /// Set while a dependency's restart is still to be followed. It names that dependency.
     pub(super) owed: Option<String>,
 
-    /// The changed files of the saves that wait for the dependencies, in first-seen order. It is
-    /// set even when a save carried no file, so the run that follows counts as a change.
-    pub(super) waiting_change: Option<IndexSet<PathBuf>>,
+    /// The files of the saves that wait for the dependencies. It is set even when a save carried no
+    /// file, so the run that follows counts as a change.
+    pub(super) waiting_change: Option<RunFiles>,
 
     /// Copied from the trigger of the run in progress. Its service restart does not wait for a
     /// dependency.
@@ -75,9 +75,8 @@ pub(super) struct RestartState {
 /// The rerun a restart owes one task.
 #[derive(Debug, Clone, Default)]
 pub(super) struct OwedRerun {
-    /// The changed files the rerun expands with: those of the run it stopped, then those queued
-    /// behind that run.
-    pub(super) files: IndexSet<PathBuf>,
+    /// The files the rerun covers: those of the run it stopped, then those queued behind that run.
+    pub(super) files: RunFiles,
 
     /// A run of the group asked for the rerun while the old run was still in flight, so it starts
     /// when that run ends. Without it, the rerun waits for the next run of the group.
@@ -598,66 +597,74 @@ impl Engine {
     }
 
     /// Add a save's files to the change that waits with the group.
-    pub(super) fn fold_change(&mut self, group_name: &str, files: &[PathBuf]) {
-        if let Some(group) = self.groups.get_mut(group_name) {
-            group
-                .restart
-                .waiting_change
-                .get_or_insert_with(IndexSet::new)
-                .extend(files.iter().cloned());
+    pub(super) fn fold_change(&mut self, group_name: &str, files: &RunFiles) {
+        let Some(group) = self.groups.get_mut(group_name) else {
+            return;
+        };
+
+        match &mut group.restart.waiting_change {
+            Some(waiting) => waiting.join(files),
+            none => *none = Some(files.clone()),
         }
     }
 
     /// Take the change that waited with the group, and return its files followed by `files`.
-    pub(super) fn take_waiting_change(
-        &mut self,
-        group_name: &str,
-        files: &[PathBuf],
-    ) -> Vec<PathBuf> {
+    pub(super) fn take_waiting_change(&mut self, group_name: &str, files: RunFiles) -> RunFiles {
         let waited = self
             .groups
             .get_mut(group_name)
             .and_then(|group| group.restart.waiting_change.take());
 
         let Some(mut waited) = waited else {
-            return files.to_vec();
+            return files;
         };
 
-        waited.extend(files.iter().cloned());
+        waited.join(&files);
         self.say_restart_goes_out(group_name);
 
-        waited.into_iter().collect()
+        waited
     }
 
     /// The trigger of the run that ends a group's wait, when a change waited with it.
     pub(super) fn waiting_change_context(&mut self, group_name: &str) -> Option<TriggerContext> {
-        self.groups
-            .get(group_name)?
+        let files = self
+            .groups
+            .get_mut(group_name)?
             .restart
             .waiting_change
-            .as_ref()?;
-
-        let files = self.take_waiting_change(group_name, &[]);
+            .take()?;
+        self.say_restart_goes_out(group_name);
 
         Some(self.file_change_context(files))
+    }
+
+    /// The same, for a group whose gate held back a run that no change started. The change's run
+    /// stands for that one too.
+    pub(super) fn gated_change_context(&mut self, group_name: &str) -> Option<TriggerContext> {
+        let trigger_ctx = self.waiting_change_context(group_name)?;
+
+        Some(TriggerContext {
+            joins_full_run: true,
+            ..trigger_ctx
+        })
     }
 
     /// Keep a rerun queued behind a task from starting while its group waits. Says whether it did.
     ///
     /// Its files join the waiting change. A rerun without files is dropped only for a group that
     /// waits on its gate, since the release runs the task anyway.
-    pub(super) fn fold_queued_rerun(&mut self, group_name: &str, files: &[PathBuf]) -> bool {
+    pub(super) fn fold_queued_rerun(&mut self, group_name: &str, files: &RunFiles) -> bool {
         let waiting = self.standing_of(group_name) == Standing::Waiting;
         let at_once = self
             .groups
             .get(group_name)
             .is_some_and(|group| group.restart.at_once);
 
-        if !waiting && (files.is_empty() || at_once || !self.waits_for_dependency(group_name)) {
+        if !waiting && (!files.has_changes() || at_once || !self.waits_for_dependency(group_name)) {
             return false;
         }
 
-        if !files.is_empty() {
+        if files.has_changes() {
             self.fold_change(group_name, files);
             // The rerun had begun a run when it was queued.
             self.cut_group_run(group_name, Stopper::FileChange);

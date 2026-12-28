@@ -64,35 +64,3 @@ fn every_migration_example_parses_and_validates() {
 
     assert_all_load(&configs);
 }
-
-/// Only a file change fills `${zaz:files}` and the names derived from it. A task that uses one and
-/// also runs at startup gets an empty list there, so `go test ${zaz:dirs}` fails until a save.
-///
-/// This reads the config alone. It cannot show that a command works on the files it gets.
-#[test]
-fn no_example_uses_changed_files_in_a_startup_task() {
-    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
-    let mut configs = collect_zaz_tomls(&docs.join("examples"));
-    configs.extend(collect_zaz_tomls(&docs.join("migration")));
-
-    let mut offenders = Vec::new();
-    for path in &configs {
-        let config = zaz_config::load(path).unwrap();
-        for group in &config.groups {
-            for task in group.tasks.iter().filter(|task| !task.on_change_only) {
-                let uses_changed_files = zaz_vars::references(&task.command)
-                    .iter()
-                    .any(|name| zaz_vars::FILE_CONTEXT_BUILTINS.contains(name));
-
-                if uses_changed_files {
-                    offenders.push(format!("{}: {}", path.display(), task.command));
-                }
-            }
-        }
-    }
-
-    assert!(
-        offenders.is_empty(),
-        "these tasks run at startup with no changed files: {offenders:#?}",
-    );
-}

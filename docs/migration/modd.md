@@ -193,8 +193,8 @@ patterns = ["**/*.go"]
   silence = "all"
 ```
 
-`go fmt ./...` replaces `@mods` here, because `${zaz:files}` is empty at
-startup. See [Variables](#variables).
+`go fmt ./...` replaces `@mods` here, because `go fmt` takes files from only one
+directory at a time.
 
 `silence` accepts a finer split than modd's binary `+silent`: `"stdout"`
 and `"stderr"` hide one stream and show the other. Silenced output is hidden
@@ -289,7 +289,6 @@ patterns = ["src/**/*.js"]
 
   [[group.task]]
   command = "${bin}/eslint ${zaz:files}"
-  on_change_only = true
 ```
 
 Built-in variable mapping:
@@ -301,13 +300,9 @@ Built-in variable mapping:
 | `@confdir` | `${zaz:root}` |
 
 On its first run, modd fills `@mods` with every matching file, and `@dirmods`
-with every directory that holds one. `${zaz:files}` and `${zaz:dirs}` are empty
-on any run that no file change started, startup included. Convert such a
-command in one of two ways:
-
-- Name the whole tree when the tool can, such as `go test ./...` for
-  `go test @dirmods`. This keeps modd's full first run.
-- Set `on_change_only = true`, as above. The task then skips startup.
+with every directory that holds one. zaz does the same on every run that no file
+change started, a restart included. That needs a zaz newer than v2026.12.1. The
+paths are absolute, where modd's are relative.
 
 `${zaz:files}` and `${zaz:dirs}` shell-quote their values, so paths with
 spaces or shell metacharacters survive interpolation. modd's `@mods`
@@ -553,7 +548,8 @@ ui/package.json {
 The two `**/*.go` blocks consolidate into named test and build groups
 linked by `depends_on`, the two `ui/package.json` blocks fold into a
 single `ui` group, and the standalone proxy uses empty patterns.
-`go test ./...` replaces `@dirmods`, as [Variables](#variables) explains. The
+`go test ./...` replaces `@dirmods`, so that a save also tests the packages that
+import the changed one. The
 final file lives at [modd-example/zaz.toml](modd-example/zaz.toml) and
 is exercised by `tests/example_configs.rs`.
 

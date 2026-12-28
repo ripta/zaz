@@ -54,44 +54,45 @@ impl Engine {
 
             if group.config.tasks.iter().any(|t| t.name() == task_name) {
                 let rerun = group.restart.reruns.entry(task_name).or_default();
-                rerun.files = files.into_iter().collect();
+                rerun.files = files;
             }
         }
     }
 
-    /// The changed files a rerun of the task expands with now: those of an owed rerun, of the run
-    /// in flight, and of the rerun queued behind it, in that order.
-    pub(super) fn rerun_files(&self, group_name: &str, task_name: &str) -> Vec<PathBuf> {
+    /// The files a rerun of the task covers now: those of an owed rerun, of the run in flight, and
+    /// of the rerun queued behind it, in that order. With none of those, it covers every file.
+    pub(super) fn rerun_files(&self, group_name: &str, task_name: &str) -> RunFiles {
         let task_id = format!("{group_name}:{task_name}");
-        let mut files = IndexSet::new();
-
-        if let Some(rerun) = self
+        let owed = self
             .groups
             .get(group_name)
             .and_then(|group| group.restart.reruns.get(task_name))
-        {
-            files.extend(rerun.files.iter().cloned());
-        }
-        if let Some(run) = self.runs.get(&task_id) {
-            files.extend(run.files.iter().cloned());
-        }
-        if let Some(queued) = self.pending_tasks.get(&task_id) {
-            files.extend(queued.iter().cloned());
-        }
+            .map(|rerun| &rerun.files);
+        let running = self.runs.get(&task_id).map(|run| &run.files);
+        let queued = self.pending_tasks.get(&task_id);
 
-        files.into_iter().collect()
+        [owed, running, queued]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .reduce(|mut files, more| {
+                files.join(&more);
+                files
+            })
+            .unwrap_or_default()
     }
 
-    /// The variables and changed files that a run of the group starts the task with.
+    /// The files that a run of the group starts the task for.
     ///
     /// A task that is idle takes the rerun a restart owes it, so its files come ahead of the
-    /// trigger's. A running task leaves the record to [`Engine::queue_rerun`].
-    pub(super) fn start_inputs(
+    /// trigger's changed files. A running task leaves the record to [`Engine::queue_rerun`].
+    pub(super) fn start_files(
         &mut self,
         group_name: &str,
-        task_name: &str,
+        task: &TaskCommand,
         trigger_ctx: &TriggerContext,
-    ) -> (Context, Vec<PathBuf>) {
+    ) -> RunFiles {
+        let task_name = task.name();
         let task_id = format!("{group_name}:{task_name}");
         let owed = if self.running_tasks.contains(&task_id) {
             None
@@ -100,17 +101,13 @@ impl Engine {
         };
 
         let Some(owed) = owed else {
-            return (
-                trigger_ctx.vars.clone(),
-                trigger_ctx.changed_files().to_vec(),
-            );
+            return trigger_ctx.run_files(task);
         };
 
         let mut files = owed.files;
-        files.extend(trigger_ctx.changed_files().iter().cloned());
-        let files: Vec<PathBuf> = files.into_iter().collect();
+        files.join_changed(&trigger_ctx.run_files(task));
 
-        (self.vars_with_files(files.clone()), files)
+        files
     }
 
     pub(super) fn owes_rerun(&self, group_name: &str, task_name: &str) -> bool {
@@ -140,11 +137,7 @@ impl Engine {
     }
 
     /// Take the owed rerun that starts as the run of its task ends, and return its files.
-    pub(super) fn take_due_rerun(
-        &mut self,
-        group_name: &str,
-        task_name: &str,
-    ) -> Option<IndexSet<PathBuf>> {
+    pub(super) fn take_due_rerun(&mut self, group_name: &str, task_name: &str) -> Option<RunFiles> {
         if !self.owed_rerun_mut(group_name, task_name)?.due {
             return None;
         }
@@ -154,12 +147,7 @@ impl Engine {
     }
 
     /// Put back a due rerun that has to wait after all, for the group's next run.
-    pub(super) fn keep_owed_rerun(
-        &mut self,
-        group_name: &str,
-        task_name: &str,
-        files: IndexSet<PathBuf>,
-    ) {
+    pub(super) fn keep_owed_rerun(&mut self, group_name: &str, task_name: &str, files: RunFiles) {
         if let Some(group) = self.groups.get_mut(group_name) {
             let rerun = OwedRerun { files, due: false };
             group.restart.reruns.insert(task_name.to_string(), rerun);
@@ -880,14 +868,15 @@ mod tests {
     }
 
     /// The files queued behind a run in its limit stop, or behind one already over, wait with the
-    /// rerun in a waiting group.
+    /// rerun in a waiting group. The task is `on_change_only`, since a reload reruns any other task
+    /// for every file.
     #[tokio::test]
     async fn a_waiting_group_keeps_the_queued_files_of_a_run_it_could_not_stop() {
         for at_its_limit in [true, false] {
             let probes = Probes::new();
             let gate = probes.dir.path().join("gate");
             touch(&gate);
-            let b = group_with("b", &["a"], vec![probes.task("build")]);
+            let b = group_with("b", &["a"], vec![probes.on_change("build")]);
             probes.touch("build", "go");
             let a = gated_a(&gate);
             let mut engine = started_engine(vec![a.clone(), b.clone()]).await;
@@ -895,7 +884,7 @@ mod tests {
 
             probes.remove("build", "go");
             save(&mut engine, "one.b").await;
-            probes.started(&mut engine, "build", 2).await;
+            probes.started(&mut engine, "build", 1).await;
             save(&mut engine, "two.b").await;
             if at_its_limit {
                 apply(&mut engine, vec![a.clone(), past_its_limit(&b)]).await;
@@ -922,8 +911,11 @@ mod tests {
             settle(&mut engine, &["a", "b"]).await;
             tick(&mut engine, 5).await;
             let runs = probes.runs("build");
-            assert_eq!(runs.len(), 3, "{runs:?}");
-            assert!(runs[2].contains("one.b") && runs[2].contains("two.b"));
+            assert_eq!(runs.len(), 2, "{runs:?}");
+            assert!(
+                runs[1].contains("one.b") && runs[1].contains("two.b"),
+                "{at_its_limit}: {runs:?}"
+            );
 
             engine.shutdown().await.unwrap();
         }

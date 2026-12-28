@@ -13,8 +13,8 @@ patterns = []
   name = "cloud-sql-proxy"
   command = "cloud-sql-proxy"
 
-# Run the test suite. `./...` replaces modd's `@dirmods`, because `${zaz:dirs}`
-# is empty at startup. Go caches the packages a change does not affect.
+# Run the test suite. `./...` replaces modd's `@dirmods`, so that a save also
+# tests the packages that import the changed one. Go caches the others.
 [[group]]
 name = "go-test"
 patterns = ["**/*.go"]

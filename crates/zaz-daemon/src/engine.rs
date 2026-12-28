@@ -25,12 +25,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Notify};
-use zaz_config::{Config, Group, LogFormat, LogStorageBackend, RestartHold};
+use zaz_config::{Config, Group, LogFormat, LogStorageBackend, RestartHold, TaskCommand};
 use zaz_process::{
     describe_signal, CancelHandle, CommandOutput, Executor, ExpiredDeadline, GroupRegistry,
     HookOutputGuard, HookRun, KillAction, LiveSilence, OutputLine, OutputPipes, ProcessError,
-    ReadyPoll, Reservation, RunStop, Service, StopEscalation, TaskRunner, KILL_GRACE,
-    TERMINATE_GRACE,
+    ReadyPoll, Reservation, RunStop, Service, StopEscalation, KILL_GRACE, TERMINATE_GRACE,
 };
 use zaz_vars::Context;
 use zaz_watch::{FileEvent, PatternSet, Watcher, WatcherConfig};
@@ -43,6 +42,7 @@ mod limits;
 mod notices;
 mod reruns;
 mod restarts;
+mod run_files;
 mod starts;
 mod walk_schedule;
 
@@ -52,6 +52,7 @@ use holds::Hold;
 use lifetimes::{Lifetime, Recording};
 use limits::{RunRecord, RunWatch, StopReason, WARN_AFTER};
 use restarts::{Failure, RestartState};
+use run_files::{CommandText, RunFiles};
 use starts::{group_holds, PendingStart, StartChain, StartPhase};
 
 const SERVICE_START_TASK_ID: &str = "__service_start__";
@@ -109,10 +110,8 @@ struct TaskExecutionContext {
     task_name: String,
     /// Build generation of the group at spawn.
     generation: u64,
-    /// Command to execute.
-    command: String,
-    /// The command as the config has it, which is what a run record carries.
-    written: String,
+    /// Command to execute. A run record carries it as the config has it.
+    command: CommandText,
     /// When the run started, as the task's state has it.
     started_at: EpochMillis,
     /// Where the record of the run goes.
@@ -371,20 +370,26 @@ fn task_output_line(
 /// Execute a single task in a spawned task.
 /// Sends logs via log_tx and returns completion result.
 async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> TaskCompletion {
-    let task_runner = TaskRunner::new(ctx.executor);
-
     tracing::info!(task = %ctx.task_name, "running task");
-
-    // Send "running" log
-    let _ = log_tx
-        .send(
-            LogLine::daemon(&ctx.task_name, format!("running: {}", ctx.command))
-                .with_group(ctx.group_name.clone()),
-        )
-        .await;
 
     let start = std::time::Instant::now();
     let _ = ctx.watch.marks.started.set(tokio::time::Instant::now());
+
+    let written = ctx.command.written.clone();
+    let command = ctx
+        .command
+        .resolve(&ctx.groups, &mut ctx.watch.restart)
+        .await;
+
+    // Send "running" log
+    if let Ok(Some(command)) = &command {
+        let _ = log_tx
+            .send(
+                LogLine::daemon(&ctx.task_name, format!("running: {}", command.shown))
+                    .with_group(ctx.group_name.clone()),
+            )
+            .await;
+    }
 
     // Create channel for streaming output
     let (output_tx, mut output_rx) = mpsc::unbounded_channel::<OutputLine>();
@@ -398,9 +403,15 @@ async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> T
     let spawned = if ctx.groups.is_stopping() || ctx.watch.claim_unspawned_restart() {
         Ok(None)
     } else {
-        task_runner
-            .spawn_streaming(&ctx.command)
-            .map(|run| Some(run.tracked_in(&ctx.groups)))
+        match command {
+            Ok(Some(command)) => ctx
+                .executor
+                .spawn_streaming(&command.text)
+                .map(|run| Some(run.tracked_in(&ctx.groups)))
+                .map_err(|e| command.spawn_error(e, ctx.executor.env())),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        }
     };
     let stopper = match &spawned {
         Ok(Some(run)) => run.stopper(),
@@ -475,7 +486,7 @@ async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> T
                         kind: RecordKind::Task,
                         group: ctx.group_name.clone(),
                         name: ctx.task_name.clone(),
-                        command: Some(ctx.written.clone()),
+                        command: Some(written.clone()),
                         started: ctx.started_at,
                         finished: finished_at,
                         duration,
@@ -582,12 +593,6 @@ async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> T
             }
         }
     }
-}
-
-/// A task's command as the config has it, and as it runs.
-struct CommandText {
-    written: String,
-    expanded: String,
 }
 
 /// What a run record says of a task's end. None for a run that was never attempted.
@@ -1378,8 +1383,9 @@ impl fmt::Display for RestartScope {
 pub struct TriggerContext {
     /// The source of this trigger.
     pub source: TriggerSource,
-    /// Variable expansion context for commands.
-    pub vars: Context,
+    /// Whether a file change's run also stands for one that no change started, such as a startup
+    /// run that the group still owed. Its startup tasks then cover every file.
+    pub joins_full_run: bool,
     /// Whether to run `on_change_only` tasks.
     ///
     /// - `true` for file change triggers (run all tasks including on_change_only)
@@ -1408,6 +1414,18 @@ impl TriggerContext {
             TriggerSource::FileChange { files } => files,
             _ => &[],
         }
+    }
+
+    /// The files a run of `task` under this trigger covers.
+    ///
+    /// An `on_change_only` task takes no part in a run without a change, so it missed none.
+    fn run_files(&self, task: &TaskCommand) -> RunFiles {
+        let mut covered = RunFiles::changed(self.changed_files().to_vec());
+        if self.joins_full_run && !task.on_change_only {
+            covered.join(&RunFiles::every());
+        }
+
+        covered
     }
 }
 
@@ -1506,10 +1524,10 @@ pub struct Engine {
 
     /// Tasks that need to re-run after their current execution completes, one rerun per task.
     ///
-    /// Each holds the changed files of every save that queued it, in first-seen order without
-    /// duplicates. The rerun expands `${zaz:files}` and the names derived from it with them, so a
-    /// file saved during a run is not skipped. A rerun queued only by other triggers holds none.
-    pending_tasks: HashMap<String, IndexSet<PathBuf>>,
+    /// Each holds the files that everything that queued it covers. The rerun expands
+    /// `${zaz:files}` and the names derived from it with them, so a file saved during a run is not
+    /// skipped.
+    pending_tasks: HashMap<String, RunFiles>,
 
     /// Dependency resolver for managing group dependencies and waiting state.
     dependency_resolver: DependencyResolver,
@@ -2756,19 +2774,20 @@ impl Engine {
             .collect();
 
         for group_name in &waiting {
-            let files = self.files_for_group(group_name, &events);
+            let files = RunFiles::changed(self.files_for_group(group_name, &events));
             self.fold_change(group_name, &files);
             self.cut_group_run(group_name, Stopper::FileChange);
         }
 
         for group_name in targets.iter().filter(|group| !waiting.contains(*group)) {
-            let files = self.files_for_group(group_name, &events);
+            let files = RunFiles::changed(self.files_for_group(group_name, &events));
 
             // A change that waited and has not been released yet joins this run.
-            let files = self.take_waiting_change(group_name, &files);
-            let trigger_ctx = self.file_change_context(files);
+            let files = self.take_waiting_change(group_name, files);
+            let mut trigger_ctx = self.file_change_context(files);
 
             if self.take_left_to_batch(group_name) {
+                trigger_ctx.joins_full_run = true;
                 self.run_gated(std::slice::from_ref(group_name), &trigger_ctx, chain)
                     .await;
             } else {
@@ -2852,7 +2871,7 @@ impl Engine {
             match self.gate(group_name) {
                 Gate::Run => {
                     // A change that waited through the apply runs now, and cascades as a change.
-                    let waited = self.waiting_change_context(group_name);
+                    let waited = self.gated_change_context(group_name);
                     let trigger_ctx = waited.as_ref().unwrap_or(trigger_ctx);
 
                     if !trigger_ctx.should_cascade
@@ -3050,10 +3069,8 @@ impl Engine {
             self.note_task_in_run(group_name, task.name(), &task.command);
 
             // Expand variables in command
-            let (vars, files) = self.start_inputs(group_name, task.name(), trigger_ctx);
-            let expander = zaz_vars::Expander::new(&vars);
-            let files = files.as_slice();
-            let command = match expander.expand(&task.command) {
+            let files = self.start_files(group_name, task, trigger_ctx);
+            let command = match self.command_for(group_name, &task.command, &files) {
                 Ok(cmd) => cmd,
                 Err(e) => {
                     self.fail_task_start(
@@ -3061,7 +3078,7 @@ impl Engine {
                         task.name(),
                         &task.command,
                         &e.to_string(),
-                        files,
+                        &files,
                     );
                     continue;
                 }
@@ -3070,13 +3087,10 @@ impl Engine {
             self.spawn_task(
                 group_name,
                 task.name(),
-                CommandText {
-                    written: task.command.clone(),
-                    expanded: command,
-                },
+                command,
                 executors[idx].clone(),
                 task.silence,
-                files,
+                &files,
             );
         }
 
@@ -3113,7 +3127,7 @@ impl Engine {
         task_name: &str,
         written: &str,
         error: &str,
-        files: &[PathBuf],
+        files: &RunFiles,
     ) {
         let task_id = format!("{}:{}", group_name, task_name);
 
@@ -3187,25 +3201,24 @@ impl Engine {
         });
     }
 
-    /// Queue one rerun of a running task, and add `files` to the changed files it will expand
-    /// with.
+    /// Queue one rerun of a running task, and add `files` to the files it will cover.
     ///
     /// A rerun that a restart already owes the task is that one rerun, and is due now.
-    fn queue_rerun(&mut self, group_name: &str, task_name: &str, files: &[PathBuf]) {
+    fn queue_rerun(&mut self, group_name: &str, task_name: &str, files: &RunFiles) {
         let task_id = format!("{}:{}", group_name, task_name);
 
         tracing::debug!(task_id = %task_id, "task already running, queuing for later");
 
         if let Some(rerun) = self.owed_rerun_mut(group_name, task_name) {
-            rerun.files.extend(files.iter().cloned());
+            rerun.files.join_changed(files);
             rerun.due = true;
             return;
         }
 
         self.pending_tasks
             .entry(task_id)
-            .or_default()
-            .extend(files.iter().cloned());
+            .and_modify(|queued| queued.join(files))
+            .or_insert_with(|| files.clone());
     }
 
     /// Spawn a single task if not already running.
@@ -3219,7 +3232,7 @@ impl Engine {
         command: CommandText,
         executor: Executor,
         silence: zaz_config::Silence,
-        files: &[PathBuf],
+        files: &RunFiles,
     ) {
         self.ready_notice_owed = true;
 
@@ -3248,8 +3261,7 @@ impl Engine {
             group_name: group_name.to_string(),
             task_name: task_name.to_string(),
             generation,
-            command: command.expanded,
-            written: command.written,
+            command,
             started_at,
             recorder: self.recorder.clone(),
             stop_cause: self.stop_cause.clone(),
@@ -3609,9 +3621,13 @@ impl Engine {
                 tracing::info!(task_id = %completion.task_id, "re-running pending task");
 
                 let asked_by_change = pending.is_some();
-                let mut files = owed.clone().unwrap_or_default();
-                files.extend(pending.into_iter().flatten());
-                let files: Vec<PathBuf> = files.into_iter().collect();
+                let files = match (owed.clone(), pending) {
+                    (Some(mut owed), Some(pending)) => {
+                        owed.join_changed(&pending);
+                        owed
+                    }
+                    (owed, pending) => owed.or(pending).unwrap_or_default(),
+                };
 
                 // A restart's own rerun starts in a waiting group too, when the restart ran the
                 // group past its gate.
@@ -3648,20 +3664,15 @@ impl Engine {
                         .enumerate()
                         .find(|(_, t)| t.name() == task_name)
                     {
-                        let context = self.vars_with_files(files.clone());
-                        let expander = zaz_vars::Expander::new(&context);
                         let written = task.command.clone();
                         let silence = task.silence;
-                        match expander.expand(&written) {
+                        match self.command_for(group_name, &written, &files) {
                             Ok(command) => {
                                 let task_executor = group.task_executor(task_idx);
                                 self.spawn_task(
                                     group_name,
                                     task_name,
-                                    CommandText {
-                                        written,
-                                        expanded: command,
-                                    },
+                                    command,
                                     task_executor,
                                     silence,
                                     &files,
@@ -4992,15 +5003,12 @@ impl Engine {
 
             // Expanded ahead of the stop, so a command that will not expand stops nothing.
             let files = self.rerun_files(group_name, process_name);
-            let vars = self.vars_with_files(files.clone());
-            let expander = zaz_vars::Expander::new(&vars);
-            let command = expander
-                .expand(&task_config.command)
+            let command = self
+                .command_for(group_name, &task_config.command, &files)
                 .map_err(|e| DaemonError::VarExpansion(e.to_string()))?;
 
             let executor = group.task_executor(task_idx);
             let silence = task_config.silence;
-            let written = task_config.command.clone();
 
             self.stop_runs_for_restart(&scope);
             self.cut_group_run(group_name, Stopper::Restart);
@@ -5012,17 +5020,7 @@ impl Engine {
             }
 
             // Spawn task in background (same as restart_group) for proper log streaming
-            self.spawn_task(
-                group_name,
-                process_name,
-                CommandText {
-                    written,
-                    expanded: command,
-                },
-                executor,
-                silence,
-                &files,
-            );
+            self.spawn_task(group_name, process_name, command, executor, silence, &files);
 
             if let Some(group) = self.groups.get_mut(group_name) {
                 let trigger = lifetimes::start_trigger(group, &trigger_ctx);
@@ -5398,12 +5396,9 @@ impl Engine {
 
     /// Create a trigger context for initial startup.
     fn startup_context(&self) -> TriggerContext {
-        let config_dir = self.config_path.parent().unwrap_or(Path::new("."));
         TriggerContext {
             source: TriggerSource::Startup,
-            vars: Context::new()
-                .with_variables(self.config.variables.clone())
-                .with_root(config_dir.to_path_buf()),
+            joins_full_run: false,
             run_on_change_tasks: false, // Don't run on_change_only tasks during startup
             should_cascade: true,
             acts_at_once: false,
@@ -5423,12 +5418,12 @@ impl Engine {
     }
 
     /// Create a trigger context for file change events.
-    fn file_change_context(&self, files: Vec<PathBuf>) -> TriggerContext {
+    fn file_change_context(&self, files: RunFiles) -> TriggerContext {
         TriggerContext {
+            joins_full_run: files.covers_every(),
             source: TriggerSource::FileChange {
-                files: files.clone(),
+                files: files.into_changed(),
             },
-            vars: self.vars_with_files(files),
             run_on_change_tasks: true, // Run all tasks including on_change_only
             should_cascade: true,
             acts_at_once: false,
@@ -5439,14 +5434,11 @@ impl Engine {
 
     /// Create a trigger context for manual restart requests.
     fn manual_restart_context(&self, scope: RestartScope) -> TriggerContext {
-        let config_dir = self.config_path.parent().unwrap_or(Path::new("."));
         let acts_at_once = !matches!(scope, RestartScope::All);
         let skips_hold = !matches!(scope, RestartScope::Process { .. });
         TriggerContext {
             source: TriggerSource::ManualRestart { scope },
-            vars: Context::new()
-                .with_variables(self.config.variables.clone())
-                .with_root(config_dir.to_path_buf()),
+            joins_full_run: false,
             run_on_change_tasks: false, // Don't run on_change_only tasks for manual restarts
             should_cascade: true,       // Manual restarts cascade to dependents
             // A restart of every group orders them as a start does, so none of them jumps ahead.
@@ -5458,16 +5450,13 @@ impl Engine {
 
     /// Create a trigger context for config reload execution.
     fn reload_context(&self, diff: &ConfigDiff) -> TriggerContext {
-        let config_dir = self.config_path.parent().unwrap_or(Path::new("."));
         TriggerContext {
             source: TriggerSource::ConfigReload {
                 added: diff.added.len(),
                 removed: diff.removed.len(),
                 modified: diff.modified.len(),
             },
-            vars: Context::new()
-                .with_variables(self.config.variables.clone())
-                .with_root(config_dir.to_path_buf()),
+            joins_full_run: false,
             run_on_change_tasks: false, // Don't run on_change_only tasks during reload
             should_cascade: false,      // Reload only executes added/modified groups directly
             acts_at_once: false,
@@ -5478,16 +5467,13 @@ impl Engine {
 
     /// The reload context for groups a reload left to a held batch that no longer matched them.
     fn released_reload_context(&self, modified: usize) -> TriggerContext {
-        let config_dir = self.config_path.parent().unwrap_or(Path::new("."));
         TriggerContext {
             source: TriggerSource::ConfigReload {
                 added: 0,
                 removed: 0,
                 modified,
             },
-            vars: Context::new()
-                .with_variables(self.config.variables.clone())
-                .with_root(config_dir.to_path_buf()),
+            joins_full_run: false,
             run_on_change_tasks: false,
             should_cascade: false,
             acts_at_once: false,
@@ -5500,14 +5486,11 @@ impl Engine {
     ///
     /// It rebuilds like a reload does, so it neither runs `on_change_only` tasks nor cascades.
     fn env_change_context(&self, diff: &ConfigDiff) -> TriggerContext {
-        let config_dir = self.config_path.parent().unwrap_or(Path::new("."));
         TriggerContext {
             source: TriggerSource::EnvChange {
                 modified: diff.modified.len(),
             },
-            vars: Context::new()
-                .with_variables(self.config.variables.clone())
-                .with_root(config_dir.to_path_buf()),
+            joins_full_run: false,
             run_on_change_tasks: false,
             should_cascade: false,
             acts_at_once: false,
@@ -5518,14 +5501,11 @@ impl Engine {
 
     /// Create a trigger context for when a dependency becomes ready.
     fn dependency_ready_context(&self, completed_group: &str) -> TriggerContext {
-        let config_dir = self.config_path.parent().unwrap_or(Path::new("."));
         TriggerContext {
             source: TriggerSource::DependencyReady {
                 completed_group: completed_group.to_string(),
             },
-            vars: Context::new()
-                .with_variables(self.config.variables.clone())
-                .with_root(config_dir.to_path_buf()),
+            joins_full_run: false,
             run_on_change_tasks: false, // Don't run on_change_only for dependency triggers
             should_cascade: true,
             acts_at_once: false,
@@ -5536,14 +5516,11 @@ impl Engine {
 
     /// Create a trigger context for service restart cascades.
     fn service_restart_context(&self, source_group: &str) -> TriggerContext {
-        let config_dir = self.config_path.parent().unwrap_or(Path::new("."));
         TriggerContext {
             source: TriggerSource::ServiceRestart {
                 group: source_group.to_string(),
             },
-            vars: Context::new()
-                .with_variables(self.config.variables.clone())
-                .with_root(config_dir.to_path_buf()),
+            joins_full_run: false,
             run_on_change_tasks: false, // Re-run startup tasks only
             should_cascade: true,
             acts_at_once: false,
@@ -5608,7 +5585,7 @@ impl Engine {
             return;
         }
 
-        let waited = self.waiting_change_context(group_name);
+        let waited = self.gated_change_context(group_name);
         let kept = self
             .groups
             .get(group_name)
@@ -12309,8 +12286,7 @@ command = "true"
             group_name: "g".to_string(),
             task_name: "t".to_string(),
             generation: engine.groups["g"].generation,
-            command: "true".to_string(),
-            written: "true".to_string(),
+            command: engine.command_for("g", "true", &RunFiles::every()).unwrap(),
             started_at: EpochMillis::now(),
             recorder: Recorder::default(),
             stop_cause: Arc::default(),
@@ -12319,7 +12295,14 @@ command = "true"
             _reservation: registry.reserve(),
             groups: registry,
             clock: clock.clone(),
-            watch: RunRecord::new("g", "t", limits::RunLimit::Auto, &[], WARN_AFTER).1,
+            watch: RunRecord::new(
+                "g",
+                "t",
+                limits::RunLimit::Auto,
+                &RunFiles::every(),
+                WARN_AFTER,
+            )
+            .1,
             console: None,
             notifier: engine.notifier.clone(),
         };

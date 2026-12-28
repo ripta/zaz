@@ -8,7 +8,6 @@
 //! Every stop of one run goes through its worker, which sends both signals. A restart never signals
 //! a run itself, since the worker alone arms the SIGKILL.
 
-use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -17,6 +16,7 @@ use tokio::time::Instant;
 use zaz_config::{Config, RunTimeout};
 use zaz_process::{RunStop, TERMINATE_GRACE};
 
+use super::run_files::RunFiles;
 use super::Engine;
 
 /// What `"auto"` means today. The keyword is the contract, not this value.
@@ -118,8 +118,8 @@ pub(super) struct RunRecord {
     /// anew.
     restart: watch::Sender<bool>,
 
-    /// The changed files the run was started with. A restart's rerun expands with them again.
-    pub(super) files: Vec<PathBuf>,
+    /// The files the run was started for. A restart's rerun covers them again.
+    pub(super) files: RunFiles,
 
     pub(super) marks: Arc<RunMarks>,
 }
@@ -130,7 +130,7 @@ impl RunRecord {
         group: &str,
         task: &str,
         limit: RunLimit,
-        files: &[PathBuf],
+        files: &RunFiles,
         warn_after: Duration,
     ) -> (Self, RunWatch) {
         let (bound, bound_listener) = watch::channel(Bound {
@@ -144,7 +144,7 @@ impl RunRecord {
             start_limit: limit,
             bound,
             restart,
-            files: files.to_vec(),
+            files: files.clone(),
             marks: Arc::default(),
         };
         let watch = RunWatch {
