@@ -21,6 +21,12 @@
 # between steps, so CARGO_HOME, RUSTUP_HOME, and the rumdl cache are pinned
 # under /workspace to make them cacheable.
 #
+# User:
+#
+#   - The CI and CI-macOS steps run as uid 1000. Root ignores file modes, so a
+#     test of a refused file or directory proves nothing as root.
+#     Restore-Cache gives that uid /workspace.
+#
 # macOS cross-compile check:
 #
 #   - The CI-macOS step cross-compiles the workspace for aarch64-apple-darwin
@@ -85,6 +91,9 @@ steps:
         mkdir -p /workspace/macos-sdk
         tar -xJf /workspace/macos-sdk.tar.xz -C /workspace/macos-sdk --strip-components=1
 
+        # Last, so that it covers the source, the cache, and the SDK.
+        chown -R 1000:1000 /workspace
+
   - id: CI
     name: 'rust:1-trixie'
     env:
@@ -100,12 +109,14 @@ steps:
       - |
         set -e
         export PATH="$$CARGO_HOME/bin:$$PATH"
+        useradd --uid 1000 --create-home ci
+        as_ci=(setpriv --reuid=ci --regid=ci --init-groups env HOME=/home/ci USER=ci)
         # Tag builds skip `make ci`; the tagged commit already passed it on main.
         if [[ -n "$TAG_NAME" ]]; then
           echo "Tag build; building and staging Linux release binary"
-          make dist-linux DIST_DIR=/workspace/dist
+          "$${as_ci[@]}" make dist-linux DIST_DIR=/workspace/dist
         else
-          make ci
+          "$${as_ci[@]}" make ci
         fi
 
   - id: CI-macOS
@@ -121,11 +132,13 @@ steps:
       - |
         set -e
         export PATH="$$CARGO_HOME/bin:$$PATH"
+        useradd --uid 1000 --create-home ci
+        as_ci=(setpriv --reuid=ci --regid=ci --init-groups env HOME=/home/ci USER=ci)
         if [[ -n "$TAG_NAME" ]]; then
           echo "Tag build; building and staging macOS release binary"
-          make dist-macos DIST_DIR=/workspace/dist
+          "$${as_ci[@]}" make dist-macos DIST_DIR=/workspace/dist
         else
-          make build-macos
+          "$${as_ci[@]}" make build-macos
         fi
 
   - id: Save-Cache
