@@ -348,20 +348,19 @@ fn a_busy_store_is_written_once_it_is_free() {
     assert_eq!(fixture.names(), ["a"]);
 }
 
+/// A file stands where the store's directory goes, which stops every user. A mode would not stop
+/// root, which CI runs as.
 #[test]
-fn a_read_only_state_directory_is_retried_until_it_can_be_written() {
+fn a_store_that_cannot_be_made_is_retried_until_it_can_be() {
     let fixture = Fixture::new();
-    let locked = |mode| {
-        std::fs::set_permissions(fixture.dir.path(), std::fs::Permissions::from_mode(mode))
-            .unwrap();
-    };
-    locked(0o500);
+    let in_the_way = fixture.dir.path().join("zaz");
+    std::fs::write(&in_the_way, "").unwrap();
 
     let recorder = fixture.recorder(quick());
     recorder.record(run("g", "a"));
     eventually("the open to fail", || recorder.unavailable().is_some());
 
-    locked(0o700);
+    std::fs::remove_file(&in_the_way).unwrap();
     eventually("the record to be written", || recorder.counts() == (0, 0));
     assert_eq!(fixture.names(), ["a"]);
 }
