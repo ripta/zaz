@@ -16,6 +16,8 @@
 use crate::error::DaemonError;
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
+use nix::sys::signal::{kill, Signal};
+use nix::unistd::Pid;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -148,6 +150,28 @@ impl LockHolder {
 
         Some(Self { pid })
     }
+
+    /// Send SIGTERM to this holder, if it still holds `socket_path`'s lock. Returns whether the
+    /// signal went out.
+    ///
+    /// `server_pid` is who the system says serves the socket, from [`Client::server_pid`]. The lock
+    /// file alone is not enough: a daemon in a container writes the pid it has there, which is
+    /// another process here.
+    ///
+    /// [`Client::server_pid`]: crate::Client::server_pid
+    pub fn terminate(self, socket_path: &Path, server_pid: Option<u32>) -> bool {
+        if server_pid != Some(self.pid)
+            || !DaemonLock::is_held(socket_path)
+            || Self::read(socket_path) != Some(self)
+        {
+            return false;
+        }
+
+        let Ok(pid) = i32::try_from(self.pid) else {
+            return false;
+        };
+        kill(Pid::from_raw(pid), Signal::SIGTERM).is_ok()
+    }
 }
 
 #[cfg(test)]
@@ -204,6 +228,35 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
 
         assert_eq!(DaemonLock::probe(&socket), LockProbe::Unknown);
+    }
+
+    /// Catches a signal sent on the word of the lock file alone, which can name a process that is no
+    /// daemon. The holder here is a child that only this test knows, so a wrong signal shows.
+    #[test]
+    fn only_a_holder_that_serves_the_socket_is_signalled() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let temp = TempDir::new().unwrap();
+        let socket = temp.path().join("z.sock");
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let holder = LockHolder { pid: child.id() };
+        let lock = DaemonLock::acquire(&socket).unwrap();
+        std::fs::write(lock.path(), child.id().to_string()).unwrap();
+
+        assert!(!holder.terminate(&socket, None));
+        assert!(!holder.terminate(&socket, Some(std::process::id())));
+        assert!(!LockHolder { pid: 1 }.terminate(&socket, Some(1)));
+        assert!(child.try_wait().unwrap().is_none());
+
+        assert!(holder.terminate(&socket, Some(child.id())));
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(Signal::SIGTERM as i32));
+
+        drop(lock);
+        assert!(!holder.terminate(&socket, Some(holder.pid)));
     }
 
     /// The lock follows the inode, so a socket reached through a symlinked directory shares it.

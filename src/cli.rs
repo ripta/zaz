@@ -9,6 +9,7 @@ use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{CommandFactory, Parser, Subcommand};
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(name = "zaz")]
@@ -143,6 +144,25 @@ fn suggest_current_names(mut err: clap::Error) -> clap::Error {
     err
 }
 
+/// Read a `--wait-timeout`: a whole number of seconds, or a duration such as `90s` or `1m30s`.
+fn parse_wait_timeout(value: &str) -> Result<Duration, String> {
+    let timeout = if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        let seconds = value.parse().map_err(|_| "number is too large")?;
+        Duration::from_secs(seconds)
+    } else {
+        zaz_config::parse_duration(value)?
+    };
+
+    if timeout.is_zero() {
+        return Err("must be longer than zero".to_string());
+    }
+    if Instant::now().checked_add(timeout).is_none() {
+        return Err("number is too large".to_string());
+    }
+
+    Ok(timeout)
+}
+
 /// `word` as a shell reads it back as one argument.
 fn shell_word(word: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:@%+=,".contains(c);
@@ -246,7 +266,12 @@ pub enum Commands {
     },
 
     /// Check the config, then stop the running daemon and start a new one
-    Restart,
+    Restart {
+        /// How long to wait for the old daemon to exit, such as `10`, `10s`, or `1m`. The default is
+        /// 30s, or longer when the daemon says its services need it
+        #[arg(long, value_name = "DURATION", value_parser = parse_wait_timeout)]
+        wait_timeout: Option<Duration>,
+    },
 
     /// Restart a group, or every group, and the groups that depend on it
     #[command(
@@ -288,7 +313,12 @@ pub enum Commands {
     },
 
     /// Stop the running daemon and every service and task it started
-    Stop,
+    Stop {
+        /// How long to wait for the daemon to exit, such as `10`, `10s`, or `1m`. The default is 30s,
+        /// or longer when the daemon says its services need it
+        #[arg(long, value_name = "DURATION", value_parser = parse_wait_timeout)]
+        wait_timeout: Option<Duration>,
+    },
 
     /// Reread the config, restart the groups it changes, and leave the rest running
     Reload,
@@ -364,6 +394,43 @@ mod tests {
                 ("list-default-ignores", vec!["ignores"]),
             ]
         );
+    }
+
+    /// A bare number is seconds here, and milliseconds in a config file. Catches the two being
+    /// confused, and a value that would panic or never wait.
+    #[test]
+    fn a_wait_timeout_is_whole_seconds_or_a_duration() {
+        let waits = |value: &str| {
+            ["stop", "restart"].map(|command| {
+                parse(&format!("zaz {command} --wait-timeout {value}")).map(|cli| {
+                    match cli.command {
+                        Some(
+                            Commands::Stop { wait_timeout } | Commands::Restart { wait_timeout },
+                        ) => wait_timeout,
+                        _ => None,
+                    }
+                })
+            })
+        };
+
+        for (value, seconds) in [("10", 10), ("10s", 10), ("1m", 60), ("1m30s", 90)] {
+            for wait in waits(value) {
+                assert_eq!(wait.unwrap(), Some(Duration::from_secs(seconds)), "{value}");
+            }
+        }
+
+        let most = u64::MAX.to_string();
+        let over = format!("{most}0");
+        for value in ["0", "0s", "soon", "10x", "1.5", &most, &over] {
+            for wait in waits(value) {
+                assert_eq!(wait.unwrap_err().exit_code(), 2, "{value}");
+            }
+        }
+
+        assert!(matches!(
+            parse("zaz stop").unwrap().command,
+            Some(Commands::Stop { wait_timeout: None })
+        ));
     }
 
     #[test]

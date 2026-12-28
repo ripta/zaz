@@ -20,7 +20,6 @@ mod support;
 
 use support::{own_uid, reap_daemons, run_bounded, stderr_string, stdout_string, zaz_command};
 
-const WARNING: &str = "may still be stopping its services";
 const NONE_RUNNING: &str = "no daemon is running";
 const NOTHING_STARTED: &str = "no new daemon was started";
 
@@ -121,7 +120,7 @@ enum Lock {
 
 #[derive(Debug, Clone, Copy)]
 enum OnShutdown {
-    /// Reply, then remove the socket a moment later, as a v2026.7.1 daemon does.
+    /// Reply, then remove the socket a moment later, and exit after that, as a v2026.7.1 daemon does.
     RemoveSocket,
     /// Refuse, and keep serving.
     Refuse,
@@ -133,6 +132,7 @@ enum OnShutdown {
 struct FakeDaemon {
     requests: Arc<Mutex<Vec<ApiRequest>>>,
     stop: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
     server: Option<thread::JoinHandle<()>>,
 }
 
@@ -153,9 +153,11 @@ impl FakeDaemon {
         listener.set_nonblocking(true).unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
 
         let socket = socket.to_path_buf();
         let (recorded, stopped) = (Arc::clone(&requests), Arc::clone(&stop));
+        let gone = Arc::clone(&exited);
         let server = thread::spawn(move || {
             while !stopped.load(Ordering::SeqCst) {
                 let Ok((stream, _)) = listener.accept() else {
@@ -165,9 +167,9 @@ impl FakeDaemon {
                 stream.set_nonblocking(false).unwrap();
 
                 let (socket, recorded) = (socket.clone(), Arc::clone(&recorded));
-                let stopped = Arc::clone(&stopped);
+                let (stopped, gone) = (Arc::clone(&stopped), Arc::clone(&gone));
                 thread::spawn(move || {
-                    answer(stream, &socket, on_shutdown, &recorded, &stopped);
+                    answer(stream, &socket, on_shutdown, &recorded, &stopped, &gone);
                 });
             }
         });
@@ -175,6 +177,7 @@ impl FakeDaemon {
         Self {
             requests,
             stop,
+            exited,
             server: Some(server),
         }
     }
@@ -186,6 +189,10 @@ impl FakeDaemon {
             .iter()
             .filter(|request| matches!(request, ApiRequest::Shutdown))
             .count()
+    }
+
+    fn has_exited(&self) -> bool {
+        self.exited.load(Ordering::SeqCst)
     }
 
     fn requests(&self) -> usize {
@@ -208,6 +215,7 @@ fn answer(
     on_shutdown: OnShutdown,
     recorded: &Mutex<Vec<ApiRequest>>,
     stopped: &AtomicBool,
+    exited: &AtomicBool,
 ) {
     let reader = BufReader::new(stream.try_clone().unwrap());
 
@@ -239,12 +247,17 @@ fn answer(
             thread::sleep(Duration::from_millis(500));
             std::fs::remove_file(socket).unwrap();
             stopped.store(true, Ordering::SeqCst);
+
+            // Its members or services stop after the socket is gone. The connection closes with the
+            // process.
+            thread::sleep(Duration::from_millis(500));
+            exited.store(true, Ordering::SeqCst);
+            return;
         }
     }
 }
 
-/// Catches a restart that keeps the old daemon, one that does not wait for it to exit, and one that
-/// warns about a daemon which held its lock.
+/// Catches a restart that keeps the old daemon, and one that does not wait for it to exit.
 #[test]
 fn restart_replaces_the_running_daemon() {
     let project = Project::new();
@@ -261,7 +274,6 @@ fn restart_replaces_the_running_daemon() {
         stdout.contains(&format!("daemon started (pid {new})")),
         "{stdout}"
     );
-    assert!(!stderr_string(&output).contains(WARNING));
     assert!(project.status().contains("second"), "{}", project.status());
 }
 
@@ -295,11 +307,13 @@ fn restart_starts_a_daemon_when_none_runs() {
     assert_eq!(stderr_string(&output), "");
 }
 
-/// A v2026.7.1 daemon takes no lock, and removes its socket after it replies. Catches a restart
-/// that does not warn, one that starts while that daemon still serves, and one whose new socket the
-/// old daemon removes.
+/// A v2026.7.1 daemon takes no lock, and removes its socket before it has stopped everything.
+/// Catches a restart that starts while that daemon still serves, one whose new socket the old daemon
+/// removes, and one that goes by the socket alone. The last let an old supervisor stop the members
+/// that the new one had adopted. That needs a v2026.7.1 binary, so this pins the wait that prevents
+/// it.
 #[test]
-fn restart_of_a_daemon_that_holds_no_lock_warns_and_replaces_it() {
+fn restart_of_a_daemon_that_holds_no_lock_waits_for_it_to_exit() {
     for lock in [Lock::Missing, Lock::Stale] {
         let project = Project::new();
         let fake = FakeDaemon::serve(&project.socket(), lock, OnShutdown::RemoveSocket);
@@ -308,7 +322,10 @@ fn restart_of_a_daemon_that_holds_no_lock_warns_and_replaces_it() {
         let stderr = stderr_string(&output);
 
         assert_eq!(output.status.code(), Some(0), "{lock:?}: {stderr}");
-        assert!(stderr.contains(WARNING), "{lock:?}: {stderr}");
+        assert!(
+            fake.has_exited(),
+            "{lock:?}: started before the old one exited"
+        );
         assert_eq!(fake.shutdowns(), 1, "{lock:?}");
         assert!(project.holder().is_some(), "{lock:?}: no new daemon");
         assert!(project.socket().exists(), "{lock:?}: the socket is gone");
@@ -316,8 +333,7 @@ fn restart_of_a_daemon_that_holds_no_lock_warns_and_replaces_it() {
     }
 }
 
-/// A lock file that cannot be read says nothing about the daemon. Catches a warning given on a
-/// guess. The new daemon cannot take that lock either, so the start fails, and the error must not
+/// A lock file that cannot be read says nothing about the daemon. The new daemon cannot take that lock either, so the start fails, and the error must not
 /// claim that no daemon is running.
 #[test]
 fn restart_claims_nothing_it_cannot_tell_from_an_unreadable_lock_file() {
@@ -338,7 +354,6 @@ fn restart_claims_nothing_it_cannot_tell_from_an_unreadable_lock_file() {
 
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert_eq!(fake.shutdowns(), 1, "{stderr}");
-    assert!(!stderr.contains(WARNING), "{stderr}");
     assert!(!stderr.contains(NONE_RUNNING), "{stderr}");
 }
 
@@ -420,23 +435,22 @@ fn restart_without_a_socket_flag_replaces_the_daemon_that_start_launched() {
     assert_ne!(new[0].1, old[0].1);
 }
 
-/// A daemon that replies to the stop and never gives up its socket. Catches a restart that starts
-/// over it, and a warning that calls it stopped.
+/// A daemon that replies to the stop and never exits. Catches a restart that starts over it, and an
+/// error that does not say which process is in the way.
 #[test]
-fn restart_gives_up_on_a_daemon_that_keeps_its_socket() {
+fn restart_gives_up_on_a_daemon_that_does_not_exit() {
     let project = Project::new();
     let fake = FakeDaemon::serve(&project.socket(), Lock::Missing, OnShutdown::KeepServing);
 
-    let output = project.run(&["restart"]);
+    let output = project.run(&["restart", "--wait-timeout", "1"]);
     let stderr = stderr_string(&output);
 
     assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(
-        stderr.contains("warning: the daemon that was asked to stop held no lock"),
-        "{stderr}"
+    let expected = format!(
+        "the daemon (pid {}) is still running 1s after it was asked to stop",
+        std::process::id()
     );
-    assert!(!stderr.contains("was stopped"), "{stderr}");
-    assert!(stderr.contains("the old daemon still serves"), "{stderr}");
+    assert!(stderr.contains(&expected), "{stderr}");
     assert!(stderr.contains(NOTHING_STARTED), "{stderr}");
     assert_eq!(fake.shutdowns(), 1);
     assert_eq!(project.holder(), None);
@@ -475,30 +489,6 @@ fn restart_says_that_no_daemon_runs_after_a_failed_start() {
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("env_file_missing"), "{stderr}");
     assert!(stderr.contains(NONE_RUNNING), "{stderr}");
-    assert_eq!(project.holder(), None, "{stderr}");
-}
-
-/// Catches a failed start after a daemon that held no lock, where the error no longer says that the
-/// old daemon may still be stopping its services.
-#[test]
-fn restart_says_that_the_old_daemon_may_still_stop_services_after_a_failed_start() {
-    let project = Project::new();
-    project.write_config(&format!(
-        "[settings]\nenv_file = \"absent.env\"\n\n{}",
-        config_with_group("first")
-    ));
-    let fake = FakeDaemon::serve(&project.socket(), Lock::Missing, OnShutdown::RemoveSocket);
-
-    let output = project.run(&["restart"]);
-    let stderr = stderr_string(&output);
-
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("env_file_missing"), "{stderr}");
-    assert!(
-        stderr.contains(&format!("{NONE_RUNNING}, though the old one {WARNING}")),
-        "{stderr}"
-    );
-    assert_eq!(fake.shutdowns(), 1, "{stderr}");
     assert_eq!(project.holder(), None, "{stderr}");
 }
 

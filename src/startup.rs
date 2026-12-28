@@ -11,12 +11,14 @@
 //!
 //! A daemon that finds another daemon already serving its socket exits with
 //! [`ALREADY_RUNNING_EXIT`]. Both waits report that as `Lost`, not as a crash. The launcher then
-//! finds the winner with [`wait_for_winner`], and treats it as a daemon it did not spawn.
+//! finds the winner with [`wait_for_winner`], and treats it as a daemon it did not spawn. A launcher
+//! looks with [`find_daemon`] first, which launches nothing over a daemon that holds the lock.
 //!
 //! A server too busy to take a connect is alive, and the state passes. Every wait here counts it
 //! as no answer yet, and its usual limit still ends it.
 
 use anyhow::Result;
+use std::fmt;
 use std::future::Future;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
@@ -361,17 +363,59 @@ async fn startup_outcome<P: Future<Output = DaemonAvailability>>(
     }
 }
 
-/// Wait for the daemon that won the socket to answer `Status`, for up to `timeout`.
+/// Wait for the daemon that won the socket to answer `Status`, for up to [`WINNER_WAIT`].
 ///
 /// The winner holds the socket's lock from before its probe, so it can still be binding when the
-/// loser exits. Returns `None` when nothing answers in time, and an error when zaz refuses to
-/// connect. A busy refusal is that error only when the time runs out on it.
-pub(crate) async fn wait_for_winner(
-    socket_path: &Path,
-    timeout: Duration,
-) -> Result<Option<Box<DaemonState>>, DaemonError> {
+/// loser exits. Fails when nothing answers in time, naming the process that holds the lock, and
+/// when zaz refuses to connect. A busy refusal is that error only when the time runs out on it.
+pub(crate) async fn wait_for_winner(socket_path: &Path) -> Result<Box<DaemonState>> {
     let probe = || check_daemon_availability(socket_path, Duration::from_secs(1));
-    winner_reply(probe, timeout, DAEMON_READY_INTERVAL).await
+    if let Some(state) = winner_reply(probe, WINNER_WAIT, DAEMON_READY_INTERVAL).await? {
+        return Ok(state);
+    }
+
+    match held_by(socket_path) {
+        Some(pid) => Err(silent_holder(socket_path, pid)),
+        None => anyhow::bail!(
+            "another daemon took {} first, and exited without answering; run the command again",
+            socket_path.display()
+        ),
+    }
+}
+
+/// Look for a daemon to use before launching one. Returns `None` when a launch can go ahead.
+///
+/// A held lock means a live daemon, so a launch could only lose to it. One that does not answer the
+/// first probe may be starting, stopping, or stuck. It gets [`WINNER_WAIT`] to answer or to exit.
+pub(crate) async fn find_daemon(socket_path: &Path) -> Result<Option<Box<DaemonState>>> {
+    let deadline = Instant::now() + WINNER_WAIT;
+
+    loop {
+        match check_daemon_availability(socket_path, Duration::from_secs(1)).await {
+            DaemonAvailability::Responding(state) => return Ok(Some(state)),
+            DaemonAvailability::Refused(e) => return Err(e.into()),
+            DaemonAvailability::StaleSocket | DaemonAvailability::Unreachable => {}
+        }
+
+        let Some(pid) = held_by(socket_path) else {
+            return Ok(None);
+        };
+        if Instant::now() >= deadline {
+            return Err(silent_holder(socket_path, pid));
+        }
+
+        tokio::time::sleep(DAEMON_READY_INTERVAL).await;
+    }
+}
+
+/// Who holds the socket's lock. The inner value is `None` when a daemon holds it and its pid cannot
+/// be read.
+fn held_by(socket_path: &Path) -> Option<Option<u32>> {
+    DaemonLock::is_held(socket_path).then(|| LockHolder::read(socket_path).map(|holder| holder.pid))
+}
+
+fn silent_holder(socket_path: &Path, pid: Option<u32>) -> anyhow::Error {
+    StuckDaemon::unanswered(socket_path, pid, "a status request", WINNER_WAIT).into()
 }
 
 async fn winner_reply<P: Future<Output = DaemonAvailability>>(
@@ -449,7 +493,159 @@ pub(crate) async fn request_shutdown(socket_path: &Path) -> Instant {
     Instant::now() + budget + SHUTDOWN_MARGIN
 }
 
-/// Wait for the daemon that held a socket's lock to exit, for its stop budget and a margin.
+/// How long a stop waits for the daemon, unless the user or the daemon names another time.
+const STOP_WAIT: Duration = Duration::from_secs(30);
+
+/// How long a stop waits for a daemon, counted from when the stop began.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StopWait {
+    begun: Instant,
+    limit: Duration,
+
+    /// Whether the user chose the limit, so that nothing extends it.
+    chosen: bool,
+}
+
+impl StopWait {
+    /// Start waiting, for as long as the user `asked` or for [`STOP_WAIT`].
+    pub(crate) fn begin(asked: Option<Duration>) -> Self {
+        Self {
+            begun: Instant::now(),
+            limit: asked.unwrap_or(STOP_WAIT),
+            chosen: asked.is_some(),
+        }
+    }
+
+    /// Give the daemon the `budget` it asked for, and a margin. A limit the user chose stays.
+    pub(crate) fn allow(&mut self, budget: Duration) {
+        if !self.chosen {
+            self.limit = self
+                .limit
+                .max(self.begun.elapsed() + budget + SHUTDOWN_MARGIN);
+        }
+    }
+
+    fn deadline(&self) -> Instant {
+        self.begun + self.limit
+    }
+
+    /// When to send SIGTERM to a daemon that has not answered by then.
+    fn signal_at(&self) -> Instant {
+        self.begun + self.limit / 2
+    }
+}
+
+/// A daemon that runs and does not do what a command waits for.
+#[derive(Debug)]
+pub(crate) struct StuckDaemon {
+    message: String,
+    hint: String,
+}
+
+impl StuckDaemon {
+    /// A daemon that did not answer. Without a `pid`, nothing says which process it is.
+    fn unanswered(socket_path: &Path, pid: Option<u32>, asked: &str, waited: Duration) -> Self {
+        let hint = match pid {
+            Some(pid) => format!(
+                "if it does not recover, end it with `kill -9 {pid}`, then check for services it \
+                 left running"
+            ),
+            None => format!(
+                "find the process that serves {}, and end it if it does not recover",
+                socket_path.display()
+            ),
+        };
+
+        Self {
+            message: format!(
+                "{} is running, but did not answer {asked} within {}",
+                named(socket_path, pid),
+                seconds(waited)
+            ),
+            hint,
+        }
+    }
+
+    /// A daemon that took the request to stop, and has not exited.
+    fn still_stopping(socket_path: &Path, pid: Option<u32>, waited: Duration) -> Self {
+        Self {
+            message: format!(
+                "{} is still running {} after it was asked to stop",
+                named(socket_path, pid),
+                seconds(waited)
+            ),
+            hint:
+                "it may still be stopping its services; a longer --wait-timeout gives it more time"
+                    .to_string(),
+        }
+    }
+
+    pub(crate) fn hint(&self) -> &str {
+        &self.hint
+    }
+}
+
+impl fmt::Display for StuckDaemon {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for StuckDaemon {}
+
+fn named(socket_path: &Path, pid: Option<u32>) -> String {
+    match pid {
+        Some(pid) => format!("the daemon (pid {pid})"),
+        None => format!("the daemon at {}", socket_path.display()),
+    }
+}
+
+/// `waited` in seconds, with a fraction only when there is one.
+fn seconds(waited: Duration) -> String {
+    format!("{}s", waited.as_millis() as f64 / 1000.0)
+}
+
+/// Ask a daemon to stop, and wait for its answer.
+///
+/// `holder` is the daemon that held the socket's lock when the client connected. Halfway through the
+/// wait it is sent SIGTERM, which asks for the same clean shutdown by a way that does not need the
+/// socket. Nothing is ever sent SIGKILL, since that would leave the daemon's services running.
+///
+/// Returns `None` when the daemon was signalled and then closed the connection, or refused the
+/// request because it was already stopping.
+pub(crate) async fn request_stop(
+    client: &mut Client,
+    socket_path: &Path,
+    holder: Option<LockHolder>,
+    wait: &StopWait,
+) -> Result<Option<ApiResponse>> {
+    let pid = client.server_pid();
+    let mut answer = std::pin::pin!(client.request(&ApiRequest::Shutdown));
+
+    if let Ok(answer) = tokio::time::timeout_at(wait.signal_at().into(), &mut answer).await {
+        return Ok(Some(answer?));
+    }
+
+    let signalled = holder.is_some_and(|holder| holder.terminate(socket_path, pid));
+    if signalled {
+        eprintln!(
+            "{} did not answer within {}; sent it SIGTERM",
+            named(socket_path, pid),
+            seconds(wait.limit / 2)
+        );
+    }
+
+    match tokio::time::timeout_at(wait.deadline().into(), &mut answer).await {
+        Ok(Ok(ok @ ApiResponse::Ok { .. })) => Ok(Some(ok)),
+        Ok(_) if signalled => Ok(None),
+        Ok(answer) => Ok(Some(answer?)),
+        Err(_) => {
+            Err(StuckDaemon::unanswered(socket_path, pid, "a request to stop", wait.limit).into())
+        }
+    }
+}
+
+/// Wait for the daemon that held a socket's lock to exit.
 ///
 /// The daemon is gone once the lock is free, or once a newer daemon has taken it. A pid check
 /// would not do: a daemon that exited stays a zombie until its parent reaps it. The daemon is not
@@ -457,16 +653,12 @@ pub(crate) async fn request_shutdown(socket_path: &Path) -> Instant {
 pub(crate) async fn wait_for_holder_exit(
     socket_path: &Path,
     holder: LockHolder,
-    budget: Duration,
+    wait: &StopWait,
 ) -> Result<()> {
-    let deadline = Instant::now() + budget + SHUTDOWN_MARGIN;
-
     while DaemonLock::is_held(socket_path) && LockHolder::read(socket_path) == Some(holder) {
-        if Instant::now() >= deadline {
-            anyhow::bail!(
-                "the daemon (pid {}) is still running {}s after it was asked to stop",
-                holder.pid,
-                (budget + SHUTDOWN_MARGIN).as_secs()
+        if Instant::now() >= wait.deadline() {
+            return Err(
+                StuckDaemon::still_stopping(socket_path, Some(holder.pid), wait.limit).into(),
             );
         }
 
@@ -474,6 +666,24 @@ pub(crate) async fn wait_for_holder_exit(
     }
 
     Ok(())
+}
+
+/// Wait for a daemon that was asked to stop over `client` to exit, when its lock cannot say so.
+///
+/// A v2026.7.1 daemon takes no lock. A supervisor from that version gives up its socket first, and
+/// then stops its members one at a time. A supervisor started in between would adopt members that
+/// the old one is about to stop. So this waits for the process itself, which closes the connection
+/// as it exits.
+pub(crate) async fn wait_for_unlocked_exit(
+    client: &mut Client,
+    socket_path: &Path,
+    wait: &StopWait,
+) -> Result<()> {
+    let pid = client.server_pid();
+
+    tokio::time::timeout_at(wait.deadline().into(), client.closed())
+        .await
+        .map_err(|_| StuckDaemon::still_stopping(socket_path, pid, wait.limit).into())
 }
 
 /// The file at a socket's path, which a new daemon replaces with another.
@@ -497,12 +707,12 @@ impl SocketFile {
     }
 }
 
-/// Wait for a daemon that was asked to stop to give up its socket, when its lock cannot say that it
-/// has exited.
+/// Wait for a daemon that closed its connection to give up its socket, when its lock cannot say that
+/// it has exited.
 ///
-/// A v2026.7.1 daemon takes no lock. It replies to `Shutdown` before it removes its socket, and it
-/// removes whatever is at that path by then. A daemon started too soon would be taken for the old
-/// one, or would lose its new socket. `old` is the file found before the daemon was asked to stop.
+/// A daemon that closed the connection for another reason than its exit still serves, and removes
+/// whatever is at that path later. A daemon started too soon would be taken for the old one, or
+/// would lose its new socket. `old` is the file found before the daemon was asked to stop.
 pub(crate) async fn wait_for_socket_release(socket_path: &Path, old: SocketFile) -> Result<()> {
     socket_release(socket_path, old, SHUTDOWN_MARGIN).await
 }

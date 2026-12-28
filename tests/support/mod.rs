@@ -129,7 +129,8 @@ pub fn run_bounded(command: &mut Command) -> Output {
     }
 }
 
-fn signal(name: &str, pid: u32) {
+/// Send a signal by its `kill` flag, such as `-STOP`.
+pub fn signal(name: &str, pid: u32) {
     let _ = Command::new("kill")
         .args([name, &pid.to_string()])
         .stderr(Stdio::null())
