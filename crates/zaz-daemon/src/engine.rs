@@ -4092,12 +4092,13 @@ impl Engine {
             tokio::time::sleep(POLL_INTERVAL).await;
         }
 
-        let stubborn = self.task_groups.pgids();
-        if stubborn.is_empty() {
+        // A command that is still spawning holds a place with no group yet. The kill has to reach it.
+        if self.task_groups.is_empty() {
             tracing::info!("no task is running");
             return;
         }
 
+        let stubborn = self.task_groups.pgids();
         tracing::warn!(groups = ?stubborn, "tasks ignored SIGTERM; sending SIGKILL");
         self.task_groups.kill();
 
@@ -9209,6 +9210,25 @@ command = "{body}"
         }
 
         panic!("task never recorded its process group");
+    }
+
+    /// Catches a shutdown that gives up on a command still spawning at its deadline, which would
+    /// then run on with no SIGKILL to follow.
+    #[tokio::test]
+    async fn a_command_still_spawning_at_the_stop_deadline_is_waited_for() {
+        let engine = create_test_engine(vec![]);
+        let reservation = engine.task_groups.reserve();
+
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(reservation);
+        });
+        engine
+            .wait_for_task_groups(tokio::time::Instant::now())
+            .await;
+
+        assert!(engine.task_groups.is_empty());
+        release.await.unwrap();
     }
 
     /// A task still running at shutdown is stopped with the daemon. Catches a shutdown that
