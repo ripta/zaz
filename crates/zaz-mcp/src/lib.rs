@@ -5,10 +5,12 @@
 
 mod client;
 mod error;
+mod kind;
 mod server;
 mod types;
 
 pub use error::McpError;
+pub use kind::{probe_kind, DaemonKind};
 pub use server::{run, McpRunOptions, ZazMcpServer};
 pub use types::{
     ConfigGroup, ConfigReport, ConfigService, ConfigSettings, ConfigTask, DaemonStatusReport,

@@ -411,3 +411,6 @@ loads its own environment, and merging them would put one project's key names be
 `zaz_records` also targets one member, and each member keeps its own records. Set `project`, or give
 `group` as `project/group`. A query with neither is rejected, and the error names the projects. There
 is no view across members.
+
+`project` is an error against a daemon outside a workspace, in each of these five tools. That daemon
+serves one config, so it has no other project to act on. Nothing is restarted.

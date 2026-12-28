@@ -17,7 +17,7 @@ use zaz_daemon::{
     Client, ConfigOrigin, DaemonError, DaemonHost, DaemonLock, DaemonState, DaemonTarget, Engine,
     EngineCommand, EpochMillis, LockHolder, LockProbe, Recorder, RunRecord, Server, WriterKind,
 };
-use zaz_mcp::McpError;
+use zaz_mcp::{probe_kind, DaemonKind, McpError};
 use zaz_process::{CancelHandle, DaemonLauncher, LaunchHandle, KILL_GRACE, TERMINATE_GRACE};
 
 mod env_view;
@@ -31,7 +31,7 @@ mod supervisor;
 
 use lifeline::Lifeline;
 use logfmt::{LineFormat, LogFormats, WithPid};
-use member_target::{probe_kind, resolve_member_target, DaemonKind};
+use member_target::resolve_member_target;
 use signals::{ShutdownSignal, ShutdownSignals};
 use startup::{
     busy_note, check_daemon_availability, is_already_running, lock_socket, print_load_error,

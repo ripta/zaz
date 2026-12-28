@@ -256,7 +256,7 @@ pub struct LogsRequest {
     #[serde(default)]
     pub name: Option<String>,
     /// Project token selecting one workspace member to query. Required against a
-    /// workspace supervisor; omit for a single-config daemon. A query is always
+    /// workspace supervisor; omit it outside one, where it is an error. A query is always
     /// scoped to one member, never merged across the working set.
     #[serde(default)]
     pub project: Option<String>,
@@ -275,7 +275,7 @@ pub struct LogsRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct EnvRequest {
     /// Project token selecting one workspace member. Required against a workspace supervisor;
-    /// omit for a single-config daemon.
+    /// omit it outside one, where it is an error.
     #[serde(default)]
     pub project: Option<String>,
     /// Group to report. Omit for every group.
@@ -311,7 +311,7 @@ pub struct RecordsRequest {
     #[serde(default)]
     pub name: Option<String>,
     /// Project token selecting one workspace member. Required against a workspace supervisor
-    /// unless `group` carries it; omit for a single-config daemon.
+    /// unless `group` carries it; omit it outside one, where it is an error.
     #[serde(default)]
     pub project: Option<String>,
     /// The most records to return. Unset returns 100, and never more than 1,000. 0 returns the
@@ -859,7 +859,7 @@ pub struct RestartGroupRequest {
     /// Name of the group to restart. Must match a group declared in `zaz.toml`/`zaz.json`.
     pub name: String,
     /// Project token selecting one workspace member. Set against a workspace
-    /// supervisor; omit for a single-config daemon.
+    /// supervisor; omit it outside one, where it is an error.
     #[serde(default)]
     pub project: Option<String>,
 }
@@ -872,7 +872,7 @@ pub struct RestartProcessRequest {
     /// Process name. Matches the `name` field of a task or service entry inside the group.
     pub process: String,
     /// Project token selecting one workspace member. Set against a workspace
-    /// supervisor; omit for a single-config daemon.
+    /// supervisor; omit it outside one, where it is an error.
     #[serde(default)]
     pub project: Option<String>,
 }

@@ -16,6 +16,7 @@ use zaz_daemon::{
 };
 
 use crate::error::McpError;
+use crate::kind::{probe_kind, DaemonKind};
 use crate::types::LogsRequest;
 
 /// Result of a paginated logs query, mirroring the daemon's `ApiResponse::Logs` shape.
@@ -44,7 +45,7 @@ pub async fn fetch_status(socket_path: &Path) -> Result<DaemonState, McpError> {
 /// Fetch a paginated page of logs.
 pub async fn fetch_logs(socket_path: &Path, req: &LogsRequest) -> Result<LogsPage, McpError> {
     let name = req.name.clone().unwrap_or_else(|| "*".to_string());
-    let mut client = open_client(socket_path).await?;
+    let mut client = open_client_for(socket_path, req.project.as_deref()).await?;
     let response = client
         .request(&ApiRequest::GetLogs {
             name: name.clone(),
@@ -82,7 +83,7 @@ pub async fn fetch_logs(socket_path: &Path, req: &LogsRequest) -> Result<LogsPag
 ///
 /// An older daemon answers an unknown-request error, which becomes [`McpError::DaemonTooOld`].
 pub async fn fetch_env(socket_path: &Path, project: Option<&str>) -> Result<EnvReport, McpError> {
-    let mut client = open_client(socket_path).await?;
+    let mut client = open_client_for(socket_path, project).await?;
     let response = client
         .request(&ApiRequest::GetEnv {
             project: project.map(str::to_string),
@@ -116,7 +117,11 @@ pub async fn fetch_records(
     socket_path: &Path,
     request: &ApiRequest,
 ) -> Result<RecordsReport, McpError> {
-    let mut client = open_client(socket_path).await?;
+    let project = match request {
+        ApiRequest::GetRecords { project, .. } => project.as_deref(),
+        _ => None,
+    };
+    let mut client = open_client_for(socket_path, project).await?;
     let response = client.request(request).await?;
 
     records_from_response(response)
@@ -149,6 +154,7 @@ pub async fn restart_group(
 ) -> Result<String, McpError> {
     send_mutation(
         socket_path,
+        project,
         ApiRequest::RestartGroup {
             name: name.to_string(),
             project: project.map(str::to_string),
@@ -167,6 +173,7 @@ pub async fn restart_process(
 ) -> Result<String, McpError> {
     send_mutation(
         socket_path,
+        project,
         ApiRequest::RestartProcess {
             group: group.to_string(),
             process: process.to_string(),
@@ -179,20 +186,21 @@ pub async fn restart_process(
 
 /// Restart every configured group.
 pub async fn restart_all(socket_path: &Path) -> Result<String, McpError> {
-    send_mutation(socket_path, ApiRequest::RestartAll, "restart_all").await
+    send_mutation(socket_path, None, ApiRequest::RestartAll, "restart_all").await
 }
 
 /// Reload the project configuration from disk.
 pub async fn reload_config(socket_path: &Path) -> Result<String, McpError> {
-    send_mutation(socket_path, ApiRequest::ReloadConfig, "reload_config").await
+    send_mutation(socket_path, None, ApiRequest::ReloadConfig, "reload_config").await
 }
 
 async fn send_mutation(
     socket_path: &Path,
+    project: Option<&str>,
     request: ApiRequest,
     operation: &'static str,
 ) -> Result<String, McpError> {
-    let mut client = open_client(socket_path).await?;
+    let mut client = open_client_for(socket_path, project).await?;
     match client.request(&request).await? {
         ApiResponse::Ok { message, .. } => Ok(message.unwrap_or_else(|| "ok".to_string())),
         ApiResponse::Error { message } => Err(McpError::DaemonRefused { operation, message }),
@@ -223,6 +231,26 @@ fn is_no_daemon(kind: ErrorKind) -> bool {
         kind,
         ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::NotConnected
     )
+}
+
+/// Connect to send a request that may name a workspace `project`.
+///
+/// A daemon outside a workspace ignores the name, and would act on its own group or process
+/// instead. So a request that names one is refused here, before it is sent.
+async fn open_client_for(socket_path: &Path, project: Option<&str>) -> Result<Client, McpError> {
+    let mut client = open_client(socket_path).await?;
+
+    if let Some(project) = project {
+        if let DaemonKind::Single { config_path } = probe_kind(&mut client).await? {
+            return Err(McpError::ProjectOutsideWorkspace {
+                project: project.to_string(),
+                socket: socket_path.to_path_buf(),
+                config_path,
+            });
+        }
+    }
+
+    Ok(client)
 }
 
 async fn open_client(socket_path: &Path) -> Result<Client, McpError> {

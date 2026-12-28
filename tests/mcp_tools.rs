@@ -695,6 +695,51 @@ fn mcp_zaz_restart_group_unknown_returns_error() {
     );
 }
 
+/// A daemon outside a workspace ignores `project`. Catches a tool that then restarts, or reports on,
+/// a project the caller did not name.
+#[test]
+fn mcp_tools_refuse_a_project_outside_a_workspace() {
+    let temp = TempDir::new().unwrap();
+    let config = write_test_config(&temp);
+    let socket = unique_socket_path(&temp, "mcp-project");
+    let _guard = StartedDaemon::launch(temp.path(), &config, &socket);
+    let pid = |status: &Value| {
+        let report: StatusReport = serde_json::from_value(status.clone()).unwrap();
+        let processes = &report.groups[0].processes;
+        processes.iter().find(|p| p.name == "sleeper").unwrap().pid
+    };
+    let before = wait_for_status(&socket, temp.path(), |status| pid(status).is_some());
+
+    for (tool, arguments) in [
+        ("zaz_restart_group", json!({"name": "backend"})),
+        (
+            "zaz_restart_process",
+            json!({"group": "backend", "process": "sleeper"}),
+        ),
+        ("zaz_logs", json!({})),
+        ("zaz_env", json!({})),
+        ("zaz_records", json!({"kind": "group", "group": "backend"})),
+    ] {
+        let mut named = arguments;
+        named["project"] = json!("nope");
+        let response = call_tool(&socket, temp.path(), tool, named);
+
+        let message = response["error"]["message"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{tool} accepted the project: {response}"));
+        assert!(message.contains("project 'nope'"), "{tool}: {message}");
+        assert!(message.contains("zaz.toml"), "{tool}: {message}");
+        assert!(message.contains("leave out `project`"), "{tool}: {message}");
+    }
+
+    let after = call_tool(&socket, temp.path(), "zaz_status", json!({}));
+    assert_eq!(
+        pid(structured_content(&after)),
+        pid(&before),
+        "a refused restart restarts nothing"
+    );
+}
+
 /// A two-member workspace supervisor for the qualified-name MCP round-trips.
 /// The MCP server is pointed at the supervisor socket, so qualified
 /// `project/group` names route through the supervisor to the member daemons.
