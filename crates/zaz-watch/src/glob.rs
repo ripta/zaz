@@ -3,6 +3,33 @@
 use crate::WatchError;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+/// The patterns every [`PatternSet`] excludes, on top of its own.
+const DEFAULT_IGNORES: &[&str] = &[
+    "**/.git/**",
+    "**/.hg/**",
+    "**/.svn/**",
+    "**/.DS_Store",
+    "**/node_modules/**",
+    "**/target/**",
+    "**/*.swp",
+    "**/*~",
+    "**/#*#",
+    "**/.#*",
+];
+
+static DEFAULT_EXCLUDE: LazyLock<GlobSet> = LazyLock::new(|| {
+    let patterns: Vec<String> = DEFAULT_IGNORES.iter().map(|p| p.to_string()).collect();
+
+    build_globset(&patterns).expect("the default ignores are valid globs")
+});
+
+/// The patterns that are ignored in every group, for version control, build output, and editor
+/// files.
+pub fn default_ignores() -> &'static [&'static str] {
+    DEFAULT_IGNORES
+}
 
 /// A compiled set of glob patterns for matching file paths.
 ///
@@ -10,6 +37,9 @@ use std::path::{Path, PathBuf};
 /// absolute paths, so a path under the base is tested in its relative form as well as in full. A
 /// pattern that matches the absolute path, such as `/home/x/**`, keeps matching. A leading `./`
 /// names the base, as it does for every other relative path in the config.
+///
+/// The default ignores always apply, and only to the relative form. A project that itself sits under
+/// a directory named `target` would otherwise lose every file.
 #[derive(Debug, Clone)]
 pub struct PatternSet {
     include: GlobSet,
@@ -52,7 +82,9 @@ impl PatternSet {
 
         let hit = |set: &GlobSet| set.is_match(path) || relative.is_some_and(|r| set.is_match(r));
 
-        hit(&self.include) && !hit(&self.exclude)
+        let ignored_by_default = relative.is_some_and(|r| DEFAULT_EXCLUDE.is_match(r));
+
+        hit(&self.include) && !hit(&self.exclude) && !ignored_by_default
     }
 
     /// Check if this pattern set has any include patterns.
@@ -166,5 +198,29 @@ mod tests {
         assert!(patterns.matches(Path::new("crates/foo/src/lib.rs")));
         assert!(!patterns.matches(Path::new("target/debug/main.rs")));
         assert!(!patterns.matches(Path::new("README.md")));
+    }
+
+    /// Catches the default ignores being listed and never applied, and a project that itself sits
+    /// under a directory named like one of them losing every file.
+    #[test]
+    fn the_default_ignores_apply_below_the_base_alone() {
+        let cases = [
+            ("src/main.rs", true),
+            ("target/debug/out.txt", false),
+            ("web/node_modules/left-pad/index.js", false),
+            (".git/HEAD", false),
+            ("src/.main.rs.swp", false),
+            ("src/main.rs~", false),
+            ("src/targets/a.rs", true),
+        ];
+
+        for base in ["/proj", "/home/target/proj", "/home/node_modules/proj"] {
+            let set = PatternSet::new(&["**/*".to_string()], &[], Path::new(base)).unwrap();
+
+            for (path, expected) in cases {
+                let path = Path::new(base).join(path);
+                assert_eq!(set.matches(&path), expected, "{}", path.display());
+            }
+        }
     }
 }

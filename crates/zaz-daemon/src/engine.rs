@@ -2058,7 +2058,6 @@ impl Engine {
         let watcher_config = WatcherConfig {
             root: config_dir.clone(),
             debounce: config.settings.debounce.as_duration(),
-            ..Default::default()
         };
 
         let mut watcher = Watcher::new(watcher_config).map_err(DaemonError::Watch)?;

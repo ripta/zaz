@@ -174,7 +174,7 @@ should react when those files change.
 |-------|------|---------|-------|
 | `name` | string | required | Unique within the config; non-empty. |
 | `patterns` | array of glob | empty | Globs that select files to watch. |
-| `ignore` | array of glob | empty | Globs that exclude files from `patterns`. |
+| `ignore` | array of glob | empty | Globs that exclude files from `patterns`, on top of the [default ignores](cli.md#zaz-ignores). |
 | `depends_on` | array of string | empty | Names of other groups that must be `Ready` before this one starts or restarts. See [Dependency order](#dependency-order). |
 | `working_dir` | string | unset | CWD for tasks/services; defaults to the config file's directory. A relative path resolves against the config directory. |
 | `env` | table | empty | Environment variables merged into every task and service in the group. |
@@ -196,6 +196,14 @@ for a path under the config directory matches as well. zaz watches only the
 config directory, so a pattern for a file outside it never fires.
 A group's `ignore` narrows only its own `patterns`. Another group whose
 `patterns` match the file still runs.
+
+The [default ignores](cli.md#zaz-ignores) apply to every group as well. They
+cover version control directories, `node_modules/`, `target/`, and editor swap
+and backup files. A pattern that names such a file still never fires. They are
+tested only against the path below the config directory, so a project may itself
+sit under a directory named `target`. Sources such as `env_file` and `env_watch`
+are watched even when a default ignore matches them.
+
 `working_dir` does not change what a pattern is relative to. `*` matches `/`, so `*.txt` matches a `.txt` file at
 any depth. Use `**/` to say so plainly.
 

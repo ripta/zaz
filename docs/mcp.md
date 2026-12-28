@@ -58,7 +58,8 @@ daemon is too old. Restart it to get the report.
 ### Watched files
 
 `watched_files` in `zaz_status` is the number of files the daemon watches. These are the files under
-the config directory that some group's `patterns` match and that group's `ignore` does not, plus the
+the config directory that some group's `patterns` match and that neither that group's `ignore` nor a
+[default ignore](cli.md#zaz-ignores) matches, plus the
 `env_file` and `env_watch` sources that exist and are watched. Each file counts once.
 
 It is `null` when the count is unknown, which is not the same as 0:

@@ -999,10 +999,9 @@ return an `McpError::DaemonRefused` to the client when the daemon is absent.
 
 ### zaz ignores
 
-Prints the compiled-in default ignore patterns, one per line. These patterns
-are merged with each group's own `ignore` list when the watcher is set up;
-they exist so that common SCM, editor, and build directories never trigger
-rebuilds.
+Prints the default ignore patterns. They are compiled into zaz, and they apply
+to every group on top of its own `ignore` list. Common SCM, editor, and build
+directories therefore never trigger a rebuild. No setting turns them off.
 
 Current defaults:
 
