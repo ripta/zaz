@@ -8,7 +8,8 @@
 #   - Runs the full `make ci` gate: fmt-check, lint, build, test, docs-check.
 #   - Caches the cargo registry, the rustup toolchain, and the rumdl download
 #     so a warm build skips re-fetching crates and re-resolving the toolchain.
-#     target/ is intentionally not cached; see Save-Cache.
+#   - Caches the compiled third-party crates in an object of their own. zaz's
+#     own crates are left out, since a fresh checkout rebuilds them anyway.
 #
 # The cache object is keyed on a hash of Cargo.lock and rust-toolchain.toml,
 # so it is rewritten only when dependencies or the toolchain change. Every
@@ -16,10 +17,20 @@
 # skips the compress-and-upload when the keyed object already exists. PR and
 # tag builds never pay any save cost.
 #
+# The compiled crates work the same way, but their key also covers the build
+# flags, through this file and the Makefile. Tag builds skip them, since they
+# use another profile.
+#
 # Caching lives in the default cloudbuild staging bucket, which already exists
 # for every project, so no extra setup is needed. Only /workspace is shared
 # between steps, so CARGO_HOME, RUSTUP_HOME, and the rumdl cache are pinned
 # under /workspace to make them cacheable.
+#
+# User:
+#
+#   - The CI and CI-macOS steps run as uid 1000. Root ignores file modes, so a
+#     test of a refused file or directory proves nothing as root.
+#     Restore-Cache gives that uid /workspace.
 #
 # macOS cross-compile check:
 #
@@ -75,6 +86,18 @@ steps:
           echo "No cache for key $$KEY; building cold"
         fi
 
+        # Tag builds use the release profile, which the cached crates are not built for.
+        if [[ -z "$TAG_NAME" ]]; then
+          TARGET_KEY=$(sha256sum Cargo.lock rust-toolchain.toml cloudbuild.yaml Makefile | sha256sum | cut -c1-16)
+          TARGET_OBJ="${_CACHE_BUCKET}/target-$$TARGET_KEY.tar.gz"
+          if gsutil cp "$$TARGET_OBJ" /workspace/target.tar.gz; then
+            tar -xzf /workspace/target.tar.gz -C /workspace
+            echo "Restored compiled crates from $$TARGET_OBJ"
+          else
+            echo "No compiled crates for key $$TARGET_KEY; compiling them"
+          fi
+        fi
+
         # Unlike the cargo cache above, the macOS SDK is a required input for
         # the CI-macOS step, not an optimization, so a missing object is a
         # hard failure here rather than a cold-build fallback. See the setup
@@ -85,6 +108,9 @@ steps:
         mkdir -p /workspace/macos-sdk
         tar -xJf /workspace/macos-sdk.tar.xz -C /workspace/macos-sdk --strip-components=1
 
+        # Last, so that it covers the source, the cache, and the SDK.
+        chown -R 1000:1000 /workspace
+
   - id: CI
     name: 'rust:1-trixie'
     env:
@@ -94,18 +120,23 @@ steps:
       - 'CARGO_HOME=/workspace/.cargo-home'
       - 'RUSTUP_HOME=/workspace/.rustup'
       - 'CARGO_TERM_COLOR=always'
+      # Nobody debugs these builds, and zaz's own crates start with no build output to reuse.
+      - 'CARGO_PROFILE_DEV_DEBUG=0'
+      - 'CARGO_INCREMENTAL=0'
     entrypoint: 'bash'
     args:
       - '-c'
       - |
         set -e
         export PATH="$$CARGO_HOME/bin:$$PATH"
+        useradd --uid 1000 --create-home ci
+        as_ci=(setpriv --reuid=ci --regid=ci --init-groups env HOME=/home/ci USER=ci)
         # Tag builds skip `make ci`; the tagged commit already passed it on main.
         if [[ -n "$TAG_NAME" ]]; then
           echo "Tag build; building and staging Linux release binary"
-          make dist-linux DIST_DIR=/workspace/dist
+          "$${as_ci[@]}" make dist-linux DIST_DIR=/workspace/dist
         else
-          make ci
+          "$${as_ci[@]}" make ci
         fi
 
   - id: CI-macOS
@@ -114,6 +145,8 @@ steps:
       - 'CARGO_HOME=/workspace/.cargo-home'
       - 'RUSTUP_HOME=/workspace/.rustup'
       - 'CARGO_TERM_COLOR=always'
+      - 'CARGO_PROFILE_DEV_DEBUG=0'
+      - 'CARGO_INCREMENTAL=0'
       - 'SDKROOT=/workspace/macos-sdk'
     entrypoint: 'bash'
     args:
@@ -121,12 +154,32 @@ steps:
       - |
         set -e
         export PATH="$$CARGO_HOME/bin:$$PATH"
+        useradd --uid 1000 --create-home ci
+        as_ci=(setpriv --reuid=ci --regid=ci --init-groups env HOME=/home/ci USER=ci)
         if [[ -n "$TAG_NAME" ]]; then
           echo "Tag build; building and staging macOS release binary"
-          make dist-macos DIST_DIR=/workspace/dist
+          "$${as_ci[@]}" make dist-macos DIST_DIR=/workspace/dist
         else
-          make build-macos
+          "$${as_ci[@]}" make build-macos
         fi
+
+  # Leaves only the third-party crates in target/ for Save-Cache, whose image has no cargo.
+  - id: Trim-Target
+    name: 'rust:1-trixie'
+    env:
+      - 'CARGO_HOME=/workspace/.cargo-home'
+      - 'RUSTUP_HOME=/workspace/.rustup'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        set -e
+        if [[ "$BRANCH_NAME" != "main" ]]; then
+          echo "Not on main; nothing to save, so nothing to trim"
+          exit 0
+        fi
+        cargo clean --workspace --locked
+        cargo clean --workspace --locked --target aarch64-apple-darwin
 
   - id: Save-Cache
     name: 'gcr.io/cloud-builders/gsutil'
@@ -142,28 +195,32 @@ steps:
           echo "Not on main (BRANCH_NAME='$BRANCH_NAME'); skipping cache save"
           exit 0
         fi
-        KEY=$(sha256sum Cargo.lock rust-toolchain.toml | sha256sum | cut -c1-16)
-        OBJ="${_CACHE_BUCKET}/cache-$$KEY.tar.gz"
-        # The object is immutable per key, so if it already exists the contents
+        # Each object is immutable per key, so if it already exists the contents
         # are unchanged and there is nothing to compress or upload.
-        if gsutil -q stat "$$OBJ"; then
-          echo "Cache $$OBJ already current; skipping compress and upload"
-          exit 0
-        fi
-        # Only archive the dirs that actually exist after the build.
-        # target/ is deliberately excluded: it dwarfs the cache and its
-        # round-trip costs more than recompiling from a warm crate registry.
-        dirs=()
-        for d in .cargo-home .rustup .cache; do
-          [[ -d "/workspace/$$d" ]] && dirs+=("$$d")
-        done
-        if [[ "$${#dirs[@]}" -eq 0 ]]; then
-          echo "Nothing to cache"
-          exit 0
-        fi
-        tar -czf /workspace/cache.tar.gz -C /workspace "$${dirs[@]}"
-        gsutil cp /workspace/cache.tar.gz "$$OBJ"
-        echo "Saved cache to $$OBJ"
+        save() {
+          local obj="$$1" d dirs=()
+          shift
+          if gsutil -q stat "$$obj"; then
+            echo "Cache $$obj already current; skipping compress and upload"
+            return
+          fi
+          # Only archive the dirs that actually exist after the build.
+          for d in "$$@"; do
+            [[ -d "/workspace/$$d" ]] && dirs+=("$$d")
+          done
+          if [[ "$${#dirs[@]}" -eq 0 ]]; then
+            echo "Nothing to cache in $$obj"
+            return
+          fi
+          tar -czf /workspace/save.tar.gz -C /workspace "$${dirs[@]}"
+          gsutil cp /workspace/save.tar.gz "$$obj"
+          echo "Saved cache to $$obj"
+        }
+
+        KEY=$(sha256sum Cargo.lock rust-toolchain.toml | sha256sum | cut -c1-16)
+        save "${_CACHE_BUCKET}/cache-$$KEY.tar.gz" .cargo-home .rustup .cache
+        TARGET_KEY=$(sha256sum Cargo.lock rust-toolchain.toml cloudbuild.yaml Makefile | sha256sum | cut -c1-16)
+        save "${_CACHE_BUCKET}/target-$$TARGET_KEY.tar.gz" target
 
   - id: Release
     name: 'gcr.io/${PROJECT_ID}/home_port:debian-13-20260723'

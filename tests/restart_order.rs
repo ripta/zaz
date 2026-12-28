@@ -87,8 +87,11 @@ no_pty = true
     let config_path = dir.join("zaz.toml");
     std::fs::write(&config_path, config).unwrap();
     let go = dir.join("go");
-    std::fs::write(&go, "").unwrap();
     let _daemon = StartedDaemon::launch(&dir, &config_path, &socket);
+
+    // `a` reads ready once it is spawned, which can be before its shell has written its line.
+    wait_for_lines(&trace, 1);
+    std::fs::write(&go, "").unwrap();
 
     let round = ["a", "build", "b", "c"];
     assert_eq!(wait_for_lines(&trace, 4), round);
