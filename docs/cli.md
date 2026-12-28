@@ -26,7 +26,9 @@ The subcommands fall into three exit-policy categories:
 - **Strict-mutating** — `restart-group`, `restart-process`, `reload`. Require
   a running daemon; `1` on absence or API failure.
 - **Idempotent-mutating** — `start`, `stop`, `restart`. Ensure a
-  postcondition; `0` whether or not a daemon ran before.
+  postcondition; `0` once it holds, whether or not a daemon ran before. A daemon
+  that runs can still fail [`zaz start`](#zaz-start) or
+  [`zaz restart`](#zaz-restart).
 
 The categories are spelled out in `src/cli.rs` above the `Commands` enum.
 
@@ -289,11 +291,11 @@ Mapping to subcommands:
 |------------|-----|-----|-----|
 | `status` | running | operational error | not running |
 | `show-env` | report printed | operational error | not running |
-| `restart` | a new daemon is running | config check, stop, or start failed | — |
+| `restart` | a new daemon is running | config check, stop, or start failed, or a workspace member failed | — |
 | `restart-group` | restart succeeded | no daemon, unknown group or project, `--project` outside a workspace, or API error | — |
 | `restart-process` | restart succeeded | no daemon, unknown project, group, or process, `--project` outside a workspace, or API error | — |
 | `reload` | reload succeeded | no daemon, or API error | — |
-| `start` | running (already or just started) | start failed | — |
+| `start` | running with its config loaded (already or just started) | start or config load failed, the daemon stopped answering while loading, or a workspace member failed | — |
 | `stop` | stopped (already or just stopped) | stop failed | — |
 | `run-tasks` | all tasks finished cleanly | any task failed | — |
 | `check` | config is valid | config invalid or unreadable | — |
@@ -692,14 +694,27 @@ console.
 ### zaz start
 
 Idempotent-mutating: ensures a daemon is running for the resolved config and
-exits. If a daemon is already running on the resolved socket, exits `0`
-without doing anything. The newly started daemon writes
-`daemon-output.log`; see [Log files and rotation](#log-files-and-rotation).
-To run the daemon in the foreground, use
-[`zaz run-daemon`](#zaz-run-daemon).
+exits. The newly started daemon writes `daemon-output.log`; see
+[Log files and rotation](#log-files-and-rotation). To run the daemon in the
+foreground, use [`zaz run-daemon`](#zaz-run-daemon).
+
+A daemon that `start` launches and that fails to load its config is shut down,
+and `start` exits `1`.
+
+A daemon already answering on the resolved socket is never shut down, and no
+second one starts. What `start` does depends on that daemon:
+
+- With its config loaded, `start` exits `0`.
+- While it is still loading its config, `start` waits for it, however long the
+  load takes.
+- With a load error, `start` prints the error and exits `1`. Fix the config and
+  run `zaz reload`, or run `zaz stop`.
+- When it stops answering for 10 s while loading, `start` exits `1`.
 
 With two or more `--config` flags, `zaz start` launches a workspace supervisor
-instead, with one daemon per config. Of the other public subcommands, only
+instead, with one daemon per config. When a member fails to start, `start` exits
+`1`, whether it launched the supervisor or found it running. The supervisor and
+the healthy members stay running. Of the other public subcommands, only
 [`zaz restart`](#zaz-restart) accepts more than one `--config`. See
 [Workspace supervisor](mcp.md#workspace-supervisor).
 
@@ -928,6 +943,10 @@ would use.
 Exits `1` when a config fails the check, when the stop fails, or when the new
 daemon does not start. A failed stop starts no new daemon. When a failed start
 leaves nothing running, the error says that no daemon is running.
+
+A workspace member that fails to start also makes `restart` exit `1`, as it does
+[`zaz start`](#zaz-start). The new supervisor and the healthy members stay
+running.
 
 <!-- BEGIN: zaz restart -->
 This subcommand takes no arguments or flags.

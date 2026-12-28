@@ -185,10 +185,13 @@ fn configs_before_subcommand(args: &[OsString]) -> Result<Vec<PathBuf>, clap::Er
 //   `restart-group`, `restart-process`, and `reload` exit 1 when no daemon is
 //   running or when the daemon API returns an error.
 // - Idempotent-mutating commands ensure a postcondition. `stop` exits 0 when
-//   the daemon is already stopped, `start` exits 0 when the daemon is already
-//   running, and `restart` exits 0 once a new daemon runs, whether or not one
-//   ran before. Each exits 1 for API/operational errors. `start` and `restart`
-//   with 2+ `--config` flags launch a workspace supervisor and follow the same
+//   the daemon is already stopped. `start` exits 0 once a daemon runs with its
+//   config loaded, whether it launched that daemon or found it, and waits on one
+//   that is still starting. `restart` exits 0 once a new daemon runs, whether or
+//   not one ran before. Each exits 1 for API/operational errors. For `start` and
+//   `restart` those include a load error, a daemon that stops answering while it
+//   starts, and a failed workspace member. `start` and `restart` with 2+
+//   `--config` flags launch a workspace supervisor and follow the same
 //   idempotent-mutating contract.
 //
 // New CLI commands must declare which category they belong to before
