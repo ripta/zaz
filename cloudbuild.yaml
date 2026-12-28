@@ -103,6 +103,9 @@ steps:
       - 'CARGO_HOME=/workspace/.cargo-home'
       - 'RUSTUP_HOME=/workspace/.rustup'
       - 'CARGO_TERM_COLOR=always'
+      # Nobody debugs these builds, and each one starts with no build output to reuse.
+      - 'CARGO_PROFILE_DEV_DEBUG=0'
+      - 'CARGO_INCREMENTAL=0'
     entrypoint: 'bash'
     args:
       - '-c'
@@ -125,6 +128,8 @@ steps:
       - 'CARGO_HOME=/workspace/.cargo-home'
       - 'RUSTUP_HOME=/workspace/.rustup'
       - 'CARGO_TERM_COLOR=always'
+      - 'CARGO_PROFILE_DEV_DEBUG=0'
+      - 'CARGO_INCREMENTAL=0'
       - 'SDKROOT=/workspace/macos-sdk'
     entrypoint: 'bash'
     args:
