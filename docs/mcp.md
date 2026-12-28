@@ -198,7 +198,7 @@ this one, trimmed:
         "block_output": 0
       },
       "writer": "daemon",
-      "version": "2026.7.1"
+      "version": "2026.12.1"
     }
   ],
   "next_before": 3,

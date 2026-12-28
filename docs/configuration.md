@@ -44,16 +44,14 @@ ignored it. That config now fails to load until the key is fixed. Run
 `zaz check` after upgrading to find any such key.
 
 A config that uses `env_file`, `env_command`, `env_watch`, `env_passthrough`,
-or `env_command_timeout` needs a zaz release after v2026.7.1. The first such
-release is the minimum version. v2026.7.1 rejects these keys in
-`[settings]`, on a task, or on a service. It drops them from a group in a TOML
+or `env_command_timeout` needs zaz v2026.12.1 or later. v2026.7.1 rejects these
+keys in `[settings]`, on a task, or on a service. It drops them from a group in a TOML
 config without an error, and starts that group's processes with no loaded
 environment. Check the version before you share a config that uses them.
 
-A config that sets `run_timeout`, on a task or in `[settings]`, needs a zaz
-release after v2026.7.1. The first such release is the minimum version.
-v2026.7.1 rejects the key in both places. That first release is also the first
-to stop a task with no `run_timeout` at 4 hours. See
+A config that sets `run_timeout`, on a task or in `[settings]`, needs zaz
+v2026.12.1 or later. v2026.7.1 rejects the key in both places. v2026.12.1 is
+also the first release to stop a task with no `run_timeout` at 4 hours. See
 [Time limits](#time-limits).
 
 This is a deliberate contrast with [user config](user-configuration.md),
