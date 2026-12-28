@@ -8,7 +8,7 @@ use crate::env::{self, GroupEnv, ProcessRef};
 use crate::evaluate::{self, EvaluatedEnv, Prepared};
 use crate::log_storage::{LogQuery, LogQueryResult, NumberedRead};
 use crate::log_store::LogSender;
-use crate::records::{Record, RecordKind, Recorder, RunEnd, Stopper};
+use crate::records::{Record, RecordKind, Recorder, RunEnd, Stopper, TriggerKind};
 use crate::run_record::SpawnLedger;
 use crate::sources::{self, SourceIndex};
 use crate::state::{
@@ -37,6 +37,7 @@ use zaz_watch::{FileEvent, PatternSet, Watcher, WatcherConfig};
 mod file_count;
 mod group_runs;
 mod holds;
+mod lifetimes;
 mod limits;
 mod reruns;
 mod restarts;
@@ -46,6 +47,7 @@ mod walk_schedule;
 use file_count::{CountingRules, FileCount};
 use group_runs::{trigger_kind, GroupRun};
 use holds::Hold;
+use lifetimes::{Lifetime, Recording};
 use limits::{RunRecord, RunWatch, StopReason, WARN_AFTER};
 use restarts::{Failure, RestartState};
 use starts::{group_holds, PendingStart, StartChain, StartPhase};
@@ -461,6 +463,7 @@ async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> T
                         started: ctx.started_at,
                         finished: finished_at,
                         duration,
+                        ready: None,
                         end,
                         stopper: stopper_of(&ctx.watch.marks, stopper.as_ref(), &ctx.stop_cause),
                         trigger: None,
@@ -843,13 +846,20 @@ async fn wait_for_stops(
     groups: &mut IndexMap<String, ManagedGroup>,
     only: Option<&[String]>,
     mut stopping: HashSet<(String, String)>,
-    stop_began: Instant,
-    expander: &zaz_vars::Expander<'_>,
-    log_tx: &LogSender,
+    cx: &StopContext<'_>,
 ) {
-    while stop_pass(groups, only, &mut stopping, stop_began, expander, log_tx).await {
+    while stop_pass(groups, only, &mut stopping, cx).await {
         tokio::time::sleep(STOP_POLL_INTERVAL).await;
     }
+}
+
+/// What a pass over stopping services reads and writes, apart from the groups.
+struct StopContext<'a> {
+    /// When the stops were sent.
+    stop_began: Instant,
+    expander: &'a zaz_vars::Expander<'a>,
+    log_tx: &'a LogSender,
+    to: Recording<'a>,
 }
 
 /// One pass of [`wait_for_stops`]: log the exits, enforce each deadline that has come due, and
@@ -861,10 +871,14 @@ async fn stop_pass(
     groups: &mut IndexMap<String, ManagedGroup>,
     only: Option<&[String]>,
     stopping: &mut HashSet<(String, String)>,
-    stop_began: Instant,
-    expander: &zaz_vars::Expander<'_>,
-    log_tx: &LogSender,
+    cx: &StopContext<'_>,
 ) -> bool {
+    let &StopContext {
+        stop_began,
+        expander,
+        log_tx,
+        to,
+    } = cx;
     let now = Instant::now();
     let mut waiting = false;
 
@@ -873,8 +887,9 @@ async fn stop_pass(
             continue;
         }
 
-        for service in &mut group.services {
-            let running = service.is_running();
+        for idx in 0..group.services.len() {
+            let running = lifetimes::reap_service(group, idx, to);
+            let service = &mut group.services[idx];
             let key = (group_name.clone(), service.name().to_string());
 
             if !running && stopping.remove(&key) {
@@ -1602,16 +1617,19 @@ struct OwedAction {
     /// The id the planned starts share.
     plan: u64,
 
-    /// The services still to signal for a restart.
-    signals: Vec<usize>,
+    /// The services still to signal for a restart, each with what its restart is for.
+    signals: Vec<(usize, TriggerKind)>,
 
     /// The dependency whose restart alone asked for this action. It is unset when a change of the
     /// group's own asked for it.
     for_owed: Option<String>,
+
+    /// What the services' processes record as their start.
+    trigger: TriggerKind,
 }
 
 impl OwedAction {
-    fn new(group: &str, generation: u64, start: bool, cascade: bool) -> Self {
+    fn new(group: &str, generation: u64, start: bool, cascade: bool, trigger: TriggerKind) -> Self {
         Self {
             group: group.to_string(),
             generation,
@@ -1621,6 +1639,7 @@ impl OwedAction {
             plan: 0,
             signals: Vec::new(),
             for_owed: None,
+            trigger,
         }
     }
 }
@@ -1647,6 +1666,9 @@ struct QueuedStart {
 
     /// Restart the dependents along with this group.
     cascade: bool,
+
+    /// What the services' processes record as their start.
+    trigger: TriggerKind,
 }
 
 /// A managed watch group with its processes.
@@ -1679,6 +1701,13 @@ struct ManagedGroup {
 
     /// What a hold keeps back for each service, by index.
     holds: Vec<Hold>,
+
+    /// The process of each service whose end has not been recorded, by index.
+    lifetimes: Vec<Option<Lifetime>>,
+
+    /// What parked the group on its dependencies, when its services have not started since. A
+    /// release by a dependency does not say.
+    parked_by: Option<TriggerKind>,
 
     /// Which services, by index, failed the boot that failed the group.
     ///
@@ -2517,7 +2546,7 @@ impl Engine {
         self.mark_running();
 
         let trigger_ctx = self.startup_context();
-        let ready_groups = self.park_groups_with_unready_dependencies();
+        let ready_groups = self.park_groups_with_unready_dependencies(TriggerKind::Startup);
 
         self.update_state();
 
@@ -2534,7 +2563,7 @@ impl Engine {
     ///
     /// A first start and `restart_all` begin from groups none of which has run, so the parking
     /// comes before any group runs. A group released later starts from the waiting set.
-    fn park_groups_with_unready_dependencies(&mut self) -> Vec<String> {
+    fn park_groups_with_unready_dependencies(&mut self, parked_by: TriggerKind) -> Vec<String> {
         let mut ready_groups = Vec::new();
 
         for group_name in self.execution_order.clone() {
@@ -2546,6 +2575,10 @@ impl Engine {
                         "group waiting for dependencies"
                     );
                     self.mark_waiting(&group_name);
+
+                    if let Some(group) = self.groups.get_mut(&group_name) {
+                        group.parked_by = Some(parked_by);
+                    }
                 }
                 Gate::Skip | Gate::Run => ready_groups.push(group_name),
             }
@@ -2882,7 +2915,14 @@ impl Engine {
                     .unwrap_or(true);
 
                 self.await_group_run(group_name, trigger_kind(trigger_ctx));
-                self.restart_services(group_name, should_start, trigger_ctx.should_cascade, chain);
+                let trigger = lifetimes::start_trigger(&self.groups[group_name], trigger_ctx);
+                self.restart_services(
+                    group_name,
+                    should_start,
+                    trigger_ctx.should_cascade,
+                    trigger,
+                    chain,
+                );
                 self.settle_or_hold(group_name, trigger_ctx.should_cascade, Stopping::NONE)
                     .await;
 
@@ -2941,7 +2981,8 @@ impl Engine {
             group.queued_start = None;
             group.waiting_trigger = None;
             group.left_to_batch = false;
-            group.restart.begin_run(trigger_ctx);
+            let trigger = lifetimes::start_trigger(group, trigger_ctx);
+            group.restart.begin_run(trigger_ctx, trigger);
             let executors: Vec<Executor> = (0..group.config.tasks.len())
                 .map(|idx| group.task_executor(idx))
                 .collect();
@@ -3074,6 +3115,7 @@ impl Engine {
             started: now,
             finished: now,
             duration: Duration::ZERO,
+            ready: None,
             end: RunEnd::NeverSpawned(format!("variable expansion failed: {error}")),
             stopper: None,
             trigger: None,
@@ -3350,6 +3392,7 @@ impl Engine {
                             completion.generation,
                             queued.start,
                             queued.cascade,
+                            queued.trigger,
                         ));
                     }
                     _ => tracing::debug!(
@@ -3498,6 +3541,7 @@ impl Engine {
                                 group.generation,
                                 should_start,
                                 should_cascade,
+                                group.restart.run_trigger.unwrap_or(TriggerKind::FileChange),
                             );
                             if !group.restart.change_joined {
                                 action.for_owed.clone_from(&group.restart.running_owed);
@@ -3545,6 +3589,7 @@ impl Engine {
                 if asked_by_change {
                     if let Some(group) = self.groups.get_mut(&completion.group_name) {
                         group.restart.change_joined = true;
+                        group.restart.run_trigger = Some(TriggerKind::FileChange);
                     }
                 }
 
@@ -3681,6 +3726,7 @@ impl Engine {
                             owed.start,
                             owed.cascade,
                             owed.for_owed.as_deref(),
+                            owed.trigger,
                             &mut StartChain::default(),
                         );
 
@@ -3705,13 +3751,13 @@ impl Engine {
                 }
             }
 
-            while let Some(idx) = self
+            while let Some((idx, trigger)) = self
                 .owed_service_actions
                 .get(at)
                 .and_then(|entry| entry.signals.first().copied())
             {
                 let plan = self.owed_service_actions.get(at).map_or(0, |e| e.plan);
-                self.signal_if_unsignalled(&owed.group, idx, plan);
+                self.signal_if_unsignalled(&owed.group, idx, plan, trigger);
 
                 if let Some(entry) = self.owed_service_actions.get_mut(at) {
                     entry.signals.remove(0);
@@ -3823,6 +3869,7 @@ impl Engine {
         // A dead group's ID can be handed to an unrelated process, so the ledger lets go of it
         // within a second of its death.
         if self.ledger_pruned_at.elapsed() >= LEDGER_PRUNE_CADENCE {
+            zaz_process::reap_abandoned();
             self.ledger.prune();
             self.ledger_pruned_at = Instant::now();
         }
@@ -3880,15 +3927,7 @@ impl Engine {
                 }
 
                 match service.check() {
-                    Err(e) => {
-                        tracing::error!(
-                            service = %service.name(),
-                            group = %group_name,
-                            error = %e,
-                            "failed to check a service"
-                        );
-                    }
-                    Ok(Some(exit_info)) => {
+                    Some(exit_info) => {
                         // The record and the pending start are written in the step that sees
                         // the exit, so a poll cancelled later cannot lose them.
                         let name = service.name().to_string();
@@ -3897,7 +3936,10 @@ impl Engine {
                             idx,
                             &exit_info,
                             now,
-                            &clock,
+                            Recording {
+                                clock: &clock,
+                                recorder: &self.recorder,
+                            },
                             &mut self.next_start_id,
                         );
 
@@ -3905,7 +3947,7 @@ impl Engine {
                             .send(LogLine::daemon(&name, log_msg).with_group(group_name.clone()))
                             .await;
                     }
-                    Ok(None) => {
+                    None => {
                         if let Some(escalation) = service.enforce_stop_deadline(now) {
                             handle_escalation(service, group_name, escalation, &expander, &log_tx)
                                 .await;
@@ -4053,11 +4095,14 @@ impl Engine {
         // A stop that fails is logged, never returned. Returning would leave every later
         // service running with no daemon to stop it.
         for (group_name, group) in self.groups.iter_mut() {
-            for service in &mut group.services {
-                if service.is_running() {
-                    stopping.insert((group_name.clone(), service.name().to_string()));
+            for idx in 0..group.services.len() {
+                if group.services[idx].is_running() {
+                    stopping.insert((group_name.clone(), group.services[idx].name().to_string()));
                 }
 
+                lifetimes::claim_stop(group, idx, cause);
+
+                let service = &mut group.services[idx];
                 let stopped = stop_service(
                     service,
                     group_name,
@@ -4077,15 +4122,16 @@ impl Engine {
             }
         }
 
-        wait_for_stops(
-            &mut self.groups,
-            None,
-            stopping,
+        let cx = StopContext {
             stop_began,
-            &expander,
-            &log_tx,
-        )
-        .await;
+            expander: &expander,
+            log_tx: &log_tx,
+            to: Recording {
+                clock: &self.clock,
+                recorder: &self.recorder,
+            },
+        };
+        wait_for_stops(&mut self.groups, None, stopping, &cx).await;
 
         self.wait_for_task_groups(task_deadline).await;
 
@@ -4141,28 +4187,40 @@ impl Engine {
     /// Name every process group this run spawned that is still alive, then close the run record.
     ///
     /// A group killed a moment ago can still be on its way out, so the stragglers get
-    /// [`KILL_GRACE`] before they are reported. Each service is polled meanwhile, which reaps
-    /// one that has exited. On Linux a group whose leader is an unreaped zombie still counts as
-    /// alive.
+    /// [`KILL_GRACE`] before they are reported. Each service is reaped and recorded meanwhile. On
+    /// Linux a group whose leader is an unreaped zombie still counts as alive. A service that has
+    /// not exited by then is recorded as one whose end was not observed.
     async fn close_run_record(&mut self) {
         const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
         let settle_by = tokio::time::Instant::now() + KILL_GRACE;
+        let to = Recording {
+            clock: &self.clock,
+            recorder: &self.recorder,
+        };
 
         let left = loop {
+            let mut running = false;
             for group in self.groups.values_mut() {
-                for service in &mut group.services {
-                    let _ = service.is_running();
+                for idx in 0..group.services.len() {
+                    running |= lifetimes::reap_service(group, idx, to);
                 }
             }
+            zaz_process::reap_abandoned();
 
             let live = self.ledger.live_groups();
-            if live.is_empty() || tokio::time::Instant::now() >= settle_by {
+            if (live.is_empty() && !running) || tokio::time::Instant::now() >= settle_by {
                 break live;
             }
 
             tokio::time::sleep(POLL_INTERVAL).await;
         };
+
+        for group in self.groups.values_mut() {
+            for idx in 0..group.services.len() {
+                lifetimes::give_up_on(group, idx, to);
+            }
+        }
 
         if left.is_empty() {
             tracing::info!("every process group this daemon spawned is gone");
@@ -4318,7 +4376,7 @@ impl Engine {
             self.skip_hold(&group_name);
         }
 
-        let ready_groups = self.park_groups_with_unready_dependencies();
+        let ready_groups = self.park_groups_with_unready_dependencies(TriggerKind::ManualRestart);
 
         let mut chain = StartChain::default();
         self.execute_groups(&ready_groups, &trigger_ctx, &mut chain)
@@ -4436,11 +4494,15 @@ impl Engine {
 
         for group_name in &stopping {
             if let Some(group) = self.groups.get_mut(group_name) {
-                for service in group.services.iter_mut() {
-                    if service.is_running() {
-                        stopping_services.insert((group_name.clone(), service.name().to_string()));
+                for idx in 0..group.services.len() {
+                    if group.services[idx].is_running() {
+                        stopping_services
+                            .insert((group_name.clone(), group.services[idx].name().to_string()));
                     }
 
+                    lifetimes::claim_stop(group, idx, Stopper::Reload);
+
+                    let service = &mut group.services[idx];
                     if let Err(e) = stop_service(
                         service,
                         group_name,
@@ -4474,13 +4536,23 @@ impl Engine {
         // before the reload returns.
         self.update_state();
 
+        let clock = self.clock.clone();
+        let recorder = self.recorder.clone();
+        let cx = StopContext {
+            stop_began,
+            expander: &expander,
+            log_tx: &log_tx,
+            to: Recording {
+                clock: &clock,
+                recorder: &recorder,
+            },
+        };
+
         while stop_pass(
             &mut self.groups,
             Some(&stopping),
             &mut stopping_services,
-            stop_began,
-            &expander,
-            &log_tx,
+            &cx,
         )
         .await
         {
@@ -4600,12 +4672,16 @@ impl Engine {
                 continue;
             };
 
-            for (service, process) in group
-                .services
-                .iter_mut()
-                .zip(group.state.services.iter_mut())
-            {
-                if service.is_running() || process.pid.is_none() {
+            let to = Recording {
+                clock: &self.clock,
+                recorder: &self.recorder,
+            };
+
+            for idx in 0..group.services.len() {
+                let running = lifetimes::reap_service(group, idx, to);
+                let process = &mut group.state.services[idx];
+
+                if running || process.pid.is_none() {
                     continue;
                 }
 
@@ -4674,9 +4750,15 @@ impl Engine {
 
             for group_name in groups {
                 if let Some(group) = self.groups.get_mut(group_name) {
-                    for service in &mut group.services {
-                        if service.is_running() {
-                            running.push((group_name.clone(), service.name().to_string()));
+                    let to = Recording {
+                        clock: &self.clock,
+                        recorder: &self.recorder,
+                    };
+
+                    for idx in 0..group.services.len() {
+                        if lifetimes::reap_service(group, idx, to) {
+                            let name = group.services[idx].name().to_string();
+                            running.push((group_name.clone(), idx, name));
                         }
                     }
                 }
@@ -4691,13 +4773,21 @@ impl Engine {
             if Instant::now() >= settle_by {
                 self.warn_cleanups_left(Some(groups));
 
-                for (group, service) in running {
+                for (group_name, idx, service) in running {
                     tracing::warn!(
                         service = %service,
-                        group = %group,
+                        group = %group_name,
                         "service outlived its force kill and is left running"
                     );
-                    self.stamp_finish(&group, &service);
+                    self.stamp_finish(&group_name, &service);
+
+                    if let Some(group) = self.groups.get_mut(&group_name) {
+                        let to = Recording {
+                            clock: &self.clock,
+                            recorder: &self.recorder,
+                        };
+                        lifetimes::give_up_on(group, idx, to);
+                    }
                 }
 
                 self.update_state();
@@ -4878,7 +4968,8 @@ impl Engine {
             );
 
             if let Some(group) = self.groups.get_mut(group_name) {
-                group.restart.begin_run(&trigger_ctx);
+                let trigger = lifetimes::start_trigger(group, &trigger_ctx);
+                group.restart.begin_run(&trigger_ctx, trigger);
             }
 
             self.follow_manual_restart(group_name);
@@ -5058,7 +5149,7 @@ impl Engine {
             .owed_service_actions
             .iter()
             .filter(|owed| owed.group == group_name)
-            .flat_map(|owed| owed.signals.iter().copied())
+            .flat_map(|owed| owed.signals.iter().map(|&(idx, _)| idx))
             .collect();
 
         // A signal dropped unsent leaves no restart on its way.
@@ -5488,7 +5579,8 @@ impl Engine {
                 .map(|group| !group.services_started)
                 .unwrap_or(true);
             self.await_group_run(group_name, trigger_kind(trigger_ctx));
-            self.queue_service_action(group_name, should_start, cascade);
+            let trigger = lifetimes::start_trigger(&self.groups[group_name], trigger_ctx);
+            self.queue_service_action(group_name, should_start, cascade, trigger);
         }
     }
 
@@ -5573,7 +5665,13 @@ impl Engine {
     ///
     /// The group keeps the record, so the drain acts only while this instance of the group
     /// still holds it.
-    fn queue_service_action(&mut self, group_name: &str, should_start: bool, cascade: bool) {
+    fn queue_service_action(
+        &mut self,
+        group_name: &str,
+        should_start: bool,
+        cascade: bool,
+        trigger: TriggerKind,
+    ) {
         self.drop_owed_actions(group_name);
 
         let Some(group) = self.groups.get_mut(group_name) else {
@@ -5583,6 +5681,7 @@ impl Engine {
         group.queued_start = Some(QueuedStart {
             start: should_start,
             cascade,
+            trigger,
         });
         let generation = group.generation;
 
@@ -5734,6 +5833,8 @@ fn build_managed_group(
         services_started: false,
         pending_starts: vec![None; service_count],
         holds: vec![Hold::default(); service_count],
+        lifetimes: (0..service_count).map(|_| None).collect(),
+        parked_by: None,
         failed_boot: vec![false; service_count],
         generation: 0,
         pending_ready: None,
@@ -5986,6 +6087,7 @@ mod hook_driver_gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::file_count::tests::Logged;
     use crate::time::testing::{ManualClock, SteppingClock};
     use crate::{ApiRequest, NumberedForm};
     use zaz_config::{Group, ServiceCommand, Silence, TaskCommand};
@@ -6135,7 +6237,7 @@ mod tests {
         group
     }
 
-    fn test_service_group(name: &str, command: &str) -> Group {
+    pub(super) fn test_service_group(name: &str, command: &str) -> Group {
         Group {
             name: name.to_string(),
             patterns: vec!["*.test".to_string()],
@@ -8261,6 +8363,7 @@ on_change_only = true
                 plan: 1,
                 generation: keep.generation,
                 cause: starts::StartCause::Crash,
+                trigger: TriggerKind::CrashRestart,
                 delay: Duration::ZERO,
                 phase: StartPhase::Delayed {
                     due: Instant::now() + Duration::from_secs(5),
@@ -9758,6 +9861,7 @@ stop_timeout = "{timeout}"
         drop(engine);
 
         for _ in 0..100 {
+            zaz_process::reap_abandoned();
             if !zaz_process::SignalHandler::group_is_alive(pgid) {
                 return;
             }
@@ -9769,13 +9873,9 @@ stop_timeout = "{timeout}"
 
     /// An engine built from groups is guarded too, with no step for a test to forget. Catches a
     /// failed test leaving its services behind because it never reached its `shutdown`.
-    ///
-    /// The service has no PTY, so that tokio reaps it once the engine is gone. Nothing reaps a
-    /// dropped PTY child, and Linux reports the group of an unreaped one as alive.
     #[tokio::test]
     async fn test_an_engine_built_from_groups_kills_its_services_when_dropped() {
-        let mut group = test_service_group("s", "sleep 30");
-        group.services[0].no_pty = true;
+        let group = test_service_group("s", "sleep 30");
 
         let mut engine = create_test_engine(vec![group]);
         engine.startup().await.unwrap();
@@ -9790,6 +9890,7 @@ stop_timeout = "{timeout}"
         drop(engine);
 
         for _ in 0..100 {
+            zaz_process::reap_abandoned();
             if !zaz_process::SignalHandler::group_is_alive(pgid) {
                 return;
             }
@@ -12339,6 +12440,77 @@ command = "true"
         engine.shutdown().await.unwrap();
     }
 
+    /// An engine whose one PTY service has exited with no poll having seen it.
+    async fn crashed_and_unpolled() -> KillOnDrop {
+        let group: Group = test_service_group("svc", "exit 0");
+        let mut engine = create_test_engine(vec![group]);
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+
+        for _ in 0..500 {
+            if !engine.groups.get_mut("svc").unwrap().services[0].is_running() {
+                return engine;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        panic!("the service never exited");
+    }
+
+    #[tokio::test]
+    async fn a_reload_does_not_signal_a_crashed_service_it_already_reaped() {
+        let mut engine = crashed_and_unpolled().await;
+        let logged = Logged::capture();
+
+        let mut changed = test_service_group("svc", "sleep 31");
+        changed.patterns = vec!["*.rs".to_string()];
+        let evaluated = engine.evaluated.clone();
+        engine
+            .apply_prepared(Prepared {
+                config: test_config(vec![changed]),
+                evaluated,
+            })
+            .await;
+
+        assert_eq!(logged.count("failed to stop service during reload"), 0);
+        engine.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_does_not_signal_a_crashed_service_it_already_reaped() {
+        let mut engine = crashed_and_unpolled().await;
+        let logged = Logged::capture();
+
+        engine.shutdown().await.unwrap();
+
+        assert_eq!(logged.count("could not signal the service to stop"), 0);
+    }
+
+    /// Something else reaped the service's pid, so its status is gone. Catches that being treated
+    /// as a failed check on every poll, which never restarts the service.
+    #[tokio::test]
+    async fn a_service_whose_status_was_lost_is_still_restarted() {
+        let mut engine = create_test_engine(vec![test_service_group("svc", "sleep 30")]);
+        engine.startup().await.unwrap();
+        assert!(engine.wait_for_tasks().await);
+
+        let pid = engine.groups["svc"].state.services[0].pid.unwrap();
+        let pid = nix::unistd::Pid::from_raw(pid as i32);
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).unwrap();
+        nix::sys::wait::waitpid(pid, None).unwrap();
+
+        for _ in 0..100 {
+            engine.check_services().await.unwrap();
+            if engine.groups["svc"].pending_starts[0].is_some() {
+                engine.shutdown().await.unwrap();
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        panic!("no restart was scheduled");
+    }
+
     /// An exit the service loop already recorded is the whole record. A reload that stops the
     /// group afterwards must not stamp a second finish over it.
     #[tokio::test]
@@ -13677,6 +13849,7 @@ no_pty = true
         engine.groups.get_mut("g").unwrap().queued_start = Some(QueuedStart {
             start: true,
             cascade: false,
+            trigger: TriggerKind::Startup,
         });
         engine.task_completion_tx.send(message(1)).await.unwrap();
         engine.process_task_completions().await;
@@ -13690,6 +13863,7 @@ no_pty = true
         engine.groups.get_mut("g").unwrap().queued_start = Some(QueuedStart {
             start: true,
             cascade: false,
+            trigger: TriggerKind::Startup,
         });
         engine.task_completion_tx.send(message(2)).await.unwrap();
         engine.process_task_completions().await;
@@ -14253,6 +14427,7 @@ no_pty = true
             },
             start,
             false,
+            TriggerKind::FileChange,
         );
         owed.planned = planned;
         engine.owed_service_actions.push_back(owed);
@@ -15404,7 +15579,7 @@ no_pty = true
     async fn a_queued_start_for_a_stopping_group_is_dropped_after_the_commit() {
         let mut engine = create_test_engine(vec![group_of("s", &[], vec![svc("s", "sleep 30")])]);
         engine.mark_waiting("s");
-        engine.queue_service_action("s", true, false);
+        engine.queue_service_action("s", true, false, TriggerKind::Startup);
         tokio::task::yield_now().await;
         tokio::time::sleep(Duration::from_millis(20)).await;
 
@@ -15432,9 +15607,13 @@ no_pty = true
     async fn an_owed_action_for_a_stopping_group_is_dropped() {
         let mut engine = create_test_engine(vec![group_of("s", &[], vec![svc("s", "sleep 30")])]);
         let generation = engine.groups["s"].generation;
-        engine
-            .owed_service_actions
-            .push_back(OwedAction::new("s", generation, true, false));
+        engine.owed_service_actions.push_back(OwedAction::new(
+            "s",
+            generation,
+            true,
+            false,
+            TriggerKind::FileChange,
+        ));
 
         let stopping = names_of(&["s"]);
         engine.drain_completions(Stopping::new(&stopping)).await;
@@ -15491,11 +15670,15 @@ no_pty = true
         engine.mark_waiting("queued");
         let startup = engine.startup_context();
         engine.keep_waiting_trigger("queued", &startup);
-        engine.queue_service_action("queued", true, false);
+        engine.queue_service_action("queued", true, false, TriggerKind::Startup);
         let generation = engine.groups["queued"].generation;
-        engine
-            .owed_service_actions
-            .push_back(OwedAction::new("queued", generation, true, false));
+        engine.owed_service_actions.push_back(OwedAction::new(
+            "queued",
+            generation,
+            true,
+            false,
+            TriggerKind::FileChange,
+        ));
 
         engine.plan_service_action("running", true, &mut StartChain::default());
         assert_eq!(running_services(&engine, "running"), [true]);
@@ -15818,9 +16001,13 @@ no_pty = true
             group_of("held", &["r"], vec![svc("held", "sleep 30")]),
         ]);
         let generation = engine.groups["held"].generation;
-        engine
-            .owed_service_actions
-            .push_back(OwedAction::new("held", generation, true, false));
+        engine.owed_service_actions.push_back(OwedAction::new(
+            "held",
+            generation,
+            true,
+            false,
+            TriggerKind::FileChange,
+        ));
 
         let stopping = names_of(&["r"]);
         engine.drain_completions(Stopping::new(&stopping)).await;
@@ -16080,7 +16267,7 @@ no_pty = true
     async fn the_owed_loop_forwards_the_set_to_the_settlement() {
         let mut engine = engine_with_stopping_waiter(None);
         let generation = engine.groups["a"].generation;
-        let mut owed = OwedAction::new("a", generation, true, false);
+        let mut owed = OwedAction::new("a", generation, true, false, TriggerKind::FileChange);
         owed.planned = true;
         engine.owed_service_actions.push_back(owed);
 

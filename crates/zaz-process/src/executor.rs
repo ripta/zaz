@@ -139,7 +139,7 @@ impl Executor {
         if use_pty {
             self.spawn_pty(command)
         } else {
-            self.spawn_regular(command)
+            self.spawn_piped(command)
         }
     }
 
@@ -157,8 +157,27 @@ impl Executor {
         Ok(child)
     }
 
-    /// Spawn a regular (non-PTY) command.
-    fn spawn_regular(&self, command: &str) -> Result<ManagedChild, ProcessError> {
+    /// Spawn a service's command without a PTY.
+    fn spawn_piped(&self, command: &str) -> Result<ManagedChild, ProcessError> {
+        let mut cmd = std::process::Command::new(&self.shell);
+        cmd.arg("-c").arg(command);
+
+        if let Some(dir) = &self.working_dir {
+            cmd.current_dir(dir);
+        }
+
+        cmd.env_clear();
+        cmd.envs(&self.env);
+
+        let child = ManagedChild::spawn_piped(cmd)?;
+
+        self.note_spawn(child.id(), command);
+
+        Ok(child)
+    }
+
+    /// Spawn a run-to-completion command, which tokio reaps.
+    fn spawn_regular(&self, command: &str) -> Result<tokio::process::Child, ProcessError> {
         let mut cmd = Command::new(&self.shell);
         cmd.arg("-c").arg(command);
 
@@ -187,7 +206,7 @@ impl Executor {
 
         self.note_spawn(child.id(), command);
 
-        Ok(ManagedChild::Regular(child))
+        Ok(child)
     }
 
     /// Run a command to completion and capture output.
@@ -237,10 +256,6 @@ impl Executor {
     pub fn spawn_streaming(&self, command: &str) -> Result<StreamingRun, ProcessError> {
         // For run-to-completion commands, we use regular spawn to capture output
         let child = self.spawn_regular(command)?;
-
-        let ManagedChild::Regular(child) = child else {
-            unreachable!("spawn_regular always returns Regular variant");
-        };
 
         let pgid = child.id();
 
@@ -545,8 +560,8 @@ pub(super) mod tests {
             (pty.id().unwrap(), "exit 1".to_string()),
         ];
 
-        regular.wait().await.unwrap();
-        pty.wait().await.unwrap();
+        reaped(&mut regular).await;
+        reaped(&mut pty).await;
 
         assert_eq!(*seen.lock().unwrap(), expected);
     }
@@ -566,6 +581,18 @@ pub(super) mod tests {
         fn drop(&mut self) {
             std::env::remove_var(self.0);
         }
+    }
+
+    /// Poll until the process has exited and is reaped.
+    async fn reaped(child: &mut ManagedChild) {
+        for _ in 0..500 {
+            if child.reap().is_some() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        panic!("the command never exited");
     }
 
     fn pty_available() -> bool {
@@ -672,7 +699,7 @@ pub(super) mod tests {
 
         let command = format!("{PROBE} > '{}'", out.display());
         let mut child = executor.spawn(&command, true).unwrap();
-        child.wait().await.unwrap();
+        reaped(&mut child).await;
 
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "unset");
     }
@@ -700,7 +727,7 @@ pub(super) mod tests {
             out.display()
         );
         let mut child = executor.spawn(&command, true).unwrap();
-        child.wait().await.unwrap();
+        reaped(&mut child).await;
 
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "ff61fe");
     }

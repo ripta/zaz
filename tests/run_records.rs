@@ -216,6 +216,35 @@ fn records_survive_a_daemon_restart() {
         .all(|(_, writer)| *writer == WriterKind::Daemon));
 }
 
+/// The service runs on a PTY, so this is also the stop of a process zaz reaps itself.
+#[test]
+fn a_service_stopped_at_shutdown_is_on_disk_after_a_restart() {
+    let marker = TempDir::new().unwrap();
+    let ready = marker.path().join("ready");
+    let fixture = Fixture::new(&format!(
+        "[[groups]]\nname = \"g\"\npatterns = [\"*.watched\"]\n\
+         [[groups.services]]\nname = \"web\"\ncommand = \"touch '{}'; exec sleep 60\"\n",
+        ready.display()
+    ));
+    let services = || fixture.records(RecordKind::Service);
+
+    let mut daemon = fixture.start();
+    eventually("the service to start", || ready.exists());
+    daemon.stop();
+    let first = services();
+    let mut daemon = fixture.start();
+    daemon.stop();
+
+    let [(record, writer)] = first.as_slice() else {
+        panic!("expected one record, got {first:?}");
+    };
+    assert_eq!(*writer, WriterKind::Daemon);
+    assert_eq!((record.group.as_str(), record.name.as_str()), ("g", "web"));
+    assert_eq!(record.end, RunEnd::Signaled(15));
+    assert_eq!(record.stopper, Some(Stopper::Shutdown));
+    assert_eq!(services().first(), first.first());
+}
+
 /// The first task fails before the stop begins. The second prints more than the log channel holds,
 /// and ignores SIGTERM until it has printed.
 #[test]

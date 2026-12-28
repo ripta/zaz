@@ -22,6 +22,9 @@ pub(super) struct Hold {
     /// A dependency's restart is owed. It names that dependency.
     pub(super) dependency: Option<String>,
 
+    /// What the held restart that no dependency caused is for. It goes with `save`.
+    pub(super) trigger: Option<TriggerKind>,
+
     /// When the first signal was withheld from the process that runs now. A duration counts from
     /// here, and only the next spawn resets it.
     pub(super) since: Option<Instant>,
@@ -229,7 +232,13 @@ impl Engine {
             lines.push((idx, format!("sending the held restart: {why}")));
             cascade |= group.holds[idx].cascade;
             for_dependency |= group.holds[idx].dependency.is_some();
-            signals.push(idx);
+            let hold = &group.holds[idx];
+            let trigger = if hold.save {
+                hold.trigger.unwrap_or(TriggerKind::FileChange)
+            } else {
+                TriggerKind::ServiceRestart
+            };
+            signals.push((idx, trigger));
         }
 
         if signals.is_empty() {
@@ -250,7 +259,14 @@ impl Engine {
             self.say_restart_goes_out(group_name);
         }
 
-        let mut action = OwedAction::new(group_name, generation, false, cascade);
+        // Every signal carries its own trigger, and the group is not being started.
+        let mut action = OwedAction::new(
+            group_name,
+            generation,
+            false,
+            cascade,
+            TriggerKind::ServiceRestart,
+        );
         action.planned = true;
         action.plan = self.fresh_start_id();
         action.signals = signals;
@@ -1448,7 +1464,14 @@ mod tests {
         engine.restart_process("a", "build").await.unwrap();
         assert!(engine.groups["a"].holds[0].replaced, "before the plan");
 
-        engine.plan_service_starts("a", false, true, Some("other"), &mut Default::default());
+        engine.plan_service_starts(
+            "a",
+            false,
+            true,
+            Some("other"),
+            TriggerKind::FileChange,
+            &mut Default::default(),
+        );
         assert!(engine.groups["a"].holds[0].replaced, "after the plan");
 
         touch(&go);
@@ -2522,7 +2545,7 @@ mod tests {
         let group = engine.groups.get_mut(group).unwrap();
         kill(group.services[idx].pid());
 
-        while group.services[idx].check().unwrap().is_none() {
+        while group.services[idx].check().is_none() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
@@ -2742,8 +2765,15 @@ mod tests {
         settle(&mut engine, &["a", "b"]).await;
 
         engine.groups.get_mut("b").unwrap().restart.owed = Some("a".to_string());
-        let planned = engine.plan_service_starts("b", false, false, None, &mut Default::default());
-        assert_eq!(planned.signals, [0]);
+        let planned = engine.plan_service_starts(
+            "b",
+            false,
+            false,
+            None,
+            TriggerKind::FileChange,
+            &mut Default::default(),
+        );
+        assert_eq!(planned.signals, [(0, TriggerKind::FileChange)]);
         assert!(engine.groups["b"].restart.owed.is_none());
         assert_eq!(
             engine.state().groups["b"].services[0].restart_owed,
@@ -2752,7 +2782,7 @@ mod tests {
 
         // A queued signal that something supersedes is never sent, so nothing is on its way.
         let generation = engine.groups["b"].generation;
-        let mut action = OwedAction::new("b", generation, false, false);
+        let mut action = OwedAction::new("b", generation, false, false, TriggerKind::FileChange);
         action.planned = true;
         action.signals = planned.signals;
         engine.owed_service_actions.push_back(action);
@@ -2949,7 +2979,14 @@ mod tests {
         gone(&mut engine, "b", 1).await;
         std::fs::remove_dir(&workdir).unwrap();
         engine.groups.get_mut("b").unwrap().restart.owed = Some("a".to_string());
-        engine.plan_service_starts("b", false, false, None, &mut Default::default());
+        engine.plan_service_starts(
+            "b",
+            false,
+            false,
+            None,
+            TriggerKind::FileChange,
+            &mut Default::default(),
+        );
         tick(&mut engine, 3).await;
 
         // The first service failed to spawn, and its plan's other start went with it.
@@ -2986,7 +3023,14 @@ mod tests {
         gone(&mut engine, "b", 0).await;
         touch(&block);
         engine.groups.get_mut("b").unwrap().restart.owed = Some("a".to_string());
-        engine.plan_service_starts("b", false, false, None, &mut Default::default());
+        engine.plan_service_starts(
+            "b",
+            false,
+            false,
+            None,
+            TriggerKind::FileChange,
+            &mut Default::default(),
+        );
         assert_eq!(owed(&mut engine, "b"), says("waits for the respawn"));
 
         engine.cancel_starts("b", true);
@@ -3012,8 +3056,8 @@ mod tests {
         );
 
         let generation = engine.groups["a"].generation;
-        let mut action = OwedAction::new("a", generation, false, false);
-        action.signals = vec![0];
+        let mut action = OwedAction::new("a", generation, false, false, TriggerKind::FileChange);
+        action.signals = vec![(0, TriggerKind::FileChange)];
         engine.owed_service_actions.push_back(action);
         assert_eq!(owed(&mut engine, "a"), says("waits for the respawn"));
         engine.drop_owed_actions("a");

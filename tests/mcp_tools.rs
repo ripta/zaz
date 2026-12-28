@@ -238,6 +238,74 @@ fn mcp_zaz_status_reports_the_watched_file_count() {
     wait_for_status(&socket, dir, |report| report["watched_files"] == 1);
 }
 
+/// A service's finish as status and the exit line report it. Catches a PTY failure read as exit
+/// code 1, and a death by signal given a code.
+#[test]
+fn mcp_zaz_status_reports_the_real_exit_code_of_a_service() {
+    let temp = Reaped(TempDir::new().unwrap());
+    let dir = temp.0.path();
+    let config = dir.join("zaz.toml");
+    std::fs::write(
+        &config,
+        r#"
+[[group]]
+name = "exits"
+patterns = ["*.never-matches"]
+
+[[group.service]]
+name = "pty"
+command = "exit 2"
+
+[[group.service]]
+name = "signalled"
+command = "kill -KILL $$"
+
+[[group.service]]
+name = "piped"
+no_pty = true
+command = "exit 3"
+"#,
+    )
+    .unwrap();
+    let socket = unique_socket_path(&temp.0, "mcp-exit");
+    let _guard = StartedDaemon::launch(dir, &config, &socket);
+
+    let report = wait_for_status(&socket, dir, |report| {
+        report["groups"][0]["processes"]
+            .as_array()
+            .is_some_and(|processes| processes.iter().all(|p| !p["last_finished_at"].is_null()))
+    });
+
+    let exit_code = |name: &str| {
+        report["groups"][0]["processes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == name)
+            .map(|p| p["exit_code"].clone())
+            .unwrap()
+    };
+    assert_eq!(exit_code("pty"), 2);
+    assert_eq!(exit_code("signalled"), Value::Null);
+    assert_eq!(exit_code("piped"), 3);
+
+    for (name, line) in [
+        ("pty", "(exit code: 2)"),
+        ("signalled", "(exit code: ?)"),
+        ("piped", "(exit code: 3)"),
+    ] {
+        let response = call_tool(&socket, dir, "zaz_logs", json!({ "name": name }));
+        assert_not_error(&response);
+        let logs: LogsReport = parse_structured(&response);
+
+        assert!(
+            logs.entries.iter().any(|e| e.content.contains(line)),
+            "no `{line}` for {name}: {:?}",
+            logs.entries
+        );
+    }
+}
+
 #[test]
 fn mcp_zaz_list_groups_returns_summary() {
     let temp = TempDir::new().unwrap();

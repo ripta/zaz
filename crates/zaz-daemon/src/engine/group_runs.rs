@@ -193,13 +193,14 @@ impl Engine {
             end,
             stopper,
             trigger: Some(run.trigger),
+            ready: None,
             spawned: run.spawned,
         });
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::path::Path;
 
     use tempfile::TempDir;
@@ -215,14 +216,14 @@ mod tests {
     use crate::GroupStatus;
 
     /// An engine that records into a store of the test's own.
-    struct Recorded {
-        engine: KillOnDrop,
+    pub(in crate::engine) struct Recorded {
+        pub(in crate::engine) engine: KillOnDrop,
         recorder: Recorder,
         dir: TempDir,
     }
 
     impl Recorded {
-        fn new(mut engine: KillOnDrop) -> Self {
+        pub(in crate::engine) fn new(mut engine: KillOnDrop) -> Self {
             let dir = TempDir::new().unwrap();
             let recorder = Recorder::at(dir.path().join("records.db"), Path::new("zaz.toml"));
             engine.set_recorder(recorder.clone());
@@ -234,7 +235,7 @@ mod tests {
             }
         }
 
-        async fn records(&self, kind: RecordKind) -> Vec<Record> {
+        pub(in crate::engine) async fn records(&self, kind: RecordKind) -> Vec<Record> {
             self.recorder.close().await;
             let mut records = read_records(&self.dir.path().join("records.db"), &[kind]).unwrap();
             records.reverse();
