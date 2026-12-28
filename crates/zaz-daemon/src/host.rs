@@ -2221,8 +2221,8 @@ mod tests {
         }
     }
 
-    /// A store in `dir` that holds one run of `app`'s task, and a recorder over it.
-    async fn seeded_recorder(dir: &std::path::Path) -> (PathBuf, Recorder) {
+    /// A store in `dir` that holds one run of `app`'s task, and the config it is for.
+    async fn seeded_store(dir: &std::path::Path) -> (PathBuf, PathBuf) {
         let (store, config) = (dir.join("records.db"), dir.join("zaz.toml"));
         let writer = Recorder::at(store.clone(), &config);
         writer.record(Record {
@@ -2242,14 +2242,14 @@ mod tests {
         });
         writer.close().await;
 
-        (store.clone(), Recorder::at(store, &config))
+        (store, config)
     }
 
     #[tokio::test]
     async fn run_records_are_read_while_the_daemon_is_starting_and_in_load_error() {
         let mut fixture = Fixture::with_fifo();
-        let (_, recorder) = seeded_recorder(fixture.dir.path()).await;
-        fixture.host.record_runs(recorder);
+        let (store, config) = seeded_store(fixture.dir.path()).await;
+        fixture.host.record_runs(Recorder::at(store, &config));
         fixture.host.begin_first_load();
 
         let starting = report(fixture.request(task_records_request()).await);
@@ -2274,9 +2274,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("zaz.toml"), CONFIG).unwrap();
         let mut fixture = Fixture::at(dir);
-        let (store, recorder) = seeded_recorder(fixture.dir.path()).await;
-        fixture.host.record_runs(recorder);
+        let (store, config) = seeded_store(fixture.dir.path()).await;
+
+        // A recorder keeps the lock shared while it has the store open, so this comes before it.
         let lock = crate::records::hold_lock(&store);
+        fixture.host.record_runs(Recorder::at(store, &config));
 
         let (response_tx, mut records) = oneshot::channel();
         fixture
