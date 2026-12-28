@@ -461,10 +461,9 @@ behavior. The `pty-less-environment` example covers this case.
 ### Default ignore list
 
 modd silently ignores VCS directories (`.git`, `.hg`, `.svn`),
-`.DS_Store`, and editor swap files. zaz ignores nothing implicitly; a
-glob like `**/*` will match `.git/HEAD` unless explicit `ignore`
-patterns exclude it. Migrate the modd defaults you depend on into the
-group's `ignore` array.
+`.DS_Store`, and editor swap files. zaz ignores those in every group too, and
+also `node_modules/` and `target/`. A modd block that watches a path under
+either of those has no zaz equivalent. Run `zaz ignores` for the full list.
 
 ### One-shot vs always-on invocation
 

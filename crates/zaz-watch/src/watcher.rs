@@ -20,9 +20,6 @@ pub struct WatcherConfig {
 
     /// Debounce duration.
     pub debounce: Duration,
-
-    /// Default patterns to ignore.
-    pub default_ignores: Vec<String>,
 }
 
 impl Default for WatcherConfig {
@@ -30,25 +27,8 @@ impl Default for WatcherConfig {
         Self {
             root: PathBuf::from("."),
             debounce: Duration::from_millis(100),
-            default_ignores: default_ignores(),
         }
     }
-}
-
-/// Default ignore patterns for common files that shouldn't trigger rebuilds.
-pub fn default_ignores() -> Vec<String> {
-    vec![
-        "**/.git/**".to_string(),
-        "**/.hg/**".to_string(),
-        "**/.svn/**".to_string(),
-        "**/.DS_Store".to_string(),
-        "**/node_modules/**".to_string(),
-        "**/target/**".to_string(),
-        "**/*.swp".to_string(),
-        "**/*~".to_string(),
-        "**/#*#".to_string(),
-        "**/.#*".to_string(),
-    ]
 }
 
 /// A file event from the watcher.
