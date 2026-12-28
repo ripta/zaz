@@ -140,6 +140,20 @@ In a group's commands, the changed files are the ones that group's own
 `${zaz:prefix}` hold only those files. A file that only another group matches
 is left out, even when both were saved together.
 
+All three are empty when a run has no changed files. That covers startup,
+`zaz task`, a reload, a change to a watched environment source, a manual
+restart, and a restart that a dependency causes. The exception is a rerun of a
+task that a restart stopped. It keeps the
+[files of the stopped run](#restarting-a-running-task).
+
+A command can fail on an empty list, or do something else. `go test ${zaz:dirs}`
+becomes a bare `go test`, which fails when the config directory has no Go files.
+Use a command that needs no list, such as `go test ./...`, or set
+[`on_change_only`](#tasks-grouptask) on the task. A restart of that one task still
+runs it with an empty list.
+
+A deleted file counts as changed, so a path in the list may no longer exist.
+
 `${zaz:root}` errors at expansion time if the runtime context has not
 recorded a config root; in normal CLI use this is always set.
 

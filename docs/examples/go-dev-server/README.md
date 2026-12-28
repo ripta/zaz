@@ -8,7 +8,8 @@ starts; if any task fails the service is not (re)started.
 
 - Parallel tasks followed by a long-running service in the same group.
 - Glob `ignore` for test files and the build output directory.
-- `${zaz:dirs}` to scope `go test` to the directories that actually changed.
+- `go test ./...` to test the packages that import a changed one too. Go caches
+  the results of packages a change does not affect.
 - `on_change_only = true` on `test` so it skips the initial startup pass.
 - `signal = "SIGTERM"` for graceful service shutdown on restart. PTY is on
   by default, which keeps colored output and any TTY-only behavior intact.

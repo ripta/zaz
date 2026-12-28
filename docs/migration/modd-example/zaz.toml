@@ -13,14 +13,15 @@ patterns = []
   name = "cloud-sql-proxy"
   command = "cloud-sql-proxy"
 
-# Run the test suite scoped to whichever directories changed.
+# Run the test suite. `./...` replaces modd's `@dirmods`, because `${zaz:dirs}`
+# is empty at startup. Go caches the packages a change does not affect.
 [[group]]
 name = "go-test"
 patterns = ["**/*.go"]
 
   [[group.task]]
   name = "test"
-  command = "go test ${zaz:dirs}"
+  command = "go test ./..."
 
 # Build and run the servers. Depends on go-test so tests are gated before
 # the binary is rebuilt; signal = "SIGTERM" mirrors the modd `+sigterm`
