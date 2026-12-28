@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::signal::unix::{signal, Signal as UnixSignal, SignalKind};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -317,27 +317,13 @@ impl StreamingRun {
         // Spawn tasks to read stdout/stderr
         // Important: if not spawning a reader, drop the sender so recv() returns None
         if let Some(stdout) = stdout {
-            let tx = stdout_tx;
-            tokio::spawn(async move {
-                let reader = BufReader::new(stdout);
-                let mut lines = reader.lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let _ = tx.send(line);
-                }
-            });
+            tokio::spawn(read_lines(stdout, stdout_tx));
         } else {
             drop(stdout_tx);
         }
 
         if let Some(stderr) = stderr {
-            let tx = stderr_tx;
-            tokio::spawn(async move {
-                let reader = BufReader::new(stderr);
-                let mut lines = reader.lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let _ = tx.send(line);
-                }
-            });
+            tokio::spawn(read_lines(stderr, stderr_tx));
         } else {
             drop(stderr_tx);
         }
@@ -501,6 +487,32 @@ impl StreamingRun {
             outlived_kill: ended.is_none(),
             usage: ended.and_then(|ended| ended.usage),
         })
+    }
+}
+
+/// Read one pipe of a command to its end, sending each line on.
+///
+/// Bytes that are not UTF-8 are replaced, not treated as an error. A reader that stopped at them
+/// would close the pipe, and the command would die at its next write.
+async fn read_lines(pipe: impl AsyncRead + Unpin, lines: mpsc::UnboundedSender<String>) {
+    let mut reader = BufReader::new(pipe);
+    let mut line = Vec::new();
+
+    loop {
+        line.clear();
+
+        match reader.read_until(b'\n', &mut line).await {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!(error = %e, "could not read a command's output");
+                return;
+            }
+        }
+
+        let text = line.strip_suffix(b"\n").unwrap_or(&line);
+        let text = text.strip_suffix(b"\r").unwrap_or(text);
+        let _ = lines.send(String::from_utf8_lossy(text).into_owned());
     }
 }
 
@@ -797,6 +809,21 @@ pub(super) mod tests {
 
         assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 100);
         assert_eq!(output.stdout.len(), 100);
+    }
+
+    /// Catches a reader that stops at the first byte that is not UTF-8. The rest of the output is
+    /// then lost, and the closed pipe kills the command at its next write.
+    #[tokio::test]
+    async fn output_that_is_not_utf8_is_replaced_and_the_rest_is_kept() {
+        let output = Executor::new(Some("/bin/sh".to_string()))
+            .run("for fd in 1 2; do printf 'a\\377b\\r\\n' >&$fd; sleep 0.2; printf 'more\\n\\nend' >&$fd; done")
+            .await
+            .unwrap();
+
+        assert_eq!((output.exit_code, output.signal), (Some(0), None));
+        let expected = ["a\u{fffd}b", "more", "", "end"];
+        assert_eq!(output.stdout, expected);
+        assert_eq!(output.stderr, expected);
     }
 
     /// Kills a test's process group, however the test ends.
