@@ -43,7 +43,7 @@ release:
 	cargo build --release
 
 install:
-	cargo install --path .
+	cargo install --locked --path .
 
 test:
 	cargo test --workspace --locked
