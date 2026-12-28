@@ -246,6 +246,10 @@ so. The check that runs before a daemon starts still refuses a busy server.
 No refusal reads as `no daemon running`. `zaz start` and `zaz daemon` leave a
 refused socket in place and exit `1`. `zaz stop` exits `1` too.
 
+One case exits `4` in place of `1`. A `zaz daemon` or `zaz supervisor` that finds
+the socket's lock held, and its server busy, reports it as
+[already running](#exit-codes).
+
 ## Exit codes
 
 zaz follows the LSB / `systemctl` convention:

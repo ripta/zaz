@@ -156,6 +156,9 @@ pub(crate) async fn check_daemon_availability(
 ///
 /// A lock that another user's daemon holds cannot be opened. So a failure is reported as the
 /// socket's refusal when a connect is refused, and as itself otherwise.
+///
+/// A held lock is the exception to that. A busy refusal does not replace it, so a start that loses
+/// the race to a daemon with a full accept queue still exits as already running.
 pub(crate) async fn lock_socket(socket_path: &Path) -> Result<DaemonLock, DaemonError> {
     let failed = match DaemonLock::acquire(socket_path) {
         Ok(lock) => return Ok(lock),
@@ -163,8 +166,16 @@ pub(crate) async fn lock_socket(socket_path: &Path) -> Result<DaemonLock, Daemon
     };
 
     match tokio::time::timeout(Duration::from_secs(1), Client::connect(socket_path)).await {
-        Ok(Err(e)) if e.is_refusal() => Err(e),
+        Ok(Err(e)) if e.is_refusal() => Err(lock_failure(failed, e)),
         _ => Err(failed),
+    }
+}
+
+/// The error to report when the lock failed with `failed` and the connect was then `refused`.
+fn lock_failure(failed: DaemonError, refused: DaemonError) -> DaemonError {
+    match failed {
+        DaemonError::AlreadyRunning { .. } if refused.is_busy_refusal() => failed,
+        _ => refused,
     }
 }
 
@@ -788,6 +799,58 @@ mod tests {
         );
         assert!(matches!(found, Ok(StartupOutcome::Ready(_))), "{found:?}");
         assert!(alive);
+    }
+
+    /// Catches a start that loses the race to a daemon with a full accept queue, and exits as a
+    /// crash in place of naming the winner.
+    #[test]
+    fn a_held_lock_outranks_a_busy_refusal() {
+        let held = DaemonError::AlreadyRunning {
+            socket: "busy.sock".into(),
+        };
+        let DaemonAvailability::Refused(busy) = busy_reply() else {
+            unreachable!("a busy reply is a refusal");
+        };
+
+        let reported = lock_failure(held, busy);
+
+        assert!(
+            matches!(reported, DaemonError::AlreadyRunning { .. }),
+            "{reported:?}"
+        );
+    }
+
+    /// Catches a lock failure that hides a refusal which will not pass, or a lock that could not
+    /// be opened hiding that a server listens.
+    #[test]
+    fn a_refusal_outranks_any_other_lock_failure() {
+        let refused = |reason| DaemonError::SocketRefused {
+            socket: "s.sock".into(),
+            reason,
+            advice: String::new(),
+        };
+        let held = || DaemonError::AlreadyRunning {
+            socket: "s.sock".into(),
+        };
+        let unopened =
+            || DaemonError::Bind(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let other_user = SocketReason::OtherUser {
+            peer_uid: 502,
+            own_uid: 501,
+        };
+
+        let lasting = [
+            lock_failure(held(), refused(other_user)),
+            lock_failure(held(), refused(SocketReason::Denied { owner: None })),
+            lock_failure(unopened(), refused(SocketReason::Busy)),
+        ];
+
+        for reported in lasting {
+            assert!(
+                matches!(reported, DaemonError::SocketRefused { .. }),
+                "{reported:?}"
+            );
+        }
     }
 
     #[tokio::test]

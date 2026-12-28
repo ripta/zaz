@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use support::{own_uid, reap_daemons, run_bounded, stderr_string, stdout_string, zaz_bin};
 use tempfile::TempDir;
-use zaz_daemon::ApiResponse;
+use zaz_daemon::{ApiResponse, DaemonLock};
 
 const CONFIG: &str =
     "[[group]]\nname = \"g\"\npatterns = []\n\n[[group.daemon]]\nname = \"d\"\ncommand = \"sleep 600\"\n";
@@ -207,6 +207,74 @@ async fn every_command_leaves_a_server_too_busy_to_accept() {
         assert_refused(&format!("{args:?}"), &output, &socket, &["too busy"]);
         let found = std::fs::metadata(&socket).expect("the socket was removed");
         assert_eq!(found.ino(), inode, "{args:?}");
+    }
+}
+
+/// A start that loses the race for the lock exits as already running, even when the winner's queue
+/// is full, so its launcher goes on to find the winner. The test holds the winner's lock itself.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_start_that_meets_a_held_lock_and_a_busy_server_is_already_running() {
+    let fixture = Fixture::new();
+    let socket = fixture.path("s.sock");
+    let _lock = DaemonLock::acquire(&socket).unwrap();
+    let unbound = tokio::net::UnixSocket::new_stream().unwrap();
+    unbound.bind(&socket).unwrap();
+    let _listener = unbound.listen(0).unwrap();
+    let _pending = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    let config = fixture.path("p/zaz.toml");
+    let config = config.to_str().unwrap();
+
+    for args in [&["daemon"][..], &["--config", config, "supervisor"]] {
+        let output = fixture.run(&socket, args);
+
+        let stderr = stderr_string(&output);
+        assert_eq!(output.status.code(), Some(4), "{args:?}: {stderr}");
+        assert!(stderr.contains("already running"), "{args:?}: {stderr}");
+    }
+}
+
+/// A held lock says a daemon runs, but not that this user can use it. A refusal that will not pass
+/// is still what gets said.
+#[test]
+fn a_held_lock_does_not_hide_a_refusal_that_lasts() {
+    let fixture = Fixture::new();
+    let listener = Listener::bind(fixture.path("s.sock"));
+    let _lock = DaemonLock::acquire(&listener.socket).unwrap();
+    let config = fixture.path("p/zaz.toml");
+    let config = config.to_str().unwrap();
+    let starts = [&["daemon"][..], &["--config", config, "supervisor"]];
+
+    for args in starts {
+        let output = run_bounded(
+            fixture
+                .on_socket(&listener.socket, args)
+                .env("ZAZ_TEST_FOREIGN_SOCKET", &listener.socket),
+        );
+
+        assert_refused(
+            &format!("{args:?}"),
+            &output,
+            &listener.socket,
+            &["served by uid"],
+        );
+        listener.assert_undisturbed();
+    }
+
+    if is_root() {
+        return;
+    }
+    std::fs::set_permissions(&listener.socket, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    for args in starts {
+        let output = fixture.run(&listener.socket, args);
+
+        assert_refused(
+            &format!("{args:?}"),
+            &output,
+            &listener.socket,
+            &["denied the connect"],
+        );
     }
 }
 
