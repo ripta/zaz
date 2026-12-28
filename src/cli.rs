@@ -105,8 +105,8 @@ fn suggest_restart_group(mut err: clap::Error, args: &[OsString]) -> clap::Error
     err
 }
 
-/// clap's typo tip matches hidden aliases, which are old names kept for scripts. Offer the command
-/// each one stands for.
+/// clap's typo tip matches hidden names too. A hidden alias is an old name kept for scripts, so
+/// offer the command it stands for. A hidden command is internal, so never offer it.
 fn suggest_current_names(mut err: clap::Error) -> clap::Error {
     let Some(ContextValue::Strings(offered)) = err.get(ContextKind::SuggestedSubcommand) else {
         return err;
@@ -115,21 +115,29 @@ fn suggest_current_names(mut err: clap::Error) -> clap::Error {
     let root = Cli::command();
     let mut names: Vec<String> = Vec::new();
     for offer in offered {
-        let renamed = root.get_subcommands().find(|sub| {
-            sub.get_all_aliases().any(|alias| alias == offer)
-                && !sub.get_visible_aliases().any(|alias| alias == offer)
-        });
-        let name = renamed
+        let command = root.find_subcommand(offer);
+        if command.is_some_and(|sub| sub.is_hide_set()) {
+            continue;
+        }
+
+        // A visible alias is offered as it is.
+        let name = command
+            .filter(|sub| !sub.get_visible_aliases().any(|alias| alias == offer))
             .map_or(offer.as_str(), |sub| sub.get_name())
             .to_string();
         if !names.contains(&name) {
             names.push(name);
         }
     }
-    err.insert(
-        ContextKind::SuggestedSubcommand,
-        ContextValue::Strings(names),
-    );
+
+    if names.is_empty() {
+        err.remove(ContextKind::SuggestedSubcommand);
+    } else {
+        err.insert(
+            ContextKind::SuggestedSubcommand,
+            ContextValue::Strings(names),
+        );
+    }
 
     err
 }
@@ -480,6 +488,26 @@ mod tests {
 
             assert_eq!(err.exit_code(), 2, "{typed}");
             assert_eq!(names, offered, "{typed}");
+        }
+    }
+
+    /// clap's typo tip matches hidden commands too. Catches a tip that offers an internal command, or
+    /// one left with nothing to offer.
+    #[test]
+    fn a_mistyped_hidden_command_gets_no_tip() {
+        for typed in ["superviso", "supervisr"] {
+            let Err(err) = parse(&format!("zaz {typed}")) else {
+                panic!("{typed} was accepted");
+            };
+            let message = err.to_string();
+
+            assert_eq!(err.exit_code(), 2, "{typed}");
+            assert!(
+                err.get(ContextKind::SuggestedSubcommand).is_none(),
+                "{message}"
+            );
+            assert!(!message.contains("tip:"), "{message}");
+            assert!(!message.contains("'supervisor'"), "{message}");
         }
     }
 
