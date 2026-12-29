@@ -13,9 +13,10 @@ use zaz_config::{
     UserConfig,
 };
 use zaz_daemon::{
-    discover_config_upward, resolve_target, resolve_workspace_socket, ApiRequest, ApiResponse,
-    Client, ConfigOrigin, DaemonError, DaemonHost, DaemonLock, DaemonState, DaemonTarget, Engine,
-    EngineCommand, EpochMillis, LockHolder, LockProbe, Recorder, RunRecord, Server, WriterKind,
+    discover_config_upward, resolve_control_target, resolve_target, resolve_workspace_socket,
+    ApiRequest, ApiResponse, Client, ConfigOrigin, DaemonError, DaemonHost, DaemonLock,
+    DaemonState, DaemonTarget, Engine, EngineCommand, EpochMillis, LockHolder, LockProbe, Recorder,
+    RunRecord, Server, WriterKind,
 };
 use zaz_mcp::{probe_kind, DaemonKind, McpError};
 use zaz_process::{CancelHandle, DaemonLauncher, LaunchHandle, KILL_GRACE, TERMINATE_GRACE};
@@ -476,7 +477,7 @@ async fn main() {
 
 /// Walk an `anyhow::Error` chain and return the first structured recovery hint
 /// it carries, if any. Recognized error types: [`DaemonError`], [`McpError`],
-/// [`NoDaemon`], [`StuckDaemon`], and [`ConfigError`].
+/// [`NoDaemon`], [`StuckDaemon`], [`RestartNeedsConfigs`], and [`ConfigError`].
 fn error_hint(err: &anyhow::Error) -> Option<String> {
     for cause in err.chain() {
         if let Some(de) = cause.downcast_ref::<DaemonError>() {
@@ -494,6 +495,9 @@ fn error_hint(err: &anyhow::Error) -> Option<String> {
         }
         if let Some(stuck) = cause.downcast_ref::<StuckDaemon>() {
             return Some(stuck.hint().to_string());
+        }
+        if let Some(restart) = cause.downcast_ref::<RestartNeedsConfigs>() {
+            return Some(restart.hint().to_string());
         }
         if let Some(ce) = cause.downcast_ref::<ConfigError>() {
             if let Some(h) = ce.hint() {
@@ -632,11 +636,8 @@ async fn try_main() -> Result<()> {
                 cli.log_file.as_deref(),
                 LogFormats::default(),
             );
-            let target = resolve_command_target(
-                &at_most_one_config(&cli.config)?,
-                cli.socket.clone(),
-                &current_dir,
-            )?;
+            let target =
+                resolve_control_command_target(&cli.config, cli.socket.clone(), &current_dir)?;
             show_status(&target, timestamps).await
         }
         Some(Commands::ShowEnv { group, project }) => {
@@ -647,14 +648,12 @@ async fn try_main() -> Result<()> {
                 cli.log_file.as_deref(),
                 LogFormats::default(),
             );
-            let target = resolve_command_target(
-                &at_most_one_config(&cli.config)?,
-                cli.socket.clone(),
-                &current_dir,
-            )?;
+            let target =
+                resolve_control_command_target(&cli.config, cli.socket.clone(), &current_dir)?;
             show_env(&target, group, project).await
         }
         Some(Commands::Restart { wait_timeout }) => {
+            refuse_restart_without_configs(&cli, &current_dir)?;
             let (launch, guard) = prepare_launch(&cli, &current_dir)?;
             _log_guard = guard;
             restart_daemon(&launch, wait_timeout).await
@@ -671,11 +670,8 @@ async fn try_main() -> Result<()> {
                 cli.log_file.as_deref(),
                 LogFormats::default(),
             );
-            let target = resolve_command_target(
-                &at_most_one_config(&cli.config)?,
-                cli.socket.clone(),
-                &current_dir,
-            )?;
+            let target =
+                resolve_control_command_target(&cli.config, cli.socket.clone(), &current_dir)?;
             restart_group(&target, group, project).await
         }
         Some(Commands::RestartProcess {
@@ -690,11 +686,8 @@ async fn try_main() -> Result<()> {
                 cli.log_file.as_deref(),
                 LogFormats::default(),
             );
-            let target = resolve_command_target(
-                &at_most_one_config(&cli.config)?,
-                cli.socket.clone(),
-                &current_dir,
-            )?;
+            let target =
+                resolve_control_command_target(&cli.config, cli.socket.clone(), &current_dir)?;
             restart_process(&target, group, process, project).await
         }
         Some(Commands::Stop { wait_timeout }) => {
@@ -705,11 +698,8 @@ async fn try_main() -> Result<()> {
                 cli.log_file.as_deref(),
                 LogFormats::default(),
             );
-            let target = resolve_command_target(
-                &at_most_one_config(&cli.config)?,
-                cli.socket.clone(),
-                &current_dir,
-            )?;
+            let target =
+                resolve_control_command_target(&cli.config, cli.socket.clone(), &current_dir)?;
             stop_daemon(&target, wait_timeout).await
         }
         Some(Commands::Reload) => {
@@ -720,11 +710,8 @@ async fn try_main() -> Result<()> {
                 cli.log_file.as_deref(),
                 LogFormats::default(),
             );
-            let target = resolve_command_target(
-                &at_most_one_config(&cli.config)?,
-                cli.socket.clone(),
-                &current_dir,
-            )?;
+            let target =
+                resolve_control_command_target(&cli.config, cli.socket.clone(), &current_dir)?;
             reload_config(&target).await
         }
         Some(Commands::Check { file, json }) => {
@@ -1048,13 +1035,24 @@ impl NoDaemon {
     fn annotations(&self) -> Vec<(&'static str, String)> {
         let mut lines = Vec::new();
 
-        if self.target.config().is_some() {
+        if !matches!(self.target, DaemonTarget::Explicit { .. }) {
             lines.push(("socket", self.target.socket().display().to_string()));
         }
 
-        if self.target.config_origin() == Some(ConfigOrigin::Upward) {
+        let found_upward = match &self.target {
+            DaemonTarget::ForConfig {
+                origin: ConfigOrigin::Upward,
+                ..
+            } => Some("config"),
+            DaemonTarget::Workspace {
+                origin: ConfigOrigin::Upward,
+                ..
+            } => Some("workspace"),
+            _ => None,
+        };
+        if let Some(label) = found_upward {
             lines.push((
-                "config",
+                label,
                 "found by searching upward from the current directory".to_string(),
             ));
         }
@@ -1063,15 +1061,31 @@ impl NoDaemon {
     }
 
     fn hint(&self) -> &'static str {
-        "start one with `zaz start`"
+        match self.target {
+            DaemonTarget::Workspace { .. } => {
+                "start one with `zaz start`, with a `--config` for each of its projects"
+            }
+            _ => "start one with `zaz start`",
+        }
     }
 }
 
 impl fmt::Display for NoDaemon {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.target.config() {
-            Some(config) => write!(f, "no daemon running for {}", config.display()),
-            None => write!(f, "no daemon running at {}", self.target.socket().display()),
+        match &self.target {
+            DaemonTarget::Explicit { socket } => {
+                write!(f, "no daemon running at {}", socket.display())
+            }
+            DaemonTarget::ForConfig { config, .. } => {
+                write!(f, "no daemon running for {}", config.display())
+            }
+            DaemonTarget::Workspace { root, .. } => {
+                write!(
+                    f,
+                    "no daemon running for the workspace at {}",
+                    root.display()
+                )
+            }
         }
     }
 }
@@ -1194,6 +1208,62 @@ fn resolve_command_target(
 
     Ok(resolve_target(None, start_dir)?)
 }
+
+/// Resolve what a control command addresses: a project's daemon, or a workspace's supervisor.
+///
+/// The TUI and `zaz mcp` use [`resolve_command_target`] instead. They serve one project, and reach a
+/// supervisor only through `--socket`.
+fn resolve_control_command_target(
+    configs: &[PathBuf],
+    explicit_socket: Option<PathBuf>,
+    start_dir: &Path,
+) -> Result<DaemonTarget> {
+    let config = at_most_one_config(configs)?;
+    if explicit_socket.is_some() || config.is_some() {
+        return resolve_command_target(&config, explicit_socket, start_dir);
+    }
+
+    Ok(resolve_control_target(start_dir)?)
+}
+
+/// Refuse a `zaz restart` that names no config when a workspace root is the nearest match.
+///
+/// The search for a config would pass the workspace, and the restart would then replace the daemon
+/// of an unrelated project above it. `--socket` does not change where the config comes from.
+fn refuse_restart_without_configs(cli: &Cli, start_dir: &Path) -> Result<()> {
+    if !cli.config.is_empty() {
+        return Ok(());
+    }
+
+    match resolve_control_target(start_dir) {
+        Ok(DaemonTarget::Workspace { root, .. }) => Err(RestartNeedsConfigs { root }.into()),
+        _ => Ok(()),
+    }
+}
+
+/// `zaz restart` ran in a workspace, and was not told which configs to start again.
+#[derive(Debug)]
+struct RestartNeedsConfigs {
+    root: PathBuf,
+}
+
+impl RestartNeedsConfigs {
+    fn hint(&self) -> &'static str {
+        "pass a `--config` for each project, or run this command from a project directory"
+    }
+}
+
+impl fmt::Display for RestartNeedsConfigs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} is a workspace root, and `zaz restart` does not know its projects",
+            self.root.display()
+        )
+    }
+}
+
+impl std::error::Error for RestartNeedsConfigs {}
 
 /// Note what the first reply from an autostarted daemon said. The daemon stays up either way.
 fn log_first_reply(socket_path: &Path, state: &DaemonState) {

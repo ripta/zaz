@@ -77,6 +77,39 @@ pub fn resolve_target(
     Ok(DaemonTarget::for_config(config_path, origin))
 }
 
+/// Resolve the daemon or the workspace supervisor that a control command addresses.
+///
+/// The nearest match above `start_dir` wins. A directory with a config is a project, and one with a
+/// `.zaz/` directory and no config is a workspace root. [`resolve_target`] passes a workspace root,
+/// and can reach an unrelated project above it. It is for the clients that serve one project.
+pub fn resolve_control_target(start_dir: &Path) -> Result<DaemonTarget, DaemonError> {
+    let project = discover_config_with_origin(start_dir);
+    let workspace = discover_workspace_root_upward(start_dir);
+
+    // Both paths are ancestors of one directory, so the longer one is the nearer one. No directory
+    // is both, since a config rules out a workspace root.
+    match (project, workspace) {
+        (Some((config, origin)), Some(root))
+            if config.parent().is_some_and(|dir| dir.starts_with(&root)) =>
+        {
+            Ok(DaemonTarget::for_config(config, origin))
+        }
+        (_, Some(root)) => {
+            let origin = if root == start_dir {
+                ConfigOrigin::CurrentDir
+            } else {
+                ConfigOrigin::Upward
+            };
+
+            Ok(DaemonTarget::workspace(root, origin))
+        }
+        (Some((config, origin)), None) => Ok(DaemonTarget::for_config(config, origin)),
+        (None, None) => Err(DaemonError::SocketResolution {
+            start_dir: start_dir.to_path_buf(),
+        }),
+    }
+}
+
 /// Walk upward from `start_dir` looking for a zaz config file.
 ///
 /// Returns the path of the first matching `zaz.toml` or `zaz.json` found, or
@@ -168,7 +201,12 @@ pub fn resolve_workspace_socket(
         }
     })?;
 
-    Ok(root.join(".zaz").join("daemon.sock"))
+    Ok(workspace_socket(&root))
+}
+
+/// The socket of the supervisor of the workspace at `root`.
+pub(crate) fn workspace_socket(root: &Path) -> PathBuf {
+    root.join(".zaz").join("daemon.sock")
 }
 
 /// Unix socket server for the daemon API.

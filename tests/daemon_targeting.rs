@@ -250,3 +250,160 @@ fn reload_reports_the_block_on_stderr_under_the_error_prefix() {
         )
     );
 }
+
+/// A workspace root below another project, with a member in it. The walk that looks for a config
+/// alone passes the workspace and reaches the outer project.
+struct NestedWorkspace {
+    outer: Project,
+    root: PathBuf,
+    socket: PathBuf,
+    member: Project,
+}
+
+fn workspace_below_a_project(temp: &TempDir) -> NestedWorkspace {
+    let outer = project(temp);
+    let root = outer.dir.join("ws");
+    let zaz_dir = root.join(".zaz");
+    std::fs::create_dir_all(&zaz_dir).unwrap();
+
+    let dir = root.join("api");
+    let member_zaz_dir = dir.join(".zaz");
+    std::fs::create_dir_all(&member_zaz_dir).unwrap();
+    let config = dir.join("zaz.toml");
+    std::fs::write(&config, "").unwrap();
+
+    NestedWorkspace {
+        outer,
+        root,
+        socket: zaz_dir.join("daemon.sock"),
+        member: Project {
+            dir,
+            config,
+            socket: member_zaz_dir.join("daemon.sock"),
+        },
+    }
+}
+
+/// Catches a control command that passes a workspace root and acts on the project above it, such as
+/// a `stop` that stops another project's daemon.
+#[test]
+fn every_control_command_at_a_workspace_root_addresses_its_supervisor() {
+    let temp = TempDir::new().unwrap();
+    let ws = workspace_below_a_project(&temp);
+
+    for (args, code) in [
+        (&["status"][..], 3),
+        (&["stop"], 0),
+        (&["reload"], 1),
+        (&["show-env", "api/web"], 3),
+        (&["restart-group", "--all"], 1),
+        (&["restart-process", "api/web", "server"], 1),
+    ] {
+        let output = run_zaz(&ws.root, args);
+        let text = stdout_string(&output) + &stderr_string(&output);
+
+        assert_eq!(output.status.code(), Some(code), "{args:?}: {text}");
+        assert!(
+            text.contains(&format!(
+                "no daemon running for the workspace at {}\n     socket: {}\n",
+                text_of(&ws.root),
+                text_of(&ws.socket)
+            )),
+            "{args:?}: {text}"
+        );
+        assert!(
+            !text.contains(&text_of(&ws.outer.config)),
+            "{args:?}: {text}"
+        );
+    }
+}
+
+#[test]
+fn no_daemon_block_explains_a_workspace_found_by_the_upward_walk() {
+    let temp = TempDir::new().unwrap();
+    let ws = workspace_below_a_project(&temp);
+    let nested = ws.root.join("notes/today");
+    std::fs::create_dir_all(&nested).unwrap();
+
+    let output = run_zaz(&nested, &["status"]);
+
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(
+        stdout_string(&output),
+        format!(
+            "Client version: {}\nno daemon running for the workspace at {}\n     socket: {}\n  workspace: found by searching upward from the current directory\n       hint: start one with `zaz start`, with a `--config` for each of its projects\n",
+            env!("CARGO_PKG_VERSION"),
+            text_of(&ws.root),
+            text_of(&ws.socket)
+        )
+    );
+}
+
+/// Catches a walk that prefers a workspace to a nearer config.
+#[test]
+fn a_command_below_a_workspace_member_addresses_the_member() {
+    let temp = TempDir::new().unwrap();
+    let ws = workspace_below_a_project(&temp);
+    let nested = nested_dir(&ws.member);
+
+    let output = run_zaz(&nested, &["status"]);
+    let stdout = stdout_string(&output);
+
+    assert_eq!(output.status.code(), Some(3));
+    assert!(
+        stdout.contains(&format!(
+            "no daemon running for {}\n     socket: {}\n",
+            text_of(&ws.member.config),
+            text_of(&ws.member.socket)
+        )),
+        "{stdout}"
+    );
+}
+
+/// Catches a restart that replaces the daemon of the project above a workspace. An explicit socket
+/// does not help, since the config would still come from that project.
+#[test]
+fn restart_at_a_workspace_root_asks_for_the_configs() {
+    let temp = TempDir::new().unwrap();
+    let ws = workspace_below_a_project(&temp);
+    let socket = text_of(&ws.socket);
+
+    for args in [&["restart"][..], &["--socket", &socket, "restart"]] {
+        let output = run_zaz(&ws.root, args);
+
+        // A restart that went ahead has started a daemon, which would outlive a failed assertion.
+        let started = ws.outer.socket.exists() || ws.socket.exists();
+        for socket in [&ws.outer.socket, &ws.socket] {
+            run_zaz(&ws.root, &["--socket", &text_of(socket), "stop"]);
+        }
+
+        assert!(!started, "{args:?} started a daemon");
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(
+            stderr_string(&output),
+            format!(
+                "Error: {} is a workspace root, and `zaz restart` does not know its projects\n       hint: pass a `--config` for each project, or run this command from a project directory\n",
+                text_of(&ws.root)
+            ),
+            "{args:?}"
+        );
+    }
+}
+
+/// `zaz mcp` serves one project unless it is given a socket. Catches one that picks up a supervisor
+/// from the walk.
+#[test]
+fn mcp_at_a_workspace_root_does_not_pick_up_its_supervisor() {
+    let temp = TempDir::new().unwrap();
+    let root = root(&temp).join("ws");
+    std::fs::create_dir_all(root.join(".zaz")).unwrap();
+
+    let output = run_zaz(&root, &["mcp"]);
+    let stderr = stderr_string(&output);
+
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("could not resolve daemon socket from"),
+        "{stderr}"
+    );
+}

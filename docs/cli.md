@@ -180,8 +180,8 @@ under [zaz (default, TUI mode)](#zaz-default-tui-mode). A subcommand ignores the
 
 ## Socket and config resolution
 
-Every subcommand resolves the same way, whether it loads the config or only
-addresses a daemon:
+Every subcommand resolves a project the same way, whether it loads the config or
+only addresses a daemon:
 
 1. If `--config <PATH>` is passed, that file is the config. If
    `--socket <PATH>` is passed, that path is the socket verbatim. Explicit
@@ -209,6 +209,19 @@ A workspace supervisor follows the same `.zaz/` convention one level up: it
 binds `<workspace-root>/.zaz/daemon.sock`, where the workspace root is the
 nearest ancestor directory that holds a `.zaz/` directory but no `zaz.toml`
 or `zaz.json` of its own.
+
+`zaz status`, `zaz stop`, `zaz reload`, `zaz show-env`, `zaz restart-group`, and
+`zaz restart-process` look for a workspace root in the same walk as the config.
+The nearest match wins:
+
+- A directory with a config is a project, and the command addresses its daemon.
+  A command run inside a member's directory reaches that member.
+- A directory with a `.zaz/` directory and no config is a workspace root, and
+  the command addresses its supervisor. When none is running, the command says
+  so. It never goes on to a project above the workspace.
+
+Every other command looks only for a config, and passes over a workspace root.
+`zaz mcp` reaches a supervisor only through `--socket`.
 
 `docs/mcp.md` defers to this section; the `--socket` and `--config` flags
 behave the same way for `zaz mcp`.
@@ -966,6 +979,9 @@ gone by then.
 - It waits for a daemon from v2026.7.1 or earlier to exit too.
 - With two or more `--config` flags, it stops the workspace supervisor.
   `zaz stop` takes one `--config` at most.
+- It refuses to run without `--config` when the nearest match is a
+  [workspace root](#socket-and-config-resolution). It does not know which
+  projects to start again.
 
 The new daemon, and each service it runs, takes the environment of the shell
 that ran `zaz restart`, as it does after `zaz start`. That shell can be an

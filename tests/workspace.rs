@@ -762,7 +762,22 @@ fn workspace_socket_resolves_via_zaz_root_walk() {
         "supervisor not bound at the workspace root socket"
     );
 
-    cleanup(&ws, &[&ws.ws_socket, &a_sock, &b_sock]);
+    // The control commands make the same walk, also from a directory that is no member.
+    let nested = ws.root.join("notes");
+    std::fs::create_dir_all(&nested).expect("nested dir");
+    let status = ws.run_in(&nested, &[OsStr::new("status")]);
+    let stdout = stdout_of(&status);
+    assert_eq!(status.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("Members:"), "{stdout}");
+
+    let stop = ws.run_in(&nested, &[OsStr::new("stop")]);
+    assert!(stop.status.success(), "{}", stderr_of(&stop));
+    assert!(
+        ws.wait_socket_gone(&ws.ws_socket, Duration::from_secs(10)),
+        "stop did not reach the supervisor"
+    );
+
+    cleanup(&ws, &[&a_sock, &b_sock]);
 }
 
 #[test]
