@@ -32,6 +32,13 @@ const DEFAULT_MEMORY_LIMIT: usize = 100 * 1024 * 1024;
 /// dropped and counted. It is fixed, and holds whatever the memory limit is.
 const BACKLOG_CAP: usize = 100_000;
 
+/// How many bytes make a line a long one. Shorter lines may fill the whole channel.
+const LONG_LINE_BYTES: usize = 4 * 1024;
+
+/// How many lines may wait in the channel ahead of a long one. The channel is bounded in lines, and
+/// that many long ones would hold tens of megabytes.
+const CHANNEL_LONG_LINES: usize = 16;
+
 /// The wait before the first retry of a failed write. Each failure in a row doubles it.
 const RETRY_BACKOFF_MIN: Duration = Duration::from_millis(250);
 
@@ -308,8 +315,9 @@ impl LogStore {
 
     /// Evict logs if memory limit is exceeded.
     ///
-    /// Uses a fair eviction strategy: removes oldest logs from processes
-    /// with the most logs until memory is under the target threshold.
+    /// Uses a fair eviction strategy: removes oldest logs from the processes that take the most
+    /// memory until it is under the target threshold. A process with a few huge lines then loses
+    /// its own, and not the history of the others.
     fn maybe_evict_for_memory(&mut self) {
         let Some(limit) = self.memory_limit else {
             return;
@@ -324,14 +332,14 @@ impl LogStore {
             return;
         }
 
-        // Evict from processes with most logs until under target
+        // Evict from the processes that take the most memory until under target
         while self.estimated_memory > target {
-            // Find process with most logs
+            // Find the process that takes the most
             let max_process = self
                 .buffers
                 .iter()
                 .filter(|(_, buf)| !buf.is_empty())
-                .max_by_key(|(_, buf)| buf.len())
+                .max_by_key(|(_, buf)| buf.bytes)
                 .map(|(name, _)| name.clone());
 
             let Some(process_name) = max_process else {
@@ -507,8 +515,17 @@ impl LogSender {
     }
 
     /// One attempt to send. A full channel is drained and the line handed back to try again.
+    ///
+    /// For a long line the channel is full sooner, so that long lines cannot pile up in it.
     fn offer(&self, line: LogLine) -> Result<Result<(), mpsc::error::SendError<LogLine>>, LogLine> {
-        match self.tx.try_send(line) {
+        let waiting = self.tx.max_capacity() - self.tx.capacity();
+        let sent = if line.content.len() >= LONG_LINE_BYTES && waiting >= CHANNEL_LONG_LINES {
+            Err(mpsc::error::TrySendError::Full(line))
+        } else {
+            self.tx.try_send(line)
+        };
+
+        match sent {
             Ok(()) => Ok(Ok(())),
             Err(mpsc::error::TrySendError::Closed(line)) => Ok(Err(mpsc::error::SendError(line))),
             Err(mpsc::error::TrySendError::Full(line)) => {
@@ -739,8 +756,8 @@ impl LogStore {
     /// Drop the oldest pending lines past the cap, and count them.
     ///
     /// The cap is a line count, and also the memory limit when one is set, counted the way the hot
-    /// buffer counts its lines. A line size is not capped anywhere upstream, so the line count
-    /// alone would let the backlog grow without a bound in bytes. This runs after a batch joins
+    /// buffer counts its lines. The readers split lines past 64 KiB, but the line count alone
+    /// would still let that many of them hold gigabytes. This runs after a batch joins
     /// the backlog, so a batch that SQLite accepts is never trimmed.
     fn enforce_backlog_cap(&mut self) {
         let mut excess = self.backlog.len().saturating_sub(self.backlog_cap);
@@ -992,6 +1009,9 @@ struct ProcessBuffer {
 
     /// The count at the line evicted last, which is the count before the first line held.
     unmarked_evicted: u64,
+
+    /// The estimated size of the lines held.
+    bytes: usize,
 }
 
 impl ProcessBuffer {
@@ -1025,6 +1045,7 @@ impl ProcessBuffer {
             .copied()
             .unwrap_or(self.unmarked_evicted);
         let through = before + u64::from(!line.line.silenced);
+        self.bytes += LogStore::estimate_log_size(&line.line);
         self.lines.push_back(line);
         self.unmarked_through.push_back(through);
     }
@@ -1034,6 +1055,7 @@ impl ProcessBuffer {
         if let Some(through) = self.unmarked_through.pop_front() {
             self.unmarked_evicted = through;
         }
+        self.bytes -= LogStore::estimate_log_size(&line.line);
         Some(line)
     }
 
@@ -1280,6 +1302,64 @@ mod tests {
     use super::*;
     use crate::log_storage::LogQuery;
 
+    /// The scenario a user sees: one service prints a little, then another prints one huge line.
+    /// Catches an eviction that counts lines, which takes them from the quiet service first.
+    #[test]
+    fn a_huge_line_does_not_push_out_the_history_of_a_quiet_process() {
+        use zaz_process::LineAssembler;
+
+        let mut store = LogStore::new().with_memory_limit(2 << 20);
+        for n in 0..500 {
+            store
+                .push(LogLine::stdout("quiet", format!("line {n}")))
+                .unwrap();
+        }
+
+        let printed = [b"x".repeat(5 << 20), b"\nend\n".to_vec()].concat();
+        let mut assembler = LineAssembler::new();
+        let mut rest = &printed[..];
+        while !rest.is_empty() {
+            let (taken, piece) = assembler.take(rest);
+            rest = &rest[taken..];
+            if let Some(piece) = piece {
+                store
+                    .push(LogLine::stdout("noisy", "").with_piece(piece))
+                    .unwrap();
+            }
+        }
+
+        assert_eq!(store.get("quiet", None).unwrap().len(), 500);
+        let noisy = store.get("noisy", None).unwrap();
+        assert_eq!(noisy.last().unwrap().content, "end");
+        assert!(noisy.len() > 10, "{}", noisy.len());
+        assert!(noisy[0].continued);
+        assert!(store.stats().unwrap().memory_bytes <= 2 << 20);
+    }
+
+    /// Catches a channel that fills up with long lines, each of which may hold 64 KiB.
+    #[test]
+    fn long_lines_do_not_pile_up_in_the_channel() {
+        let store = SharedLogStore::new(LogStore::new());
+        let sender = store.sender();
+
+        for n in 0..100 {
+            let line = LogLine::stdout("p", format!("{n} ") + &"x".repeat(LONG_LINE_BYTES));
+            sender.blocking_send(line).unwrap();
+
+            let waiting = sender.tx.max_capacity() - sender.tx.capacity();
+            assert!(waiting <= CHANNEL_LONG_LINES, "{waiting}");
+        }
+        store.drain().unwrap();
+
+        let numbers: Vec<usize> = store
+            .get("p", None)
+            .unwrap()
+            .iter()
+            .map(|line| line.content.split(' ').next().unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(numbers, (0..100).collect::<Vec<_>>());
+    }
+
     /// A sender must not keep the store alive. Catches a reader thread on a living child holding
     /// the store and its database open after the engine is gone.
     #[tokio::test]
@@ -1304,6 +1384,8 @@ mod tests {
             source: LogSource::Process,
             output_kind: crate::api::OutputKind::Combined,
             silenced: false,
+            continued: false,
+            split: None,
         }
     }
 
@@ -2254,7 +2336,8 @@ mod tests {
                      source TEXT NOT NULL,
                      output_kind TEXT NOT NULL,
                      content TEXT NOT NULL,
-                     silenced INTEGER NOT NULL DEFAULT 0
+                     silenced INTEGER NOT NULL DEFAULT 0,
+                     continued INTEGER NOT NULL DEFAULT 0
                  );
                  CREATE INDEX log_entries_process_id_idx ON log_entries(process, id);
                  CREATE INDEX log_entries_time_id_idx ON log_entries(timestamp_ms, id);

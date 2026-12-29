@@ -5,6 +5,7 @@ use crate::records::{Outcomes, RecordTarget, RecordsReport};
 use crate::state::DaemonState;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
+use zaz_process::{LinePiece, LineSplit};
 
 /// Source of a log line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +52,26 @@ pub struct LogLine {
     /// sends a line that is not marked, or a line from a daemon that predates the mark.
     #[serde(default)]
     pub silenced: bool,
+    /// Whether this goes on from an earlier line, because the process printed a line of more than
+    /// 64 KiB and it was split.
+    ///
+    /// The pieces put back to back are the line as printed. The piece before this one is the
+    /// closest earlier line in store order with the same `process`, `group`, `source`, and
+    /// `output_kind`. Lines of other processes, and of the process's other stream, can sit in
+    /// between. A hook shares these with its service, so a line one of them prints while the other
+    /// is in the middle of a long line cannot be told apart.
+    ///
+    /// The first piece is not marked. Its line went on if the next such line is marked. The first
+    /// piece may be gone, since the oldest lines are dropped first.
+    ///
+    /// The field is left out when false. A peer that omits it sends a line that is whole, the
+    /// first piece of one, or a line from a daemon that predates the mark.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continued: bool,
+    /// The place of a piece in its line, for the console of the zaz that read it. It is neither
+    /// sent nor stored.
+    #[serde(skip)]
+    pub(crate) split: Option<LineSplit>,
 }
 
 impl LogLine {
@@ -64,6 +85,8 @@ impl LogLine {
             source: LogSource::Process,
             output_kind: OutputKind::Combined,
             silenced: false,
+            continued: false,
+            split: None,
         }
     }
 
@@ -77,6 +100,8 @@ impl LogLine {
             source: LogSource::Process,
             output_kind: OutputKind::Stdout,
             silenced: false,
+            continued: false,
+            split: None,
         }
     }
 
@@ -90,6 +115,8 @@ impl LogLine {
             source: LogSource::Process,
             output_kind: OutputKind::Stderr,
             silenced: false,
+            continued: false,
+            split: None,
         }
     }
 
@@ -103,6 +130,8 @@ impl LogLine {
             source: LogSource::Daemon,
             output_kind: OutputKind::Combined,
             silenced: false,
+            continued: false,
+            split: None,
         }
     }
 
@@ -121,6 +150,20 @@ impl LogLine {
     /// Mark this log line as silenced, so displays hide it.
     pub fn with_silenced(mut self, silenced: bool) -> Self {
         self.silenced = silenced;
+        self
+    }
+
+    /// Fill this log line with a line of output, or with a piece of one.
+    pub(crate) fn with_piece(mut self, piece: LinePiece) -> Self {
+        self.continued = piece.is_continued();
+        self.split = piece.split;
+        self.content = piece.text;
+        self
+    }
+
+    /// Mark this log line as a piece that goes on from an earlier one.
+    pub fn with_continued(mut self, continued: bool) -> Self {
+        self.continued = continued;
         self
     }
 }
@@ -598,6 +641,26 @@ mod tests {
         assert!(json.contains(r#""silenced":true"#), "{json}");
         let back: LogLine = serde_json::from_str(&json).unwrap();
         assert!(back.silenced);
+    }
+
+    /// A peer that predates the mark neither sends it nor expects it.
+    #[test]
+    fn a_whole_line_is_sent_without_the_continued_field_and_reads_back_without_it() {
+        let whole = serde_json::to_string(&LogLine::stdout("p", "c")).unwrap();
+        assert!(!whole.contains("continued"), "{whole}");
+        assert!(!whole.contains("split"), "{whole}");
+        let back: LogLine = serde_json::from_str(&whole).unwrap();
+        assert!(!back.continued);
+
+        let piece = LogLine::stdout("p", "c").with_continued(true);
+        let numbered = NumberedLine {
+            number: 7,
+            line: piece,
+        };
+        let json = serde_json::to_string(&numbered).unwrap();
+        assert!(json.contains(r#""continued":true"#), "{json}");
+        let back: NumberedLine = serde_json::from_str(&json).unwrap();
+        assert!(back.line.continued);
     }
 
     #[test]

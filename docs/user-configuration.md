@@ -140,7 +140,8 @@ error disk full path=/var
   show as `key=value`.
 - A line with no level field starts at the message.
 - A line that is not one JSON object, or has no message field, shows as it is.
-  So does a JSON object with color codes around it.
+  So does a JSON object with color codes around it, and one longer than 64 KiB,
+  which is [split](cli.md#long-lines).
 - The rules color the tidied text, and search and filter match it.
 
 Only the TUI tidies lines. The stored logs, and what MCP clients read, stay as
@@ -215,7 +216,7 @@ else, including the reads by number that the TUI follows and pages with.
 | Field | Type | Default | Notes |
 |-------|------|---------|-------|
 | `backend` | enum | `"memory"` | Storage backend: `"memory"` or `"sqlite"`. The SQLite backend is opt-in. |
-| `hot_memory_limit` | size string | `"100MB"` | Total in-memory budget across all process logs; oldest evicted when approached. Accepts the legacy alias `memory_limit`. |
+| `hot_memory_limit` | size string | `"100MB"` | Total in-memory budget across all process logs. When it is approached, the oldest lines of the process that takes the most memory are evicted. Accepts the legacy alias `memory_limit`. |
 | `hot_max_lines_per_process` | integer | `100000` | Hard cap on lines retained in the hot buffer per process. Accepts the legacy alias `max_lines_per_process`. |
 
 Size strings accept case-insensitive `B`, `KB`, `MB`, and `GB`
@@ -226,6 +227,9 @@ back to the documented default.
 
 The hot-buffer defaults do not shrink when SQLite is enabled; they bound
 RAM in both modes. The SQLite limits bound disk independently.
+
+A line of output longer than 64 KiB is [stored in pieces](cli.md#long-lines), and
+each piece counts as one line. The size is fixed.
 
 ```toml
 [log_storage]

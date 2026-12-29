@@ -421,8 +421,8 @@ impl ProbeWords {
     /// Add a line, unless it is blank or its stream already fills the message.
     fn hear(&mut self, line: OutputLine) {
         let (said, line) = match line {
-            OutputLine::Stdout(line) => (&mut self.stdout, line),
-            OutputLine::Stderr(line) => (&mut self.stderr, line),
+            OutputLine::Stdout(line) => (&mut self.stdout, line.text),
+            OutputLine::Stderr(line) => (&mut self.stderr, line.text),
         };
 
         // The limit counts characters, and none takes more than 4 bytes.
@@ -1588,8 +1588,8 @@ mod tests {
         let mut lines = Vec::new();
         while let Ok(line) = rx.try_recv() {
             lines.push(match line {
-                OutputLine::Stdout(s) => format!("out: {}", s),
-                OutputLine::Stderr(s) => format!("err: {}", s),
+                OutputLine::Stdout(s) => format!("out: {}", s.text),
+                OutputLine::Stderr(s) => format!("err: {}", s.text),
             });
         }
         lines
@@ -1765,9 +1765,9 @@ mod tests {
     fn a_probe_that_prints_a_lot_is_remembered_by_its_start() {
         let mut said = ProbeWords::default();
         for _ in 0..10_000 {
-            said.hear(OutputLine::Stdout(String::new()));
-            said.hear(OutputLine::Stdout("\u{e9}t\u{e9}".to_string()));
-            said.hear(OutputLine::Stderr("no".to_string()));
+            said.hear(OutputLine::Stdout(String::new().into()));
+            said.hear(OutputLine::Stdout("\u{e9}t\u{e9}".to_string().into()));
+            said.hear(OutputLine::Stderr("no".to_string().into()));
         }
 
         assert!(said.stdout.len() + said.stderr.len() < 4 << 10);

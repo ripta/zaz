@@ -183,6 +183,8 @@ pub struct LogLine {
     pub content: String,
     /// Source of the log.
     pub source: LogSource,
+    /// Whether the line goes on from an earlier one, as a piece of a long line that was split.
+    pub continued: bool,
 }
 
 impl From<zaz_daemon::LogLine> for LogLine {
@@ -196,6 +198,7 @@ impl From<zaz_daemon::LogLine> for LogLine {
                 zaz_daemon::LogSource::Process => LogSource::Process,
                 zaz_daemon::LogSource::Daemon => LogSource::Daemon,
             },
+            continued: line.continued,
         }
     }
 }
@@ -1119,6 +1122,7 @@ mod tests {
             group: Some("web".to_string()),
             content: "Started on :8080".to_string(),
             source: LogSource::Process,
+            continued: false,
         };
         assert_eq!(log.process, "server");
         assert_eq!(log.content, "Started on :8080");

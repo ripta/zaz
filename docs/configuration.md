@@ -1411,6 +1411,7 @@ out any that do not apply:
 | `target` | The zaz module that logged the event. |
 | `group`, `process` | Whose output the line is, or which process it is about. |
 | `stream` | `stdout`, `stderr`, or `combined` for a PTY. Only on process output. |
+| `continued` | `true` for the rest of a line longer than 64 KiB, which is split. See [Long lines](cli.md#long-lines). |
 | `message` | The text of the line. |
 | `fields` | The structured fields of an event. |
 

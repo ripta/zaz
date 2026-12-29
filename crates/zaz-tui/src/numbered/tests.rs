@@ -47,6 +47,7 @@ impl Sim {
                 timestamp: 1000,
                 content: format!("{} {}", row.1, row.0),
                 source: LogSource::Process,
+                continued: false,
                 shown: Default::default(),
             },
         }
@@ -156,6 +157,34 @@ fn numbers(view: &NumberedView) -> Vec<u64> {
 }
 
 #[test]
+fn the_pages_of_a_view_are_bounded_by_their_size() {
+    let mut logs = NumberedLogs::new(100);
+    logs.max_bytes = 1 << 10;
+    let mut sim = Sim::new();
+    sim.push("p", 1);
+    let (lines, skipped) = sim.follow(None, 10);
+    logs.apply_follow(lines, skipped);
+
+    for page in 0..8 {
+        let mut line = sim.incoming(&(page * 10 + 2, "p".to_string()));
+        line.log.content = "x".repeat(400);
+        let key = PageKey {
+            name: "p".to_string(),
+            after: Some(page * 10),
+            before: Some(page * 10 + 10),
+            limit: 200,
+        };
+        logs.apply_page(&key, vec![line], 0);
+    }
+
+    let held: Vec<u64> = logs.segments["p"]
+        .iter()
+        .map(|s| s.lines[0].number)
+        .collect();
+    assert_eq!(held, [42, 52, 62, 72]);
+}
+
+#[test]
 fn following_shows_the_newest_lines_past_five_hundred() {
     let mut sim = Sim::new();
     let mut model = NumberedLogs::new(10_000);
@@ -186,6 +215,7 @@ fn lines_that_share_a_timestamp_all_arrive() {
             timestamp: 5,
             content: format!("web {number}"),
             source: LogSource::Process,
+            continued: false,
             shown: Default::default(),
         },
     };
@@ -708,6 +738,7 @@ fn the_merge_reads_from_either_end_in_number_order() {
             timestamp: 0,
             content: String::new(),
             source: LogSource::Process,
+            continued: false,
             shown: Default::default(),
         },
     };
@@ -743,6 +774,7 @@ fn a_gap_in_the_numbers_inside_the_follow_read_is_not_a_hole() {
             timestamp: 1,
             content: format!("web {number}"),
             source: LogSource::Process,
+            continued: false,
             shown: Default::default(),
         },
     };

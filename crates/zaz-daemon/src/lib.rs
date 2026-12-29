@@ -3,6 +3,7 @@
 //! Provides a Unix socket API for controlling zaz and querying state.
 
 mod api;
+mod console;
 mod daemon_lock;
 mod dependency;
 mod detached;
@@ -35,6 +36,7 @@ pub use api::{
     is_unknown_request_error, ApiRequest, ApiResponse, EngineCommand, LogLine, LogSource,
     NumberedForm, NumberedLine, OutputKind, NOT_IN_WORKSPACE_MODE,
 };
+pub use console::{end_console_line, ConsoleLog};
 pub use daemon_lock::{DaemonLock, LockHolder, LockProbe};
 pub use engine::Engine;
 pub use env_command::{EnvCommandError, EnvCommandErrorKind};

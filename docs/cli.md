@@ -525,6 +525,24 @@ build, are unmarked even if `silence` covered them.
 `get_logs_by_number` takes the same field. `zaz_logs` reports `silenced` but
 does not take `exclude_silenced`.
 
+### Long lines
+
+A line of output longer than 64 KiB is split into pieces, each stored as a line
+of its own. Each piece after the first carries `continued`, which is `true`. The
+field is absent from every other line. A line with no end is stored one piece at
+a time, as it is printed.
+
+The pieces put back to back are the line as the command printed it. The piece
+before a continued one is the closest earlier line with the same `process`,
+`group`, `source`, and `output_kind`. Lines of other processes, and of the
+process's other stream, can come in between. So can a line of a hook, which
+shares its service's name. The oldest pieces may be gone, as any old line may.
+
+Each piece counts as one line in every limit and count. A `search` looks at one
+piece at a time, so it misses a match that a split runs through. A split never
+falls inside a character, or inside a color code. Lines stored by an older build
+are whole, however long they are.
+
 ### Reads by number
 
 A client that follows the log, or pages through it, can read lines by
@@ -672,6 +690,11 @@ differently: `To bound later runs, set run_timeout to a duration. Press Ctrl-C
 to stop this run.`
 
 The console leaves out lines hidden by [`silence`](configuration.md#silence).
+A line longer than 64 KiB prints as the command printed it, though it is
+[stored in pieces](#long-lines). When a line of another task, or an event that
+zaz logs, comes in the middle of such a line, the rest of the line goes on under
+its prefix again.
+
 When a task fails, its silenced lines print after it exits, under a header:
 
 ```text
@@ -729,7 +752,7 @@ after the daemon exits, and the next daemon reuses it.
 `--quiet` suppresses per-process stdout/stderr from the daemon's own log
 output; per-process logs are still recorded for the TUI and the API to read
 back. Lines hidden by [`silence`](configuration.md#silence) stay out of the
-console.
+console. A [long line](#long-lines) prints joined, as in `zaz run-tasks`.
 
 <!-- BEGIN: zaz run-daemon -->
 **Flags**

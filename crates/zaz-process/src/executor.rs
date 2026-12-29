@@ -2,6 +2,7 @@
 
 use crate::capture::KILL_GRACE;
 use crate::groups::{GroupGuard, GroupRegistry, RunStop};
+use crate::lines::{LineAssembler, LinePiece};
 use crate::pty::ManagedChild;
 use crate::reaper::Usage;
 use crate::{ProcessError, SignalHandler};
@@ -23,6 +24,12 @@ const OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(250);
 /// How many lines of output wait for whoever takes them. A command that prints faster than that
 /// blocks on its full pipe, as a service does.
 const OUTPUT_QUEUE_LINES: usize = 1024;
+
+/// How many bytes make a line a long one. Shorter lines may fill the whole queue.
+const LONG_LINE_BYTES: usize = 4 * 1024;
+
+/// How many lines may wait ahead of a long one, so that a queue of long lines stays small too.
+const OUTPUT_QUEUE_LONG_LINES: usize = 16;
 
 /// How often a run whose leader has exited looks for a stop of its registry.
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -287,14 +294,19 @@ impl StreamingRun {
     /// Drive the command to completion, and return all it printed.
     pub async fn collect(self) -> Result<CommandOutput, ProcessError> {
         let (output_tx, mut output_rx) = output_channel();
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
+        let mut stdout: Vec<String> = Vec::new();
+        let mut stderr: Vec<String> = Vec::new();
 
         let collected = async {
             while let Some(line) = output_rx.recv().await {
-                match line {
-                    OutputLine::Stdout(line) => stdout.push(line),
-                    OutputLine::Stderr(line) => stderr.push(line),
+                let (lines, piece) = match line {
+                    OutputLine::Stdout(piece) => (&mut stdout, piece),
+                    OutputLine::Stderr(piece) => (&mut stderr, piece),
+                };
+
+                match lines.last_mut() {
+                    Some(line) if piece.is_continued() => line.push_str(&piece.text),
+                    _ => lines.push(piece.text),
                 }
             }
         };
@@ -452,7 +464,7 @@ impl StreamingRun {
 /// behind may never end the line it is printing.
 async fn read_output(
     pipe: impl AsyncRead + AsRawFd + Unpin,
-    kind: fn(String) -> OutputLine,
+    kind: fn(LinePiece) -> OutputLine,
     lines: mpsc::Sender<OutputLine>,
     closing: watch::Receiver<bool>,
     finished: mpsc::Sender<()>,
@@ -472,7 +484,7 @@ async fn read_output(
     discard(reader.into_inner()).await;
 }
 
-/// Send each line of a pipe on, until the pipe ends.
+/// Send each line of a pipe on, until the pipe ends. A line past the limit goes on in pieces.
 ///
 /// Once `closing` is set, only what the pipe holds by then is taken. Something the command left
 /// behind may hold the pipe open, and print to it without end.
@@ -481,11 +493,11 @@ async fn read_output(
 /// would close the pipe, and the command would die at its next write.
 async fn forward_lines<R: AsyncRead + AsRawFd + Unpin>(
     reader: &mut BufReader<R>,
-    kind: fn(String) -> OutputLine,
+    kind: fn(LinePiece) -> OutputLine,
     lines: mpsc::Sender<OutputLine>,
     mut closing: watch::Receiver<bool>,
 ) {
-    let mut line = Vec::new();
+    let mut assembler = LineAssembler::new();
     let mut left = None;
 
     while left != Some(0) {
@@ -514,21 +526,41 @@ async fn forward_lines<R: AsyncRead + AsRawFd + Unpin>(
         };
 
         let held = &held[..held.len().min(left.unwrap_or(usize::MAX))];
-        let newline = held.iter().position(|byte| *byte == b'\n');
-        let taken = newline.map_or(held.len(), |at| at + 1);
+        let (taken, piece) = assembler.take(held);
 
-        line.extend_from_slice(&held[..taken]);
         reader.consume(taken);
         left = left.map(|left| left - taken);
 
-        if newline.is_some() {
-            let _ = lines.send(kind(line_text(&line))).await;
-            line.clear();
+        if let Some(piece) = piece {
+            queue(&lines, kind, piece).await;
         }
     }
 
-    if !line.is_empty() {
-        let _ = lines.send(kind(line_text(&line))).await;
+    if let Some(piece) = assembler.finish() {
+        queue(&lines, kind, piece).await;
+    }
+}
+
+/// Queue a line for whoever takes the output. A line that nobody takes any more is dropped.
+///
+/// A long line waits until few others are queued. The queue is bounded in lines, and that many
+/// long ones would hold tens of megabytes.
+async fn queue(
+    lines: &mpsc::Sender<OutputLine>,
+    kind: fn(LinePiece) -> OutputLine,
+    piece: LinePiece,
+) {
+    if piece.text.len() < LONG_LINE_BYTES {
+        let _ = lines.send(kind(piece)).await;
+        return;
+    }
+
+    let slots = lines.max_capacity();
+    let free = slots.saturating_sub(OUTPUT_QUEUE_LONG_LINES - 1).max(1);
+    if let Ok(mut reserved) = lines.reserve_many(free).await {
+        if let Some(slot) = reserved.next() {
+            slot.send(kind(piece));
+        }
     }
 }
 
@@ -546,14 +578,6 @@ fn unread_bytes(pipe: &impl AsRawFd) -> usize {
     }
 
     usize::try_from(waiting).unwrap_or(0)
-}
-
-/// The text of a line without its line ending.
-fn line_text(line: &[u8]) -> String {
-    let text = line.strip_suffix(b"\n").unwrap_or(line);
-    let text = text.strip_suffix(b"\r").unwrap_or(text);
-
-    String::from_utf8_lossy(text).into_owned()
 }
 
 /// Read a pipe to its end and keep nothing.
@@ -581,13 +605,13 @@ async fn leader_exit(child: &ManagedChild, children: &mut UnixSignal) {
     }
 }
 
-/// A line of output from a running command.
+/// A line of output from a running command, or a piece of one.
 #[derive(Debug, Clone)]
 pub enum OutputLine {
     /// Standard output line.
-    Stdout(String),
+    Stdout(LinePiece),
     /// Standard error line.
-    Stderr(String),
+    Stderr(LinePiece),
 }
 
 impl Default for Executor {
@@ -858,7 +882,7 @@ pub(super) mod tests {
         tokio::time::sleep(OUTPUT_DRAIN_GRACE * 3).await;
         let mut seen = Vec::new();
         while let Some(OutputLine::Stdout(line)) = rx.recv().await {
-            seen.push(line);
+            seen.push(line.text);
         }
 
         assert_eq!(run.await.unwrap().unwrap().exit_code, Some(0));
@@ -880,6 +904,26 @@ pub(super) mod tests {
         let expected = ["a\u{fffd}b", "more", "", "end"];
         assert_eq!(output.stdout, expected);
         assert_eq!(output.stderr, expected);
+    }
+
+    /// Catches the pieces of a long line reaching a caller that asked for lines, or a piece joined
+    /// to a line of the other stream.
+    #[tokio::test]
+    async fn a_collected_line_past_the_limit_is_whole() {
+        let output = Executor::new(Some("/bin/sh".to_string()))
+            .run("printf '%0200000d\\nout\\n' 7 & printf '%0100000d\\nerr\\n' 8 >&2; wait")
+            .await
+            .unwrap();
+
+        for (lines, digits, last, next) in [
+            (&output.stdout, 200_000, "7", "out"),
+            (&output.stderr, 100_000, "8", "err"),
+        ] {
+            assert_eq!(lines.len(), 2);
+            assert_eq!(lines[0].len(), digits);
+            assert!(lines[0].starts_with("000") && lines[0].ends_with(last));
+            assert_eq!(lines[1], next);
+        }
     }
 
     /// Kills a test's process group, however the test ends.
@@ -938,7 +982,7 @@ pub(super) mod tests {
             let (printed, mut lines) = output_channel();
             let run = tokio::spawn(run.stream(printed));
             let first = lines.recv().await.unwrap();
-            assert!(matches!(first, OutputLine::Stdout(line) if line == "hi"));
+            assert!(matches!(first, OutputLine::Stdout(line) if line.text == "hi"));
             tokio::spawn(async move { while lines.recv().await.is_some() {} });
             stop.kill();
 
