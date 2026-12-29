@@ -127,11 +127,16 @@ impl Watcher {
 
         // Access events are never used, and inotify sends one for every directory a walk opens.
         // They are dropped here so that they never queue.
-        let watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+        let handler = move |result: notify::Result<notify::Event>| {
             if !matches!(&result, Ok(event) if event.kind.is_access()) {
                 let _ = tx.send((Instant::now(), result));
             }
-        })?;
+        };
+
+        // Linux gives a directory and the links to it one watch, and reports a save under one of
+        // their names. With no link followed, that is always the real one, as on macOS.
+        let options = notify::Config::default().with_follow_symlinks(false);
+        let watcher = RecommendedWatcher::new(handler, options)?;
         let (broadcast_tx, _) = broadcast::channel(16);
 
         Ok(Self {

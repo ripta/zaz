@@ -222,6 +222,12 @@ other relative path in the config. `go.mod` matches the `go.mod` beside
 glob is also tested against the file's absolute path, so an absolute pattern
 for a path under the config directory matches as well. zaz watches only the
 config directory, so a pattern for a file outside it never fires.
+
+zaz does not watch through a symlink to a directory. When `web` links to
+`packages/web`, a save there matches `packages/web/**` and never `web/**`. Name
+the real directory in `patterns` and `ignore`. The config directory itself may
+be reached through a symlink.
+
 A group's `ignore` narrows only its own `patterns`. Another group whose
 `patterns` match the file still runs.
 
