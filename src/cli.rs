@@ -8,7 +8,7 @@ use clap::builder::NonEmptyStringValueParser;
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{CommandFactory, Parser, Subcommand};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[derive(Parser)]
@@ -161,6 +161,29 @@ fn parse_wait_timeout(value: &str) -> Result<Duration, String> {
     }
 
     Ok(timeout)
+}
+
+/// The `--socket` and `--config` flags with the values the user gave, for a command that zaz
+/// suggests. Empty when neither was given.
+///
+/// `None` means that a path is not UTF-8, so no command can carry it. Name the flags in words then.
+pub fn target_flags(socket: Option<&Path>, configs: &[PathBuf]) -> Option<String> {
+    let socket = socket.map(|path| ("--socket", path));
+    let configs = configs.iter().map(|path| ("--config", path.as_path()));
+
+    let flags = socket
+        .into_iter()
+        .chain(configs)
+        .map(|(flag, path)| {
+            let value = path.to_str()?;
+
+            // clap reads a separate value that starts with `-` as another flag.
+            let separator = if value.starts_with('-') { '=' } else { ' ' };
+            Some(format!("{flag}{separator}{}", shell_word(value)))
+        })
+        .collect::<Option<Vec<_>>>()?;
+
+    Some(flags.join(" "))
 }
 
 /// `word` as a shell reads it back as one argument.
@@ -398,6 +421,38 @@ mod tests {
                 ("list-default-ignores", vec!["ignores"]),
             ]
         );
+    }
+
+    /// Catches a suggested command that the shell splits, or that clap refuses. A value that starts
+    /// with `-` is read as a flag unless it is joined to its own.
+    #[test]
+    fn repeated_flags_are_quoted_and_join_a_value_that_starts_with_a_dash() {
+        let flags = target_flags(
+            Some(Path::new("-x.sock")),
+            &[PathBuf::from("-a b.toml"), PathBuf::from("it's.toml")],
+        )
+        .unwrap();
+
+        assert_eq!(
+            flags,
+            r"--socket=-x.sock --config='-a b.toml' --config 'it'\''s.toml'"
+        );
+
+        // `zaz` reads the joined form back as the value.
+        let cli = parse("zaz start --socket=-x.sock --config=-a.toml").unwrap();
+        assert_eq!(cli.socket, Some(PathBuf::from("-x.sock")));
+        assert_eq!(cli.config, [PathBuf::from("-a.toml")]);
+    }
+
+    /// Catches a lossy path printed as a command.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_utf8_is_not_repeated() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let path = PathBuf::from(OsString::from_vec(b"z\xff".to_vec()));
+        assert_eq!(target_flags(Some(&path), &[]), None);
+        assert_eq!(target_flags(None, &[PathBuf::from("zaz.toml"), path]), None);
     }
 
     /// A bare number is seconds here, and milliseconds in a config file. Catches the two being

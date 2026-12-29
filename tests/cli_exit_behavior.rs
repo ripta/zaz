@@ -368,7 +368,9 @@ fn status_returns_exit_code_3_when_daemon_is_not_running() {
     assert_eq!(output.status.code(), Some(3));
     assert!(stdout.contains("no daemon running at"));
     assert!(stdout.contains(socket));
-    assert!(stdout.contains("hint: start one with `zaz start`"));
+    assert!(stdout.contains(&format!(
+        "hint: start one with `zaz start --socket {socket}`, with a `--config` for each of its projects"
+    )));
 }
 
 /// Catches the client reporting its own version as the daemon's.
@@ -592,7 +594,9 @@ fn reload_returns_nonzero_when_daemon_is_not_running() {
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr.contains("no daemon running at"));
     assert!(stderr.contains(socket));
-    assert!(stderr.contains("hint: start one with `zaz start`"));
+    assert!(stderr.contains(&format!(
+        "hint: start one with `zaz start --socket {socket}`, with a `--config` for each of its projects"
+    )));
 }
 
 #[test]

@@ -7,7 +7,7 @@ use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
-use zaz::cli::{Cli, Commands};
+use zaz::cli::{target_flags, Cli, Commands};
 use zaz_config::{
     load_user_config, read_log_format, ConfigError, LogColorConfig, LogFormat, TuiStylePreference,
     UserConfig,
@@ -491,7 +491,7 @@ fn error_hint(err: &anyhow::Error) -> Option<String> {
             }
         }
         if let Some(nd) = cause.downcast_ref::<NoDaemon>() {
-            return Some(nd.hint().to_string());
+            return Some(nd.hint());
         }
         if let Some(stuck) = cause.downcast_ref::<StuckDaemon>() {
             return Some(stuck.hint().to_string());
@@ -574,6 +574,10 @@ async fn try_main() -> Result<()> {
     let current_dir = std::env::current_dir()?;
     let _log_guard;
     let explicit_log_paths = cli.log_file.iter().cloned().collect::<Vec<PathBuf>>();
+    let given = GivenFlags {
+        socket: cli.socket.clone(),
+        configs: cli.config.clone(),
+    };
 
     match cli.command {
         Some(Commands::RunTasks) => {
@@ -638,7 +642,7 @@ async fn try_main() -> Result<()> {
             );
             let target =
                 resolve_control_command_target(&cli.config, cli.socket.clone(), &current_dir)?;
-            show_status(&target, timestamps).await
+            show_status(&target, &given, timestamps).await
         }
         Some(Commands::ShowEnv { group, project }) => {
             prepare_log_files(&explicit_log_paths)?;
@@ -650,7 +654,7 @@ async fn try_main() -> Result<()> {
             );
             let target =
                 resolve_control_command_target(&cli.config, cli.socket.clone(), &current_dir)?;
-            show_env(&target, group, project).await
+            show_env(&target, &given, group, project).await
         }
         Some(Commands::Restart { wait_timeout }) => {
             refuse_restart_without_configs(&cli, &current_dir)?;
@@ -672,7 +676,7 @@ async fn try_main() -> Result<()> {
             );
             let target =
                 resolve_control_command_target(&cli.config, cli.socket.clone(), &current_dir)?;
-            restart_group(&target, group, project).await
+            restart_group(&target, &given, group, project).await
         }
         Some(Commands::RestartProcess {
             group,
@@ -688,7 +692,7 @@ async fn try_main() -> Result<()> {
             );
             let target =
                 resolve_control_command_target(&cli.config, cli.socket.clone(), &current_dir)?;
-            restart_process(&target, group, process, project).await
+            restart_process(&target, &given, group, process, project).await
         }
         Some(Commands::Stop { wait_timeout }) => {
             prepare_log_files(&explicit_log_paths)?;
@@ -712,7 +716,7 @@ async fn try_main() -> Result<()> {
             );
             let target =
                 resolve_control_command_target(&cli.config, cli.socket.clone(), &current_dir)?;
-            reload_config(&target).await
+            reload_config(&target, &given).await
         }
         Some(Commands::Check { file, json }) => {
             prepare_log_files(&explicit_log_paths)?;
@@ -1012,18 +1016,28 @@ impl fmt::Display for StatusNotRunning {
 
 impl std::error::Error for StatusNotRunning {}
 
+/// The `--socket` and `--config` the user gave, which a suggested command has to repeat to reach the
+/// same daemon. It never holds a path that zaz resolved.
+#[derive(Debug, Clone, Default)]
+struct GivenFlags {
+    socket: Option<PathBuf>,
+    configs: Vec<PathBuf>,
+}
+
 /// Operator-facing error raised when a daemon-API verb cannot reach the daemon
 /// because no socket is listening. Carries the target that was tried and exposes
 /// a structured recovery hint for the top-level error printer.
 #[derive(Debug, Clone)]
 struct NoDaemon {
     target: DaemonTarget,
+    given: GivenFlags,
 }
 
 impl NoDaemon {
-    fn new(target: &DaemonTarget) -> Self {
+    fn new(target: &DaemonTarget, given: &GivenFlags) -> Self {
         Self {
             target: target.clone(),
+            given: given.clone(),
         }
     }
 
@@ -1060,12 +1074,27 @@ impl NoDaemon {
         lines
     }
 
-    fn hint(&self) -> &'static str {
-        match self.target {
-            DaemonTarget::Workspace { .. } => {
-                "start one with `zaz start`, with a `--config` for each of its projects"
+    /// The command that starts the daemon this one looked for.
+    fn hint(&self) -> String {
+        const EACH_PROJECT: &str = ", with a `--config` for each of its projects";
+        let GivenFlags { socket, configs } = &self.given;
+
+        match target_flags(socket.as_deref(), configs) {
+            None => "start one with `zaz start`, adding any `--socket` or `--config` that this \
+                     command was given"
+                .to_string(),
+            Some(flags) if flags.is_empty() => {
+                let projects = match self.target {
+                    DaemonTarget::Workspace { .. } => EACH_PROJECT,
+                    _ => "",
+                };
+                format!("start one with `zaz start`{projects}")
             }
-            _ => "start one with `zaz start`",
+            Some(flags) => {
+                // A socket does not say which projects its daemon serves.
+                let projects = if configs.is_empty() { EACH_PROJECT } else { "" };
+                format!("start one with `zaz start {flags}`{projects}")
+            }
         }
     }
 }
@@ -1115,19 +1144,19 @@ fn print_no_daemon(no_daemon: &NoDaemon, hint: NoDaemonHint) {
     }
 
     if matches!(hint, NoDaemonHint::Show) {
-        println!("{}", labeled_line("hint", no_daemon.hint(), colored));
+        println!("{}", labeled_line("hint", &no_daemon.hint(), colored));
     }
 }
 
 /// Connect to the daemon `target` addresses. On connection failure, returns a
 /// `NoDaemon` error wrapped via `anyhow::Error` so the top-level printer can
 /// surface its recovery hint. A refusal is returned as itself.
-async fn connect_or_no_daemon(target: &DaemonTarget) -> Result<Client> {
+async fn connect_or_no_daemon(target: &DaemonTarget, given: &GivenFlags) -> Result<Client> {
     Client::connect(target.socket()).await.map_err(|e| {
         if e.is_refusal() {
             anyhow::Error::from(e)
         } else {
-            anyhow::Error::from(NoDaemon::new(target))
+            anyhow::Error::from(NoDaemon::new(target, given))
         }
     })
 }
@@ -1874,7 +1903,11 @@ async fn start_supervisor_command(
 
 /// Connect for a query command. A missing daemon prints on stdout and exits 3, since "not
 /// running" is an answer to a query and not a failure. `preamble` prints before that block.
-async fn connect_for_query(target: &DaemonTarget, preamble: &str) -> Result<Client> {
+async fn connect_for_query(
+    target: &DaemonTarget,
+    given: &GivenFlags,
+    preamble: &str,
+) -> Result<Client> {
     match Client::connect(target.socket()).await {
         Ok(client) => Ok(client),
         Err(e) if e.is_refusal() => Err(e.into()),
@@ -1882,15 +1915,15 @@ async fn connect_for_query(target: &DaemonTarget, preamble: &str) -> Result<Clie
             // The "no daemon" path lands on stdout per ZAZ-005 query-command semantics, and the
             // process exits 3 via `StatusNotRunning`.
             print!("{preamble}");
-            print_no_daemon(&NoDaemon::new(target), NoDaemonHint::Show);
+            print_no_daemon(&NoDaemon::new(target, given), NoDaemonHint::Show);
             Err(StatusNotRunning.into())
         }
     }
 }
 
-async fn show_status(target: &DaemonTarget, timestamps: bool) -> Result<()> {
+async fn show_status(target: &DaemonTarget, given: &GivenFlags, timestamps: bool) -> Result<()> {
     let client_version = status_view::client_version_line(zaz_daemon::VERSION);
-    let mut client = connect_for_query(target, &client_version).await?;
+    let mut client = connect_for_query(target, given, &client_version).await?;
 
     let response = client.request(&ApiRequest::Status).await?;
     match response {
@@ -1910,12 +1943,13 @@ async fn show_status(target: &DaemonTarget, timestamps: bool) -> Result<()> {
 /// Print the key names the running config loaded, never values.
 async fn show_env(
     target: &DaemonTarget,
+    given: &GivenFlags,
     group: Option<String>,
     project: Option<String>,
 ) -> Result<()> {
     const VERB: &str = "show-env request";
 
-    let mut client = connect_for_query(target, "").await?;
+    let mut client = connect_for_query(target, given, "").await?;
 
     // Only these two forms read differently in a workspace. Any other is sent as typed, so a daemon
     // too old to say what it is still answers it.
@@ -1962,16 +1996,18 @@ async fn show_env(
 /// `project` with `--all`.
 async fn restart_group(
     target: &DaemonTarget,
+    given: &GivenFlags,
     group: Option<String>,
     project: Option<String>,
 ) -> Result<()> {
     let scoped = project.is_some();
     let request = group_restart_request(group, project);
-    send_restart(target, request, scoped, "restart-group").await
+    send_restart(target, given, request, scoped, "restart-group").await
 }
 
 async fn restart_process(
     target: &DaemonTarget,
+    given: &GivenFlags,
     group: String,
     process: String,
     project: Option<String>,
@@ -1982,7 +2018,7 @@ async fn restart_process(
         process,
         project,
     };
-    send_restart(target, request, scoped, "restart-process").await
+    send_restart(target, given, request, scoped, "restart-process").await
 }
 
 /// The request that restarts `group`, or every group when there is none.
@@ -1997,11 +2033,12 @@ fn group_restart_request(group: Option<String>, project: Option<String>) -> ApiR
 /// and would restart its own group of the same name, so such a request is refused before it is sent.
 async fn send_restart(
     target: &DaemonTarget,
+    given: &GivenFlags,
     request: ApiRequest,
     scoped: bool,
     verb: &str,
 ) -> Result<()> {
-    let mut client = connect_or_no_daemon(target).await?;
+    let mut client = connect_or_no_daemon(target, given).await?;
     if scoped {
         if let DaemonKind::Single { config_path } = probe_kind(&mut client).await? {
             return Err(project_outside_workspace(target, &config_path, verb));
@@ -2051,7 +2088,8 @@ async fn stop_daemon(target: &DaemonTarget, wait_timeout: Option<Duration>) -> R
         StopOutcome::NotRunning
     ) {
         // Idempotent: a stop that finds no daemon exits 0.
-        print_no_daemon(&NoDaemon::new(target), NoDaemonHint::Omit);
+        let no_daemon = NoDaemon::new(target, &GivenFlags::default());
+        print_no_daemon(&no_daemon, NoDaemonHint::Omit);
     }
 
     Ok(())
@@ -2203,8 +2241,8 @@ async fn confirm_no_daemon(socket_path: &Path) -> bool {
     false
 }
 
-async fn reload_config(target: &DaemonTarget) -> Result<()> {
-    let mut client = connect_or_no_daemon(target).await?;
+async fn reload_config(target: &DaemonTarget, given: &GivenFlags) -> Result<()> {
+    let mut client = connect_or_no_daemon(target, given).await?;
     let response = client.request(&ApiRequest::ReloadConfig).await?;
     handle_daemon_response(response, "reload", "Configuration reloaded")
 }
@@ -2973,9 +3011,20 @@ mod tests {
         assert_eq!(cli.config.len(), 2);
     }
 
+    /// What `--socket /tmp/zaz.sock` and no daemon there produce.
+    fn explicit_socket_no_daemon() -> NoDaemon {
+        let socket = PathBuf::from("/tmp/zaz.sock");
+        let given = GivenFlags {
+            socket: Some(socket.clone()),
+            configs: Vec::new(),
+        };
+
+        NoDaemon::new(&DaemonTarget::explicit(socket), &given)
+    }
+
     #[test]
     fn no_daemon_display_echoes_an_explicit_socket() {
-        let nd = NoDaemon::new(&DaemonTarget::explicit(PathBuf::from("/tmp/zaz.sock")));
+        let nd = explicit_socket_no_daemon();
         assert_eq!(nd.to_string(), "no daemon running at /tmp/zaz.sock");
     }
 
@@ -2985,7 +3034,7 @@ mod tests {
             PathBuf::from("/tmp/project/zaz.toml"),
             ConfigOrigin::CurrentDir,
         );
-        let nd = NoDaemon::new(&target);
+        let nd = NoDaemon::new(&target, &GivenFlags::default());
         assert_eq!(
             nd.to_string(),
             "no daemon running for /tmp/project/zaz.toml"
@@ -2994,7 +3043,7 @@ mod tests {
 
     #[test]
     fn no_daemon_explains_nothing_for_an_explicit_socket() {
-        let nd = NoDaemon::new(&DaemonTarget::explicit(PathBuf::from("/tmp/zaz.sock")));
+        let nd = explicit_socket_no_daemon();
         assert!(nd.annotations().is_empty());
     }
 
@@ -3002,7 +3051,7 @@ mod tests {
     fn no_daemon_shows_the_socket_for_a_config_the_operator_named() {
         let config = PathBuf::from("/tmp/project/zaz.toml");
         let target = DaemonTarget::for_config(config.clone(), ConfigOrigin::Explicit);
-        let nd = NoDaemon::new(&target);
+        let nd = NoDaemon::new(&target, &GivenFlags::default());
 
         assert_eq!(
             nd.annotations(),
@@ -3017,7 +3066,7 @@ mod tests {
     fn no_daemon_shows_the_socket_for_a_config_in_the_current_directory() {
         let config = PathBuf::from("/tmp/project/zaz.toml");
         let target = DaemonTarget::for_config(config.clone(), ConfigOrigin::CurrentDir);
-        let nd = NoDaemon::new(&target);
+        let nd = NoDaemon::new(&target, &GivenFlags::default());
 
         assert_eq!(
             nd.annotations(),
@@ -3032,7 +3081,7 @@ mod tests {
     fn no_daemon_explains_a_config_found_by_the_upward_walk() {
         let config = PathBuf::from("/tmp/project/zaz.toml");
         let target = DaemonTarget::for_config(config.clone(), ConfigOrigin::Upward);
-        let nd = NoDaemon::new(&target);
+        let nd = NoDaemon::new(&target, &GivenFlags::default());
 
         assert_eq!(
             nd.annotations(),
@@ -3049,10 +3098,35 @@ mod tests {
         );
     }
 
+    /// Catches a socket hint that loses the flag, or that offers a start with no project named.
     #[test]
     fn no_daemon_hint_points_at_zaz_start() {
-        let nd = NoDaemon::new(&DaemonTarget::explicit(PathBuf::from("/tmp/zaz.sock")));
-        assert_eq!(nd.hint(), "start one with `zaz start`");
+        let nd = explicit_socket_no_daemon();
+        assert_eq!(
+            nd.hint(),
+            "start one with `zaz start --socket /tmp/zaz.sock`, with a `--config` for each of its \
+             projects"
+        );
+    }
+
+    /// Catches a lossy path printed as a command, which would name another file.
+    #[cfg(unix)]
+    #[test]
+    fn no_daemon_hint_names_the_flags_in_words_for_a_path_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let path = PathBuf::from(OsString::from_vec(b"/tmp/z\xff.sock".to_vec()));
+        let given = GivenFlags {
+            socket: Some(path.clone()),
+            configs: vec![PathBuf::from("zaz.toml")],
+        };
+        let nd = NoDaemon::new(&DaemonTarget::explicit(path), &given);
+
+        assert_eq!(
+            nd.hint(),
+            "start one with `zaz start`, adding any `--socket` or `--config` that this command was \
+             given"
+        );
     }
 
     #[test]
@@ -3082,11 +3156,13 @@ mod tests {
 
     #[test]
     fn error_hint_surfaces_no_daemon_recovery() {
-        let err: anyhow::Error =
-            NoDaemon::new(&DaemonTarget::explicit(PathBuf::from("/tmp/zaz.sock"))).into();
+        let err: anyhow::Error = explicit_socket_no_daemon().into();
         assert_eq!(
             error_hint(&err).as_deref(),
-            Some("start one with `zaz start`")
+            Some(
+                "start one with `zaz start --socket /tmp/zaz.sock`, with a `--config` for each of \
+                 its projects"
+            )
         );
     }
 
@@ -3094,7 +3170,7 @@ mod tests {
     fn error_annotations_surface_no_daemon_provenance() {
         let target =
             DaemonTarget::for_config(PathBuf::from("/tmp/project/zaz.toml"), ConfigOrigin::Upward);
-        let err: anyhow::Error = NoDaemon::new(&target).into();
+        let err: anyhow::Error = NoDaemon::new(&target, &GivenFlags::default()).into();
         let labels: Vec<&str> = error_annotations(&err)
             .iter()
             .map(|(label, _)| *label)

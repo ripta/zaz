@@ -140,7 +140,7 @@ fn no_daemon_block_explains_nothing_for_an_explicit_socket() {
     assert_eq!(
         stdout,
         format!(
-            "Client version: {}\nno daemon running at {socket}\n       hint: start one with `zaz start`\n",
+            "Client version: {}\nno daemon running at {socket}\n       hint: start one with `zaz start --socket {socket}`, with a `--config` for each of its projects\n",
             env!("CARGO_PKG_VERSION")
         )
     );
@@ -162,10 +162,11 @@ fn no_daemon_block_shows_the_socket_for_a_config_the_operator_named() {
     assert_eq!(
         stdout,
         format!(
-            "Client version: {}\nno daemon running for {}\n     socket: {}\n       hint: start one with `zaz start`\n",
+            "Client version: {}\nno daemon running for {}\n     socket: {}\n       hint: start one with `zaz start --config {}`\n",
             env!("CARGO_PKG_VERSION"),
             text_of(&project.config),
-            text_of(&project.socket)
+            text_of(&project.socket),
+            text_of(&project.config)
         )
     );
 }
@@ -249,6 +250,56 @@ fn reload_reports_the_block_on_stderr_under_the_error_prefix() {
             text_of(&project.socket)
         )
     );
+}
+
+/// Catches a hint that drops a flag, or that prints the resolved path in place of the typed one. A
+/// bare `zaz start` here would start the project in the current directory.
+#[test]
+fn the_start_hint_repeats_a_config_as_it_was_typed() {
+    let temp = TempDir::new().unwrap();
+    let current = project(&temp);
+    let other = root(&temp).join("b dir");
+    std::fs::create_dir_all(other.join(".zaz")).unwrap();
+    std::fs::write(other.join("zaz.toml"), "").unwrap();
+
+    let output = run_zaz(&current.dir, &["status", "--config", "../b dir/zaz.toml"]);
+    let stdout = stdout_string(&output);
+
+    assert_eq!(output.status.code(), Some(3));
+    assert!(
+        stdout.ends_with("       hint: start one with `zaz start --config '../b dir/zaz.toml'`\n"),
+        "{stdout}"
+    );
+}
+
+/// Catches a command that prints the hint without the flags it was given. `status` and `show-env`
+/// print it on stdout, and the rest on stderr.
+#[test]
+fn every_start_hint_repeats_both_flags() {
+    let temp = TempDir::new().unwrap();
+    let project = project(&temp);
+
+    for (command, code) in [
+        (&["status"][..], 3),
+        (&["show-env"], 3),
+        (&["reload"], 1),
+        (&["restart-group", "--all"], 1),
+        (&["restart-process", "web", "server"], 1),
+    ] {
+        let flags = ["--config", "zaz.toml", "--socket", "other.sock"];
+        for args in [[&flags[..], command].concat(), [command, &flags].concat()] {
+            let output = run_zaz(&project.dir, &args);
+            let text = stdout_string(&output) + &stderr_string(&output);
+
+            assert_eq!(output.status.code(), Some(code), "{args:?}: {text}");
+            assert!(
+                text.ends_with(
+                    "       hint: start one with `zaz start --socket other.sock --config zaz.toml`\n"
+                ),
+                "{args:?}: {text}"
+            );
+        }
+    }
 }
 
 /// A workspace root below another project, with a member in it. The walk that looks for a config

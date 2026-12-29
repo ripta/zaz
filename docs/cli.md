@@ -134,6 +134,25 @@ An explicit `--socket` derives nothing, so nothing is explained. A config
 sitting in the directory the operator is standing in explains itself, because
 the printed path already ends there.
 
+The `hint:` line repeats the `--socket` and `--config` flags that the operator
+gave, so the suggested `zaz start` reaches the same daemon. Paths stay as typed.
+A config or socket that zaz worked out is never added.
+
+| Operator passed | Suggested command | Asks for each project's `--config` |
+|-----------------|-------------------|------------------------------------|
+| `--config <PATH>` | `zaz start --config <PATH>` | no |
+| both flags | `zaz start --socket <SOCKET> --config <PATH>` | no |
+| `--socket <SOCKET>` alone | `zaz start --socket <SOCKET>` | yes |
+| nothing | `zaz start` | no |
+| nothing, at or below a workspace root | `zaz start` | yes |
+
+A hint that asks for them ends with "with a `--config` for each of its
+projects".
+
+Each value is quoted for the shell where it needs it. A value that starts with
+`-` is written as `--config=<PATH>`. A path that is not UTF-8 cannot be printed
+as a command, so the hint names the flags in words.
+
 Where the block lands follows the exit-policy categories:
 
 - `status` and `stop` print it on stdout. An absent daemon is their
@@ -144,10 +163,10 @@ Where the block lands follows the exit-policy categories:
 - The strict-mutating verbs raise it, so it reaches stderr under the `Error:`
   prefix with the hint intact.
 
-`DaemonError::SocketResolution` keeps the `--socket <PATH>` mention that the
-no-daemon hint drops. It fires when no config exists anywhere above the
-current directory. That is the one case where the flag genuinely is the
-recovery.
+`DaemonError::SocketResolution` suggests `--socket <PATH>`, which the no-daemon
+hint never does unless the operator gave it. It fires when no config exists
+anywhere above the current directory. That is the one case where the flag
+genuinely is the recovery.
 
 A missing config file is a separate error. It reads
 `no zaz.toml or zaz.json found in <dir> or any parent directory`, with
