@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use zaz_config::{Config, RunTimeout};
-use zaz_process::{RunStop, TERMINATE_GRACE};
+use zaz_process::RunStop;
 
 use super::run_files::RunFiles;
 use super::Engine;
@@ -132,6 +132,7 @@ impl RunRecord {
         limit: RunLimit,
         files: &RunFiles,
         warn_after: Duration,
+        stop_grace: Duration,
     ) -> (Self, RunWatch) {
         let (bound, bound_listener) = watch::channel(Bound {
             limit,
@@ -152,6 +153,7 @@ impl RunRecord {
             restart: restart_listener,
             marks: record.marks.clone(),
             warn_after,
+            stop_grace,
             warned: false,
             kill_at: None,
         };
@@ -295,6 +297,9 @@ pub(super) struct RunWatch {
     warn_after: Duration,
     warned: bool,
 
+    /// How long after the SIGTERM of a stop the SIGKILL goes out.
+    stop_grace: Duration,
+
     /// When the grace of a stop in progress ends.
     kill_at: Option<Instant>,
 }
@@ -313,7 +318,7 @@ impl RunWatch {
             return Step::default();
         }
 
-        let kill_at = now + TERMINATE_GRACE;
+        let kill_at = now + self.stop_grace;
         self.kill_at = Some(kill_at);
 
         Step {
@@ -393,7 +398,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use tempfile::TempDir;
-    use zaz_process::{CancelHandle, SignalHandler};
+    use zaz_process::{CancelHandle, SignalHandler, TERMINATE_GRACE};
 
     use crate::engine::restarts::tests::save;
     use crate::engine::tests::{guarded_engine, pump_until, reload_from_disk, KillOnDrop};

@@ -1538,6 +1538,9 @@ pub struct Engine {
     /// How long a run on `"auto"` goes before its warning. Tests shorten it.
     warn_after: Duration,
 
+    /// How long a run has between the SIGTERM and the SIGKILL of its stop. Tests lengthen it.
+    stop_grace: Duration,
+
     /// Set when this engine runs tasks only, for `zaz run-tasks`.
     console: Option<Console>,
 
@@ -2319,6 +2322,7 @@ impl Engine {
             stop_cause: Arc::default(),
             runs: HashMap::new(),
             warn_after: WARN_AFTER,
+            stop_grace: TERMINATE_GRACE,
             console: task_only.then(|| Console::new(Box::new(std::io::stdout()), log_format)),
             ledger,
             ledger_pruned_at: Instant::now(),
@@ -2405,6 +2409,12 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn set_warn_after(&mut self, warn_after: Duration) {
         self.warn_after = warn_after;
+    }
+
+    /// Give each run started from here on `stop_grace` between the signals of its stop.
+    #[cfg(test)]
+    pub(crate) fn set_stop_grace(&mut self, stop_grace: Duration) {
+        self.stop_grace = stop_grace;
     }
 
     /// Mirror the record of this run's process groups to `path`, for a later daemon to read if
@@ -2707,6 +2717,11 @@ impl Engine {
     /// A batch with source paths asks the host for a partial evaluation. Groups whose environment
     /// that evaluation may change wait for it. The batch runs at once for every other group.
     async fn route_changes(&mut self, events: Vec<FileEvent>) -> Result<(), DaemonError> {
+        // Stamped here and not at the run, since a save may only feed an environment, or wait for a
+        // refresh. Neither may start a run that would publish the time.
+        self.state.last_change = Some(self.clock.now());
+        self.update_state();
+
         let sources: BTreeSet<PathBuf> = events.iter().filter_map(|e| e.source.clone()).collect();
 
         if !sources.is_empty() {
@@ -2768,8 +2783,6 @@ impl Engine {
         affected_groups: Vec<String>,
         chain: &mut StartChain,
     ) {
-        self.state.last_change = Some(self.clock.now());
-
         if affected_groups.is_empty() {
             tracing::debug!("no groups affected by changes");
             return;
@@ -3170,7 +3183,14 @@ impl Engine {
         // No worker listens, so a restart finds this run's completion on its way. The record keeps
         // the files for the rerun.
         let limit = self.run_limit(group_name, task_name);
-        let (run, _) = RunRecord::new(group_name, task_name, limit, files, self.warn_after);
+        let (run, _) = RunRecord::new(
+            group_name,
+            task_name,
+            limit,
+            files,
+            self.warn_after,
+            self.stop_grace,
+        );
         self.runs.insert(task_id.clone(), run);
 
         if let Some(held) = &self.silenced_runs {
@@ -3279,7 +3299,14 @@ impl Engine {
             executor.with_spawn_hook(self.ledger.hook(format!("{group_name}/{task_name}")));
 
         let limit = self.run_limit(group_name, task_name);
-        let (run, watch) = RunRecord::new(group_name, task_name, limit, files, self.warn_after);
+        let (run, watch) = RunRecord::new(
+            group_name,
+            task_name,
+            limit,
+            files,
+            self.warn_after,
+            self.stop_grace,
+        );
         self.runs.insert(task_id.clone(), run);
 
         let ctx = TaskExecutionContext {
@@ -3540,9 +3567,6 @@ impl Engine {
                 self.notifier.send(event);
             }
 
-            // The rerun a restart owes settles the group, so this run does not.
-            let owes_rerun = self.owes_rerun(&completion.group_name, &completion.task_name);
-
             // Update task state and recalculate group status. The result lands on the task of
             // this name, never on the one at the index it had when it spawned. A reload that
             // rebuilt the group in between may have reordered, renamed, or dropped it.
@@ -3582,8 +3606,12 @@ impl Engine {
                 // running, and no rerun of that task is queued behind it. A group that is
                 // waiting, or held short of its first run, never settles on a result it did not
                 // earn, since that would start it past the gate its dependencies hold.
+                //
+                // The reruns a restart owes settle the group, so no run does before them. That
+                // holds for a run of any other task too, or services would start after a task that
+                // the restart cut short.
                 let settles = group.state.status != GroupStatus::Waiting
-                    && !owes_rerun
+                    && group.restart.reruns.is_empty()
                     && (!stale
                         || (group.state.status == GroupStatus::Running
                             && group.pending_ready.is_none()
@@ -5799,7 +5827,7 @@ impl Engine {
 /// Index the config's watched sources and register them with the watcher.
 ///
 /// Every `env_watch` path is logged once, and a path that does not exist is called out so a typo
-/// shows up. A directory that cannot be watched is skipped. The next reload tries it again.
+/// shows up. A directory that cannot be watched yet is tried again while the daemon runs.
 fn register_sources(watcher: &mut Watcher, config: &Config, config_dir: &Path) -> SourceIndex {
     let index = SourceIndex::build(config, config_dir);
 
@@ -5819,7 +5847,7 @@ fn register_sources(watcher: &mut Watcher, config: &Config, config_dir: &Path) -
         tracing::warn!(
             dir = %issue.dir.display(),
             error = %issue.error,
-            "cannot watch the directory of a source, so changes to it are not seen"
+            "cannot watch the directory of a source yet, so changes to it are not seen until it can be"
         );
     }
 
@@ -12430,6 +12458,7 @@ command = "true"
                 limits::RunLimit::Auto,
                 &RunFiles::every(),
                 WARN_AFTER,
+                TERMINATE_GRACE,
             )
             .1,
             console: None,
@@ -12752,11 +12781,44 @@ command = "true"
         let mut engine = create_test_engine(vec![]);
         engine.set_clock(std::sync::Arc::new(BeforeTheEpoch));
 
-        engine
-            .run_changes(Vec::new(), Vec::new(), &mut StartChain::default())
-            .await;
+        engine.route_changes(Vec::new()).await.unwrap();
 
         assert_eq!(engine.state().last_change, at(0));
+    }
+
+    /// The last change is when the file was saved, also for a save that only feeds an environment, and
+    /// for one that waits for a refresh. Catches a source save that leaves the time as it was, and a
+    /// held save that moves it when it is released.
+    #[tokio::test]
+    async fn a_save_moves_the_last_change_when_it_arrives() {
+        let mut group = test_service_group("g", "sleep 30");
+        group.patterns = vec!["*.txt".to_string()];
+        let mut engine = create_test_engine(vec![group]);
+        let save = |name: &str, is_source: bool| {
+            let path = engine.config_path.parent().unwrap().join(name);
+
+            FileEvent {
+                source: is_source.then(|| path.clone()),
+                path,
+                kind: zaz_watch::FileEventKind::Modified,
+            }
+        };
+        let (source, matched) = (save(".env", true), save("a.txt", false));
+
+        engine.set_clock(ManualClock::at(1_000));
+        engine.route_changes(vec![source]).await.unwrap();
+        assert_eq!(engine.state_tx.borrow().last_change, at(1_000));
+
+        engine.stale_groups.insert("g".to_string());
+        engine.set_clock(ManualClock::at(2_000));
+        engine.route_changes(vec![matched]).await.unwrap();
+        assert_eq!(engine.state_tx.borrow().last_change, at(2_000));
+
+        engine.set_clock(ManualClock::at(3_000));
+        engine.release_held().await;
+        assert_eq!(engine.state_tx.borrow().last_change, at(2_000));
+
+        engine.shutdown().await.unwrap();
     }
 
     // =========================================================================

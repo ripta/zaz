@@ -222,6 +222,12 @@ other relative path in the config. `go.mod` matches the `go.mod` beside
 glob is also tested against the file's absolute path, so an absolute pattern
 for a path under the config directory matches as well. zaz watches only the
 config directory, so a pattern for a file outside it never fires.
+
+zaz does not watch through a symlink to a directory. When `web` links to
+`packages/web`, a save there matches `packages/web/**` and never `web/**`. Name
+the real directory in `patterns` and `ignore`. The config directory itself may
+be reached through a symlink.
+
 A group's `ignore` narrows only its own `patterns`. Another group whose
 `patterns` match the file still runs.
 
@@ -1220,6 +1226,9 @@ way it does after a reload.
 env_command = "direnv export json"
 env_watch = [".envrc", "flake.nix", "flake.lock"]
 ```
+
+A watched file and its directory may be missing at load. zaz finds the file when it appears. It also finds a directory
+that was deleted, moved, or replaced, within about a second.
 
 With `env_watch` unset, a command re-runs only on `zaz reload`. `env_watch` takes literal files and no globs, so a
 directory that the command writes, such as nix-direnv's `.direnv/`, is never watched by accident. Listing it at a level

@@ -263,6 +263,42 @@ mod tests {
         }
     }
 
+    /// A directory and a link to it are one directory to Linux, which reports a save under a single
+    /// name. Catches a save that arrives under the link, so the patterns of the real directory miss
+    /// it and those of the link fire for a file that does not count.
+    ///
+    /// The link moves in with its directory once the tree is watched, so its name is always the
+    /// last one that Linux learns.
+    #[test]
+    fn a_save_fires_under_the_real_name_of_a_linked_directory() {
+        for (pattern, fires) in [("packages/**", true), ("linked/**", false)] {
+            let tree = tempfile::tempdir().unwrap();
+            let staging = tempfile::tempdir().unwrap();
+            let root = tree.path().canonicalize().unwrap();
+            let file = write(&root, "packages/a/x.ts");
+
+            let sets = vec![set(&[pattern], &[], &root), set(&["*.txt"], &[], &root)];
+            let mut watcher = watching(&root, sets);
+            settle(&mut watcher);
+
+            let linked = staging.path().join("linked");
+            fs::create_dir(&linked).unwrap();
+            symlink(root.join("packages/a"), linked.join("a")).unwrap();
+            fs::rename(&linked, root.join("linked")).unwrap();
+            settle(&mut watcher);
+
+            let expected = BTreeSet::from_iter(fires.then(|| file.clone()));
+            assert_eq!(counted(&watcher), expected, "{pattern}");
+
+            fs::write(&file, "changed").unwrap();
+            let sentinel = write(&root, "sentinel.txt");
+
+            let mut fired = fired(&mut watcher, &sentinel);
+            fired.remove(&sentinel);
+            assert_eq!(fired, expected, "{pattern}");
+        }
+    }
+
     /// Catches a count and an event filter that use different rules, so that a file counts and
     /// never fires, or fires and is not counted. Every file in and around the tree is saved, and
     /// the files that fired are compared with the files that count.
