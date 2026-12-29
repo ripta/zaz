@@ -925,6 +925,31 @@ restarting or has failed.
 | `waits for the old process to exit` | The process that was told to stop. |
 | `waits for the respawn` | The new process. The restart is on its way. |
 
+zaz asks the system to report file changes, and the system can take its time over it. On macOS that
+happens while its file event service is busy. A daemon that waits for it keeps running and answers
+requests. After 2 seconds a line says so:
+
+```text
+File watch: still setting up the watch of /home/me/secrets (12s): saves may be noticed late
+```
+
+The line reads `still ending the watch of` for a directory that no longer needs one. A save that the
+system did not report yet is noticed once the watch is set up. The daemon log warns once per wait
+after 5 seconds, and says when it is over. A daemon that is still starting reads `Starting` until its
+first watches are set up, and shows no such line.
+
+The system can also stop reporting changes altogether. The daemon then notices no save. It tries
+again after 1 second, and doubles the pause up to 1 minute:
+
+```text
+File watch error: [watch_stopped] no save is noticed
+  the system stopped watching files: Failed to start watching. [watch_stopped]
+  hint: zaz keeps trying to watch them again. Until then, run a group with `zaz restart-group`
+```
+
+In a workspace the lines start with `Member file watch:` and `Member file watch error:`, and name the
+member.
+
 The log of each service says when a restart is held, and why the hold ended. See
 [What ends a hold](configuration.md#what-ends-a-hold). A wait on a dependency is logged as
 [Dependency order](configuration.md#dependency-order) describes.
@@ -1161,6 +1186,12 @@ Reload returns once the services it stopped are gone. A service that ignores
 its stop holds the reload until its `stop_timeout` force kills it. The reply
 does not wait for a rebuilt service's `delay` or `cleanup_command`. Those
 start in the background.
+
+Reload also waits until the system has set up the file watches that the new
+config needs, however long that takes. So a save made after the reply is noticed.
+The daemon keeps running meanwhile, and refuses a restart as `daemon_busy`. A
+directory that cannot be watched is a warning in the daemon log, and does not
+fail the reload.
 
 Reload applies a changed `run_timeout` to task runs in flight, and can stop one
 at once. See

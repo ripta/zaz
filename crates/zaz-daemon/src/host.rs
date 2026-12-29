@@ -14,13 +14,17 @@
 //! joins it widens it to a full run. The host keeps the evaluation nodes between runs, so a
 //! partial run reuses whatever the change leaves clean.
 //!
+//! The first load also starts the file watches on that thread, and stays in flight until they are
+//! live. A reload is applied at once, and is answered once the watches it asked for are live. The
+//! engine keeps running meanwhile, and restarts are refused as busy.
+//!
 //! A run that outlasts its deadline is abandoned. The thread stuck in a read cannot be killed, so
 //! it is left behind and its result is dropped. The run fails with its own error, and the pending
 //! run, if there is one, starts.
 
 use crate::api::{ApiRequest, ApiResponse, EngineCommand};
 use crate::detached;
-use crate::engine::{answer_log_request, BusySnapshot, Engine};
+use crate::engine::{answer_log_request, BusySnapshot, Engine, Watching};
 use crate::env_report::EnvReport;
 use crate::evaluate::{self, EvalCache, Prepared, Scope};
 use crate::log_store::SharedLogStore;
@@ -35,6 +39,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use zaz_config::{Config, LogFormat};
 use zaz_process::{CancelHandle, TERMINATE_GRACE};
+use zaz_watch::WatchTicket;
 
 type Waiter = oneshot::Sender<ApiResponse>;
 
@@ -70,12 +75,22 @@ struct Pending {
     waiters: Vec<Waiter>,
 }
 
+/// An applied reload whose file watches are not live yet.
+struct AwaitedWatches {
+    ticket: WatchTicket,
+    waiters: Vec<Waiter>,
+    response: ApiResponse,
+}
+
 /// The result of one load and evaluation, on its way back to the event loop.
 pub struct RunOutcome {
     id: u64,
 
     /// An error here means the evaluation thread panicked or never started.
     result: Result<Prepared, DaemonError>,
+
+    /// The file watches of a first load that succeeded, already live.
+    watching: Option<Watching>,
 }
 
 /// The daemon's event-loop state.
@@ -86,6 +101,9 @@ pub struct DaemonHost {
     slot: Slot,
     in_flight: Option<InFlight>,
     pending: Option<Pending>,
+
+    /// The reloads to answer once their watches are live, oldest first.
+    awaited_watches: Vec<AwaitedWatches>,
     next_run: u64,
     outcomes_tx: mpsc::UnboundedSender<RunOutcome>,
     read_deadline: Duration,
@@ -146,6 +164,7 @@ impl DaemonHost {
             slot: Slot::Unloaded { error: None },
             in_flight: None,
             pending: None,
+            awaited_watches: Vec::new(),
             next_run: 0,
             outcomes_tx,
             read_deadline: evaluate::ENV_FILE_READ_DEADLINE,
@@ -212,7 +231,8 @@ impl DaemonHost {
 
     /// Answer one API request.
     ///
-    /// A reload is answered when its run finishes, and a read of run records when its query does.
+    /// A reload is answered when its run finishes and its file watches are live, and a read of run
+    /// records when its query does.
     /// Everything else is answered at once.
     pub async fn handle_command(&mut self, command: EngineCommand) {
         let EngineCommand {
@@ -232,6 +252,15 @@ impl DaemonHost {
                     Slot::Unloaded { .. } => None,
                 };
                 self.begin_records(request, config, response_tx);
+            }
+            ApiRequest::RestartGroup { .. }
+            | ApiRequest::RestartProcess { .. }
+            | ApiRequest::RestartAll
+                if !self.awaited_watches.is_empty() =>
+            {
+                let _ = response_tx.send(ApiResponse::error(
+                    "daemon busy [daemon_busy]: it is still setting up the file watches of a reload",
+                ));
             }
             other => {
                 let response = self.answer(other).await;
@@ -317,7 +346,13 @@ impl DaemonHost {
 
         let evaluated = outcome.result.is_ok();
         let response = self
-            .apply(outcome.result, &scope, from_watcher, commands)
+            .apply(
+                outcome.result,
+                outcome.watching,
+                &scope,
+                from_watcher,
+                commands,
+            )
             .await;
 
         // A full run's nodes replace the kept ones only once the config they belong to is
@@ -337,9 +372,7 @@ impl DaemonHost {
         } else {
             response
         };
-        for waiter in waiters {
-            let _ = waiter.send(response.clone());
-        }
+        self.answer_when_watching(&scope, waiters, response);
 
         if self.shutting_down {
             return;
@@ -347,6 +380,41 @@ impl DaemonHost {
 
         if let Some(pending) = self.pending.take() {
             self.start_run(pending.scope, pending.from_watcher, pending.waiters);
+        }
+    }
+
+    /// Answer the waiters of a run, or leave them for [`DaemonHost::answer_watched`] while a reload
+    /// that succeeded waits for its file watches.
+    fn answer_when_watching(&mut self, scope: &Scope, waiters: Vec<Waiter>, response: ApiResponse) {
+        let is_applied = *scope == Scope::Full && !matches!(response, ApiResponse::Error { .. });
+        let ticket = match &self.slot {
+            Slot::Loaded(engine) if is_applied => engine.watch_ticket(),
+            _ => None,
+        };
+
+        match ticket {
+            Some(ticket) => self.awaited_watches.push(AwaitedWatches {
+                ticket,
+                waiters,
+                response,
+            }),
+            None => answer_all(waiters, &response),
+        }
+    }
+
+    /// Answer each reload whose file watches are live by now.
+    fn answer_watched(&mut self) {
+        let Slot::Loaded(engine) = &self.slot else {
+            return;
+        };
+
+        let (live, waiting) = std::mem::take(&mut self.awaited_watches)
+            .into_iter()
+            .partition(|awaited| engine.is_watching(awaited.ticket));
+        self.awaited_watches = waiting;
+
+        for awaited in live {
+            answer_all(awaited.waiters, &awaited.response);
         }
     }
 
@@ -391,6 +459,8 @@ impl DaemonHost {
         if let Err(e) = engine.check_services().await {
             tracing::error!(error = %e, "service check error");
         }
+
+        self.answer_watched();
 
         while let Ok(changed) = self.refresh_rx.try_recv() {
             if !self.shutting_down {
@@ -506,15 +576,37 @@ impl DaemonHost {
         });
 
         let outcomes_tx = self.outcomes_tx.clone();
-        evaluate::prepare_scoped_detached(
-            self.config_path.clone(),
-            self.read_deadline,
-            cancel,
-            scope,
-            config,
-            cache,
+        let config_path = self.config_path.clone();
+        let read_deadline = self.read_deadline;
+        let is_first = !self.is_loaded();
+
+        evaluate::run_detached(
+            move || {
+                let prepared = evaluate::prepare_scoped(
+                    &config_path,
+                    read_deadline,
+                    &cancel,
+                    &scope,
+                    config,
+                    &cache,
+                )?;
+
+                let watching = is_first
+                    .then(|| Watching::start(&prepared.config, &config_path))
+                    .transpose()?;
+
+                Ok((prepared, watching))
+            },
             move |result| {
-                let _ = outcomes_tx.send(RunOutcome { id, result });
+                let (result, watching) = match result {
+                    Ok((prepared, watching)) => (Ok(prepared), watching),
+                    Err(e) => (Err(e), None),
+                };
+                let _ = outcomes_tx.send(RunOutcome {
+                    id,
+                    result,
+                    watching,
+                });
             },
         );
     }
@@ -536,9 +628,10 @@ impl DaemonHost {
 
         let in_flight = self.in_flight.take().into_iter().flat_map(|f| f.waiters);
         let pending = self.pending.take().into_iter().flat_map(|p| p.waiters);
-        for waiter in in_flight.chain(pending) {
-            let _ = waiter.send(ApiResponse::refused_shutting_down());
-        }
+        let awaited = std::mem::take(&mut self.awaited_watches);
+        let awaited = awaited.into_iter().flat_map(|a| a.waiters);
+        let waiters = in_flight.chain(pending).chain(awaited).collect();
+        answer_all(waiters, &ApiResponse::refused_shutting_down());
 
         ApiResponse::shutting_down(engine_stop + ABANDONED_WAIT + self.recorder.flush_bound())
     }
@@ -574,6 +667,7 @@ impl DaemonHost {
     async fn apply(
         &mut self,
         result: Result<Prepared, DaemonError>,
+        watching: Option<Watching>,
         scope: &Scope,
         from_watcher: bool,
         commands: &mut mpsc::Receiver<EngineCommand>,
@@ -621,7 +715,12 @@ impl DaemonHost {
 
                 Engine::reload_response(Engine::prepare_failure(&e))
             }
-            (Slot::Unloaded { .. }, Ok(prepared)) => self.load_first(prepared, commands).await,
+            (Slot::Unloaded { .. }, Ok(prepared)) => {
+                let watching =
+                    watching.expect("a run started with nothing built starts the watches");
+
+                self.load_first(prepared, watching, commands).await
+            }
             (Slot::Unloaded { .. }, Err(e)) => {
                 tracing::error!(error = %e, "failed to load configuration");
                 self.slot = Slot::Unloaded {
@@ -719,10 +818,12 @@ impl DaemonHost {
     async fn load_first(
         &mut self,
         prepared: Prepared,
+        watching: Watching,
         commands: &mut mpsc::Receiver<EngineCommand>,
     ) -> ApiResponse {
-        let built = Engine::from_prepared(
+        let built = Engine::from_watching(
             prepared,
+            watching,
             self.config_path.clone(),
             self.verbose_output,
             self.log_format,
@@ -792,6 +893,12 @@ impl DaemonHost {
     }
 }
 
+fn answer_all(waiters: Vec<Waiter>, response: &ApiResponse) {
+    for waiter in waiters {
+        let _ = waiter.send(response.clone());
+    }
+}
+
 /// Answer a request while no engine is built. Requests that read state answer with what there
 /// is, and requests that act on groups say why they cannot.
 fn answer_unloaded(
@@ -852,6 +959,9 @@ fn answer_unloaded(
         }
     }
 }
+
+#[cfg(test)]
+mod slow_watch_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2425,6 +2535,7 @@ mod tests {
                 RunOutcome {
                     id,
                     result: result.map(|_| unreachable!()),
+                    watching: None,
                 },
                 &mut fixture.commands,
             )

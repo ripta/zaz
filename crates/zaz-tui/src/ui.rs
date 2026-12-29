@@ -13,7 +13,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Padding, Paragraph},
     Frame,
 };
-use zaz_daemon::{DaemonState, DaemonStatus};
+use zaz_daemon::{DaemonState, DaemonStatus, MemberState};
 
 /// Draw the main UI.
 ///
@@ -57,8 +57,8 @@ pub struct DaemonBanner {
     pub is_error: bool,
 }
 
-/// The banner for a daemon that is still starting, whose first load failed, or whose last
-/// environment refresh failed.
+/// The banner for a daemon that is still starting, whose first load failed, that watches no file,
+/// whose last environment refresh failed, or that waits for the system to set up a file watch.
 ///
 /// A daemon that is running cleanly, or one that is shutting down, needs none.
 pub fn daemon_banner(state: &DaemonState) -> Option<DaemonBanner> {
@@ -81,6 +81,58 @@ pub fn daemon_banner(state: &DaemonState) -> Option<DaemonBanner> {
         });
     }
 
+    watch_error_banner(state)
+        .or_else(|| refresh_error_banner(state))
+        .or_else(|| pending_watch_banner(state))
+}
+
+fn watch_error_banner(state: &DaemonState) -> Option<DaemonBanner> {
+    let (name, error) = own_or_member(state, state.watch_error.as_ref(), |member| {
+        member.watch_error.as_ref()
+    })?;
+    let first_line = error.message.lines().next().unwrap_or_default();
+
+    Some(DaemonBanner {
+        text: format!("No save is noticed: {name}{first_line} Still trying to watch files again."),
+        is_error: true,
+    })
+}
+
+fn pending_watch_banner(state: &DaemonState) -> Option<DaemonBanner> {
+    let (name, pending) = own_or_member(state, state.pending_watches.first(), |member| {
+        member.pending_watches.first()
+    })?;
+    let doing = if pending.is_ending {
+        "ending"
+    } else {
+        "setting up"
+    };
+
+    Some(DaemonBanner {
+        text: format!(
+            "{name}Still {doing} the file watch of {}. Saves may be noticed late.",
+            pending.dir
+        ),
+        is_error: false,
+    })
+}
+
+/// What the daemon itself reports, or the first member of a workspace that reports it, with the
+/// member's name to put in front.
+fn own_or_member<'a, T>(
+    state: &'a DaemonState,
+    own: Option<&'a T>,
+    of_member: impl Fn(&'a MemberState) -> Option<&'a T>,
+) -> Option<(String, &'a T)> {
+    own.map(|found| (String::new(), found)).or_else(|| {
+        state
+            .members
+            .iter()
+            .find_map(|member| Some((format!("{}: ", member.member), of_member(member)?)))
+    })
+}
+
+fn refresh_error_banner(state: &DaemonState) -> Option<DaemonBanner> {
     state.env_refresh_error.as_ref().map(|error| {
         let first_line = error.message.lines().next().unwrap_or_default();
         let others: Vec<String> = state
@@ -279,6 +331,31 @@ mod tests {
 
         assert!(banner.text.contains("api [env_command_failed]"));
         assert!(banner.text.contains("web [env_file_missing]"));
+    }
+
+    #[test]
+    fn the_banner_says_when_saves_go_unnoticed_or_are_noticed_late() {
+        let mut state = DaemonState {
+            status: DaemonStatus::Running,
+            pending_watches: vec![zaz_daemon::PendingWatch {
+                dir: "/run/a".to_string(),
+                since: zaz_daemon::EpochMillis::now(),
+                is_ending: false,
+            }],
+            ..Default::default()
+        };
+        let banner = daemon_banner(&state).expect("a pending watch shows a banner");
+        assert!(!banner.is_error);
+        assert!(banner.text.contains("/run/a"), "{}", banner.text);
+
+        state.members = vec![MemberState {
+            member: "api".to_string(),
+            watch_error: Some(Box::new(LoadError::new("watch_stopped", "it stopped"))),
+            ..Default::default()
+        }];
+        let banner = daemon_banner(&state).expect("a lost watch shows a banner");
+        assert!(banner.is_error);
+        assert!(banner.text.contains("api: it stopped"), "{}", banner.text);
     }
 
     #[test]

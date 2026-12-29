@@ -26,3 +26,4 @@ zaz-watch.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+zaz-watch = { workspace = true, features = ["testing"] }

@@ -1,18 +1,18 @@
 //! File system watcher implementation.
 
-use crate::detached::DetachedDrop;
+use crate::backend::{stops_everything, Backend, Command, Delivery, Done};
 use crate::paths::{normalize, normalize_cached};
 use crate::rule::{Root, Rule};
 use crate::spelling;
 use crate::{EventBatch, PatternSet, WalkPlan, WatchError};
 use notify::event::ModifyKind;
-use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher};
-use std::collections::{HashMap, HashSet};
+use notify::{ErrorKind, EventKind};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::broadcast;
 
 /// How often the directories of the sources are looked at, to find one that was replaced or that
@@ -22,6 +22,13 @@ const DIR_CHECK_CADENCE: Duration = Duration::from_secs(1);
 /// Whether a watch stays on a path, whatever directory is there. An inotify watch stays on the
 /// directory instead. It ends when that is deleted, and it follows a move.
 const WATCH_STAYS_ON_PATH: bool = cfg!(target_os = "macos");
+
+/// How long a change of the watches may take before the log says so.
+const SLOW_AFTER: Duration = Duration::from_secs(5);
+
+/// The first pause before lost watches are set up again. Each failure doubles it.
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+const RETRY_LAST: Duration = Duration::from_secs(60);
 
 /// The device and inode of a directory, which tell it from another one at the same path.
 type DirId = (u64, u64);
@@ -92,6 +99,15 @@ pub(crate) struct Source {
     pub(crate) target: Option<PathBuf>,
 }
 
+impl Source {
+    /// The directory of each key, which is where the source has to be watched.
+    fn dirs(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(&self.key)
+            .chain(self.target.as_ref())
+            .filter_map(|key| key.parent())
+    }
+}
+
 /// What happened to the watched files since [`Watcher::take_changes`] was last called.
 ///
 /// Each time is when the backend delivered the latest such event. A caller that reads late can
@@ -115,10 +131,173 @@ pub struct SourceIssue {
     pub error: WatchError,
 }
 
+impl SourceIssue {
+    /// Say in the log that saves of the sources in the directory go unnoticed for now.
+    pub fn warn(&self) {
+        tracing::warn!(
+            dir = %self.dir.display(),
+            error = %self.error,
+            "cannot watch the directory of a source yet, so changes to it are not seen until it can be"
+        );
+    }
+}
+
+/// A change of the watches that the backend has not finished yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWatch {
+    /// The directory whose watch is being set up or ended.
+    pub dir: PathBuf,
+
+    /// Whether the watch is being ended.
+    pub is_ending: bool,
+
+    /// How long the backend has had the change.
+    pub age: Duration,
+
+    /// When the backend was given it.
+    pub since: SystemTime,
+}
+
+/// Names every change of the watches asked for up to some point. See [`Watcher::ticket`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WatchTicket(u64);
+
+/// What a command to the backend was for.
+#[derive(Debug, Clone)]
+enum Action {
+    Create,
+    WatchTree(PathBuf),
+    WatchDir(PathBuf),
+    Unwatch(PathBuf),
+    Restore(Vec<PathBuf>),
+}
+
+impl Action {
+    fn is_about(&self, dir: &Path) -> bool {
+        match self {
+            Self::WatchDir(own) | Self::Unwatch(own) => own == dir,
+            Self::Create | Self::WatchTree(_) | Self::Restore(_) => false,
+        }
+    }
+}
+
+/// A command the backend has not answered yet.
+#[derive(Debug)]
+struct Sent {
+    action: Action,
+    at: Instant,
+    since: SystemTime,
+}
+
+/// The backend watches nothing, because its event stream did not start again.
+#[derive(Debug)]
+struct Outage {
+    error: String,
+    began: Instant,
+    retry_at: Instant,
+    pause: Duration,
+
+    /// Whether the events of the outage are gone for good. A stream that starts again delivers them,
+    /// and a new backend does not.
+    loses_events: bool,
+}
+
+/// What a source looked like at some moment, to tell later whether it was saved since. It covers
+/// the source itself and the file it leads to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Print {
+    entry: Option<Stat>,
+    file: Option<Stat>,
+}
+
+/// The device, inode, size, and times of a file. A save that keeps the size still moves the times.
+type Stat = (u64, u64, u64, (i64, i64), (i64, i64));
+
+impl Print {
+    fn of(path: &Path) -> Self {
+        let stat = |meta: std::io::Result<std::fs::Metadata>| {
+            let meta = meta.ok()?;
+
+            Some((
+                meta.dev(),
+                meta.ino(),
+                meta.size(),
+                (meta.mtime(), meta.mtime_nsec()),
+                (meta.ctime(), meta.ctime_nsec()),
+            ))
+        };
+
+        Self {
+            entry: stat(std::fs::symlink_metadata(path)),
+            file: stat(std::fs::metadata(path)),
+        }
+    }
+}
+
+/// A watcher whose first watches are not live yet.
+///
+/// It has nothing to poll. [`WatcherStart::wait`] turns it into a [`Watcher`].
+pub struct WatcherStart {
+    watcher: Watcher,
+
+    /// The directories of sources that were missing at once.
+    issues: Vec<SourceIssue>,
+
+    /// What the sources in the watched tree looked like when the start began.
+    prints: HashMap<PathBuf, Print>,
+}
+
+impl WatcherStart {
+    /// Block until every watch is live, however long the system takes.
+    ///
+    /// Call it on a thread that may block, and never on an event loop. The issues name the
+    /// directories of sources that could not be watched. [`Watcher::poll`] keeps trying those. A
+    /// source saved since the start began is reported by the first poll.
+    pub fn wait(mut self) -> Result<(Watcher, Vec<SourceIssue>), WatchError> {
+        let watcher = &mut self.watcher;
+
+        while let Some(sent) = watcher.sent.front() {
+            let first = sent.action.clone();
+            let done = match watcher.backend.done.recv_timeout(SLOW_AFTER) {
+                Ok(done) => done,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    watcher.warn_when_slow(Instant::now());
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(WatchError::Init(thread_ended()));
+                }
+            };
+
+            match (first, done) {
+                (Action::Create, Err(error)) => return Err(WatchError::Init(error)),
+                (Action::WatchTree(path), Err(source)) => {
+                    return Err(WatchError::WatchPath { path, source });
+                }
+                (_, done) => self.issues.extend(watcher.land(done)),
+            }
+        }
+
+        watcher.report_changed_since(&self.prints);
+
+        Ok((self.watcher, self.issues))
+    }
+}
+
+fn thread_ended() -> notify::Error {
+    notify::Error::generic("the thread that sets up the file watches ended")
+}
+
 /// File system watcher that monitors for changes.
+///
+/// No method waits for the backend. A change of the watches is asked for, and
+/// [`Watcher::poll`] takes in how it went.
 pub struct Watcher {
-    watcher: DetachedDrop<RecommendedWatcher>,
-    receiver: mpsc::Receiver<(Instant, Result<notify::Event, notify::Error>)>,
+    backend: Backend,
+
+    /// What a new backend delivers its events through.
+    deliveries: mpsc::Sender<Delivery>,
+    receiver: mpsc::Receiver<Delivery>,
     sender: broadcast::Sender<Vec<FileEvent>>,
     config: WatcherConfig,
     batch: EventBatch,
@@ -129,8 +308,31 @@ pub struct Watcher {
     /// What the next [`Watcher::take_changes`] reports.
     changes: TreeChanges,
 
-    /// Directories watched only for the sources that sit directly in them.
+    /// The commands the backend has not answered yet, oldest first. It answers them in order.
+    sent: VecDeque<Sent>,
+
+    /// How many commands were sent, and how many of them were answered.
+    sent_count: u64,
+    done_count: u64,
+
+    /// Whether the log said that the backend is slow, since `sent` was last empty.
+    slow_since: Option<Instant>,
+
+    /// Set while the backend watches nothing.
+    outage: Option<Outage>,
+
+    /// Whether the backend's thread ended, so that only a new one can watch anything.
+    is_backend_gone: bool,
+
+    /// Directories watched only for the sources that sit directly in them, once each watch is live.
     source_dirs: HashSet<PathBuf>,
+
+    /// The directories of [`Self::source_dirs`], and the ones whose watch was asked for.
+    requested_dirs: HashSet<PathBuf>,
+
+    /// What the sources looked like in each directory they need that has no live watch, as of when
+    /// that was first so. A save made meanwhile sends no event, and is found by comparing.
+    unseen: HashMap<PathBuf, HashMap<PathBuf, Print>>,
 
     /// The directory that was last seen at each path the sources need watched. One that is missing
     /// has no entry.
@@ -171,33 +373,55 @@ struct SourceName {
 }
 
 impl Watcher {
-    /// Create a new watcher with the given configuration.
-    pub fn new(config: WatcherConfig) -> Result<Self, WatchError> {
-        let (tx, rx) = mpsc::channel();
+    /// Start watching the root of `config` with everything under it, and `sources` as
+    /// [`Watcher::set_sources`] does.
+    ///
+    /// This asks for the watches and returns at once. Nothing can be polled before
+    /// [`WatcherStart::wait`] says that they are live.
+    pub fn start(config: WatcherConfig, sources: &[PathBuf]) -> Result<WatcherStart, WatchError> {
+        let root = Root::new(&config.root);
+        let mut watcher = Self::spawn(config)?;
+        watcher.send(Action::WatchTree(root.reported.clone()));
+        watcher.rule.roots.push(root);
 
-        // Access events are never used, and inotify sends one for every directory a walk opens.
-        // They are dropped here so that they never queue.
-        let handler = move |result: notify::Result<notify::Event>| {
-            if !matches!(&result, Ok(event) if event.kind.is_access()) {
-                let _ = tx.send((Instant::now(), result));
-            }
-        };
+        let issues = watcher.set_sources(sources);
+        let prints = watcher
+            .sources
+            .keys()
+            .map(|key| (key.clone(), Print::of(key)))
+            .collect();
 
-        // Linux gives a directory and the links to it one watch, and reports a save under one of
-        // their names. With no link followed, that is always the real one, as on macOS.
-        let options = notify::Config::default().with_follow_symlinks(false);
-        let watcher = RecommendedWatcher::new(handler, options)?;
+        Ok(WatcherStart {
+            watcher,
+            issues,
+            prints,
+        })
+    }
+
+    fn spawn(config: WatcherConfig) -> Result<Self, WatchError> {
+        let (deliveries, receiver) = mpsc::channel();
+        let backend = Backend::spawn(deliveries.clone())
+            .map_err(|error| WatchError::Init(notify::Error::io(error)))?;
         let (broadcast_tx, _) = broadcast::channel(16);
 
-        Ok(Self {
-            watcher: DetachedDrop::new(watcher),
-            receiver: rx,
+        let mut watcher = Self {
+            backend,
+            deliveries,
+            receiver,
             sender: broadcast_tx,
             config,
             batch: EventBatch::new(),
             rule: Rule::default(),
             changes: TreeChanges::default(),
+            sent: VecDeque::new(),
+            sent_count: 0,
+            done_count: 0,
+            slow_since: None,
+            outage: None,
+            is_backend_gone: false,
             source_dirs: HashSet::new(),
+            requested_dirs: HashSet::new(),
+            unseen: HashMap::new(),
             dir_ids: HashMap::new(),
             ended_dirs: HashSet::new(),
             unwatched_dirs: HashSet::new(),
@@ -207,25 +431,338 @@ impl Watcher {
             names: HashSet::new(),
             seen_as: HashMap::new(),
             appeared: HashSet::new(),
-        })
+        };
+        watcher.expect(Action::Create);
+
+        Ok(watcher)
     }
 
-    /// Start watching a directory and everything under it.
-    pub fn watch(&mut self, path: &Path) -> Result<(), WatchError> {
-        let root = Root::new(path);
+    /// Note that the backend owes an answer for `action`.
+    fn expect(&mut self, action: Action) {
+        self.sent_count += 1;
+        self.sent.push_back(Sent {
+            action,
+            at: Instant::now(),
+            since: SystemTime::now(),
+        });
+    }
 
-        self.watcher
-            .watch(&root.reported, RecursiveMode::Recursive)
-            .map_err(|e| WatchError::WatchPath {
-                path: path.to_path_buf(),
-                source: e,
-            })?;
+    fn send(&mut self, action: Action) {
+        let command = match &action {
+            Action::Create => return,
+            Action::WatchTree(dir) => Command::WatchTree(dir.clone()),
+            Action::WatchDir(dir) => Command::WatchDir(dir.clone()),
+            Action::Unwatch(dir) => Command::Unwatch(dir.clone()),
+            Action::Restore(dirs) => Command::Restore {
+                trees: self.trees(),
+                dirs: dirs.clone(),
+            },
+        };
 
-        if !self.rule.roots.contains(&root) {
-            self.rule.roots.push(root);
+        self.expect(action);
+        self.backend.send(command);
+    }
+
+    fn trees(&self) -> Vec<PathBuf> {
+        self.rule
+            .roots
+            .iter()
+            .map(|root| root.reported.clone())
+            .collect()
+    }
+
+    /// Names every change of the watches asked for so far, or nothing when all of them are done.
+    pub fn ticket(&self) -> Option<WatchTicket> {
+        (!self.sent.is_empty()).then_some(WatchTicket(self.sent_count))
+    }
+
+    /// Whether the backend has done, or failed to do, everything `ticket` names.
+    pub fn is_done(&self, ticket: WatchTicket) -> bool {
+        self.done_count >= ticket.0
+    }
+
+    /// The changes of the watches that the backend has not finished as of `now`, oldest first.
+    pub fn pending(&self, now: Instant) -> Vec<PendingWatch> {
+        let mut pending: Vec<PendingWatch> = Vec::new();
+
+        for sent in &self.sent {
+            let (dirs, is_ending) = match &sent.action {
+                Action::Create => (Vec::new(), false),
+                Action::Unwatch(dir) => (vec![dir.clone()], true),
+                Action::WatchTree(dir) | Action::WatchDir(dir) => (vec![dir.clone()], false),
+                Action::Restore(_) => (self.trees(), false),
+            };
+
+            for dir in dirs {
+                // What was asked for last is what the directory waits for.
+                if let Some(known) = pending.iter_mut().find(|known| known.dir == dir) {
+                    known.is_ending = is_ending;
+                    continue;
+                }
+
+                pending.push(PendingWatch {
+                    dir,
+                    is_ending,
+                    age: now.saturating_duration_since(sent.at),
+                    since: sent.since,
+                });
+            }
         }
 
-        Ok(())
+        pending
+    }
+
+    /// Why nothing is watched at all, while that is so. [`Watcher::poll`] keeps trying to set
+    /// everything up again.
+    pub fn outage(&self) -> Option<&str> {
+        self.outage.as_ref().map(|outage| outage.error.as_str())
+    }
+
+    /// Take in what the backend has finished. [`Watcher::poll`] does it too.
+    pub fn take_results(&mut self) {
+        while !self.is_backend_gone {
+            match self.backend.done.try_recv() {
+                Ok(done) => {
+                    for issue in self.land(done) {
+                        issue.warn();
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.abandon_backend();
+                    self.lose(&thread_ended());
+                }
+            }
+        }
+    }
+
+    /// Expect no more answers from a backend whose thread ended.
+    fn abandon_backend(&mut self) {
+        self.is_backend_gone = true;
+        self.done_count = self.sent_count;
+        self.sent.clear();
+    }
+
+    /// Take in the answer to the oldest command. Returns the directories that could not be watched
+    /// and were not already known to be.
+    fn land(&mut self, done: Done) -> Vec<SourceIssue> {
+        let Some(sent) = self.sent.pop_front() else {
+            return Vec::new();
+        };
+        self.done_count += 1;
+
+        // A command that succeeds started the stream, with every watch that notify holds. A restore
+        // then only has to confirm them.
+        if let (Ok(_), Some(outage)) = (&done, self.outage.as_mut()) {
+            outage.retry_at = Instant::now();
+        }
+
+        let mut issues = Vec::new();
+        match (sent.action, done) {
+            (Action::Create | Action::WatchTree(_), Ok(_)) => {}
+            (Action::Create, Err(error)) => {
+                self.abandon_backend();
+                self.lose(&error);
+            }
+            (Action::WatchTree(_), Err(error)) => self.lose(&error),
+            (Action::WatchDir(dir), Ok(_)) => {
+                if self.is_current(&dir) {
+                    self.go_live(dir);
+                }
+            }
+            (Action::WatchDir(dir), Err(error)) => {
+                if stops_everything(&error) {
+                    self.lose(&error);
+                } else if self.is_current(&dir) {
+                    issues.extend(self.leave_unwatched(dir, error));
+                }
+            }
+            (Action::Unwatch(_), Ok(_)) => {}
+            (Action::Unwatch(dir), Err(error)) => {
+                if stops_everything(&error) {
+                    self.lose(&error);
+                } else if matches!(error.kind, ErrorKind::WatchNotFound) {
+                    // The system ends the watch of a directory that is deleted by itself.
+                    tracing::debug!(dir = %dir.display(), "the file watch had already ended");
+                } else {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        %error,
+                        "cannot end the file watch of a directory that is no longer needed"
+                    );
+                }
+            }
+            (Action::Restore(dirs), Ok(unwatched)) => {
+                issues.extend(self.recover(dirs, unwatched));
+            }
+            (Action::Restore(_), Err(error)) => self.lose(&error),
+        }
+
+        if self.sent.is_empty() {
+            if let Some(since) = self.slow_since.take() {
+                tracing::info!(
+                    took = %seconds(since.elapsed()),
+                    "the system has finished setting up the file watches"
+                );
+            }
+        }
+
+        issues
+    }
+
+    /// Whether the last command about `dir` is the one that was just answered. A later one undoes
+    /// or repeats it.
+    fn is_current(&self, dir: &Path) -> bool {
+        self.requested_dirs.contains(dir) && !self.sent.iter().any(|sent| sent.action.is_about(dir))
+    }
+
+    fn go_live(&mut self, dir: PathBuf) {
+        self.unwatched_dirs.remove(&dir);
+
+        if let Some(prints) = self.unseen.remove(&dir) {
+            self.report_changed_since(&prints);
+        }
+        if self.source_dirs.insert(dir) {
+            // A source may have appeared before its directory was watched, and FSEvents
+            // restarts its stream for a new watch.
+            self.note_change(Instant::now());
+        }
+    }
+
+    /// Give up on a directory until the next look at it. Returns the issue unless it was known.
+    fn leave_unwatched(&mut self, dir: PathBuf, source: notify::Error) -> Option<SourceIssue> {
+        self.requested_dirs.remove(&dir);
+        self.source_dirs.remove(&dir);
+
+        self.unwatched_dirs
+            .insert(dir.clone())
+            .then(|| SourceIssue {
+                error: WatchError::WatchPath {
+                    path: dir.clone(),
+                    source,
+                },
+                dir,
+            })
+    }
+
+    /// Note that nothing is watched any more, and plan the next try.
+    fn lose(&mut self, error: &notify::Error) {
+        let now = Instant::now();
+        let error = error.to_string();
+
+        match &mut self.outage {
+            Some(outage) => {
+                outage.pause = (outage.pause * 2).min(RETRY_LAST);
+                outage.retry_at = now + outage.pause;
+                tracing::warn!(
+                    %error,
+                    retry_in = %seconds(outage.pause),
+                    "the file watches could not be set up again"
+                );
+                outage.error = error;
+            }
+            None => {
+                tracing::error!(
+                    %error,
+                    retry_in = %seconds(RETRY_FIRST),
+                    "the system stopped watching files, so no save is noticed until it starts again"
+                );
+                self.outage = Some(Outage {
+                    error,
+                    began: now,
+                    retry_at: now + RETRY_FIRST,
+                    pause: RETRY_FIRST,
+                    loses_events: false,
+                });
+            }
+        }
+    }
+
+    /// Set everything up again once the pause after the last failure is over.
+    fn retry_lost(&mut self, now: Instant) {
+        let is_due = self
+            .outage
+            .as_ref()
+            .is_some_and(|outage| now >= outage.retry_at);
+        if !is_due || !self.sent.is_empty() {
+            return;
+        }
+
+        if self.is_backend_gone {
+            match Backend::spawn(self.deliveries.clone()) {
+                Ok(backend) => {
+                    self.backend = backend;
+                    self.is_backend_gone = false;
+                    self.expect(Action::Create);
+                }
+                Err(error) => return self.lose(&notify::Error::io(error)),
+            }
+
+            if let Some(outage) = &mut self.outage {
+                outage.loses_events = true;
+            }
+        }
+
+        self.send(Action::Restore(
+            self.requested_dirs.iter().cloned().collect(),
+        ));
+    }
+
+    fn recover(
+        &mut self,
+        dirs: Vec<PathBuf>,
+        unwatched: Vec<(PathBuf, notify::Error)>,
+    ) -> Vec<SourceIssue> {
+        let mut unwatched: HashMap<PathBuf, notify::Error> = unwatched.into_iter().collect();
+        let mut issues = Vec::new();
+
+        for dir in dirs {
+            if !self.is_current(&dir) {
+                continue;
+            }
+
+            match unwatched.remove(&dir) {
+                Some(error) => issues.extend(self.leave_unwatched(dir, error)),
+                None => self.go_live(dir),
+            }
+        }
+
+        if let Some(outage) = self.outage.take() {
+            let now = Instant::now();
+            self.note_change(now);
+            if outage.loses_events {
+                self.changes.lost_events = Some(now);
+            }
+            tracing::info!(
+                after = %seconds(outage.began.elapsed()),
+                "the system watches files again"
+            );
+        }
+
+        issues
+    }
+
+    /// Say once per wait that the backend is slow.
+    fn warn_when_slow(&mut self, now: Instant) {
+        let Some(oldest) = self.sent.front() else {
+            return;
+        };
+        let waited = now.saturating_duration_since(oldest.at);
+        if self.slow_since.is_some() || waited < SLOW_AFTER {
+            return;
+        }
+
+        self.slow_since = Some(oldest.at);
+        let dirs: Vec<String> = self
+            .pending(now)
+            .iter()
+            .map(|pending| pending.dir.display().to_string())
+            .collect();
+        tracing::warn!(
+            dirs = %dirs.join(", "),
+            waited = %seconds(waited),
+            "the system is slow to set up a file watch, so saves may be noticed late"
+        );
     }
 
     /// Replace the pattern sets that select files under the watched trees.
@@ -247,26 +784,6 @@ impl Watcher {
         }
     }
 
-    /// Start watching the entries directly inside a directory.
-    pub fn watch_dir(&mut self, path: &Path) -> Result<(), WatchError> {
-        self.watcher
-            .watch(path, RecursiveMode::NonRecursive)
-            .map_err(|e| WatchError::WatchPath {
-                path: path.to_path_buf(),
-                source: e,
-            })
-    }
-
-    /// Stop watching a path.
-    pub fn unwatch(&mut self, path: &Path) -> Result<(), WatchError> {
-        self.watcher
-            .unwatch(path)
-            .map_err(|e| WatchError::WatchPath {
-                path: path.to_path_buf(),
-                source: e,
-            })
-    }
-
     /// Replace the set of source paths the watcher reports regardless of group patterns.
     ///
     /// A source inside a recursively watched directory needs no watch of its own. Any other
@@ -275,7 +792,12 @@ impl Watcher {
     /// that is a symlink also registers its target, and the target's parent is watched the same way
     /// when it lies outside the watched trees.
     ///
-    /// Returns the directories that could not be watched. [`Watcher::poll`] keeps trying them.
+    /// The filter changes at once, so every event read from here on is judged by the new sources.
+    /// The watches follow. See [`Watcher::ticket`] for when they are live. A source saved before its
+    /// watch is live is reported once it is.
+    ///
+    /// Returns the directories that are missing. [`Watcher::poll`] keeps looking for them, and logs
+    /// any other directory that turns out not to be watchable.
     pub fn set_sources(&mut self, paths: &[PathBuf]) -> Vec<SourceIssue> {
         self.sources.clear();
 
@@ -336,8 +858,7 @@ impl Watcher {
     fn wanted_dirs(&self) -> HashSet<PathBuf> {
         self.sources
             .values()
-            .flat_map(|source| std::iter::once(&source.key).chain(source.target.as_ref()))
-            .filter_map(|key| key.parent())
+            .flat_map(Source::dirs)
             .filter(|parent| !self.rule.under_a_root(parent))
             .map(Path::to_path_buf)
             .collect()
@@ -348,47 +869,70 @@ impl Watcher {
         let wanted = self.wanted_dirs();
         self.dir_ids.retain(|dir, _| wanted.contains(dir));
         self.ended_dirs.retain(|dir| wanted.contains(dir));
+        self.unwatched_dirs.retain(|dir| wanted.contains(dir));
 
-        let stale: Vec<PathBuf> = self.source_dirs.difference(&wanted).cloned().collect();
+        let stale: Vec<PathBuf> = self.requested_dirs.difference(&wanted).cloned().collect();
         for dir in stale {
-            let _ = self.unwatch(&dir);
-            self.source_dirs.remove(&dir);
+            self.stop_watching(dir);
             self.note_change(Instant::now());
         }
 
+        self.remember_unseen(&wanted);
+
         let mut issues = Vec::new();
-        let missing: Vec<PathBuf> = wanted.difference(&self.source_dirs).cloned().collect();
+        let missing: Vec<PathBuf> = wanted.difference(&self.requested_dirs).cloned().collect();
 
         for dir in missing {
             // Read before the watch is made, so that a directory swapped in between is noticed.
             //
             // A missing one is not handed to the backend. FSEvents would restart its stream for it.
-            let result = match dir_id(&dir) {
+            match dir_id(&dir) {
                 Some(id) => {
                     self.dir_ids.insert(dir.clone(), id);
-                    self.watch_dir(&dir)
+                    self.requested_dirs.insert(dir.clone());
+                    self.send(Action::WatchDir(dir));
                 }
-                None => Err(WatchError::WatchPath {
-                    path: dir.clone(),
-                    source: notify::Error::path_not_found(),
-                }),
-            };
-
-            match result {
-                Ok(()) => {
-                    self.source_dirs.insert(dir);
-
-                    // A source may have appeared before its directory was watched, and FSEvents
-                    // restarts its stream for a new watch.
-                    self.note_change(Instant::now());
+                None => {
+                    self.unwatched_dirs.insert(dir.clone());
+                    issues.push(SourceIssue {
+                        error: WatchError::WatchPath {
+                            path: dir.clone(),
+                            source: notify::Error::path_not_found(),
+                        },
+                        dir,
+                    });
                 }
-                Err(error) => issues.push(SourceIssue { dir, error }),
             }
         }
 
-        self.unwatched_dirs = issues.iter().map(|issue| issue.dir.clone()).collect();
-
         issues
+    }
+
+    fn stop_watching(&mut self, dir: PathBuf) {
+        self.requested_dirs.remove(&dir);
+        self.source_dirs.remove(&dir);
+        self.send(Action::Unwatch(dir));
+    }
+
+    /// Take the print of each source in a wanted directory without a live watch, unless there is
+    /// one from an earlier moment.
+    fn remember_unseen(&mut self, wanted: &HashSet<PathBuf>) {
+        self.unseen
+            .retain(|dir, _| wanted.contains(dir) && !self.source_dirs.contains(dir));
+
+        for source in self.sources.values() {
+            for dir in source.dirs() {
+                if !wanted.contains(dir) || self.source_dirs.contains(dir) {
+                    continue;
+                }
+
+                self.unseen
+                    .entry(dir.to_path_buf())
+                    .or_default()
+                    .entry(source.key.clone())
+                    .or_insert_with(|| Print::of(&source.key));
+            }
+        }
     }
 
     /// Watch each source directory that was replaced or has appeared, and report its sources.
@@ -410,13 +954,16 @@ impl Watcher {
             let known = self.dir_ids.get(&dir).copied();
 
             if seen == known && !ended.contains(&dir) {
-                retry |= seen.is_some() && !self.source_dirs.contains(&dir);
+                retry |= seen.is_some() && !self.requested_dirs.contains(&dir);
                 continue;
             }
 
-            if !WATCH_STAYS_ON_PATH && self.source_dirs.remove(&dir) {
-                let _ = self.unwatch(&dir);
+            if !WATCH_STAYS_ON_PATH && self.requested_dirs.contains(&dir) {
+                self.stop_watching(dir.clone());
             }
+
+            // The sources are reported below, so only a later save is news.
+            self.unseen.remove(&dir);
 
             match seen {
                 Some(id) => self.dir_ids.insert(dir.clone(), id),
@@ -430,10 +977,12 @@ impl Watcher {
             return;
         }
 
-        let watched_before = self.source_dirs.clone();
+        let known: HashSet<PathBuf> = self.wanted_dirs();
         self.resync_targets();
 
-        for dir in self.source_dirs.difference(&watched_before) {
+        // A source can lead somewhere new once its directory changed. A directory that was already
+        // wanted has a print to compare with instead, once its watch is live.
+        for dir in self.requested_dirs.difference(&known) {
             present_before.entry(dir.clone()).or_insert(false);
         }
 
@@ -447,10 +996,7 @@ impl Watcher {
     /// as the value in `dirs` says.
     fn report_sources_in(&mut self, dirs: &HashMap<PathBuf, bool>) {
         for source in self.sources.values() {
-            let mut held_by = std::iter::once(&source.key)
-                .chain(source.target.as_ref())
-                .filter_map(|key| dirs.get(key.parent()?))
-                .peekable();
+            let mut held_by = source.dirs().filter_map(|dir| dirs.get(dir)).peekable();
 
             if held_by.peek().is_none() {
                 continue;
@@ -464,15 +1010,28 @@ impl Watcher {
                 continue;
             };
 
-            if kind == FileEventKind::Created {
-                self.appeared.insert(source.key.clone());
+            report(&mut self.batch, &mut self.appeared, &source.key, kind);
+        }
+    }
+
+    /// Report each source that no longer looks as it did in `prints`, since no event told of it.
+    fn report_changed_since(&mut self, prints: &HashMap<PathBuf, Print>) {
+        for (key, before) in prints {
+            if !self.sources.contains_key(key) {
+                continue;
             }
 
-            self.batch.add(FileEvent {
-                path: source.key.clone(),
-                kind,
-                source: Some(source.key.clone()),
-            });
+            let now = Print::of(key);
+            if now == *before {
+                continue;
+            }
+
+            let kind = if now.file.is_some() {
+                FileEventKind::Created
+            } else {
+                FileEventKind::Deleted
+            };
+            report(&mut self.batch, &mut self.appeared, key, kind);
         }
     }
 
@@ -534,7 +1093,18 @@ impl Watcher {
     /// whether or not they pass.
     ///
     /// A source directory that was replaced or has appeared since the last look is watched here.
+    ///
+    /// What the backend finished is taken in as well, and lost watches are set up again when their
+    /// pause is over.
     pub fn poll(&mut self) -> Option<Vec<FileEvent>> {
+        self.poll_at(Instant::now())
+    }
+
+    fn poll_at(&mut self, now: Instant) -> Option<Vec<FileEvent>> {
+        self.take_results();
+        self.warn_when_slow(now);
+        self.retry_lost(now);
+
         let mut resync = false;
         let mut parents: HashMap<PathBuf, PathBuf> = HashMap::new();
 
@@ -574,7 +1144,7 @@ impl Watcher {
                         .roots
                         .iter()
                         .any(|root| path.starts_with(&root.reported))
-                        || self.source_dirs.contains(&path))
+                        || self.requested_dirs.contains(&path))
                 {
                     self.note_change(at);
                 }
@@ -583,7 +1153,7 @@ impl Watcher {
                     event.kind,
                     EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
                 );
-                if !WATCH_STAYS_ON_PATH && is_ended && self.source_dirs.contains(&path) {
+                if !WATCH_STAYS_ON_PATH && is_ended && self.requested_dirs.contains(&path) {
                     self.ended_dirs.insert(path.clone());
                 }
 
@@ -673,19 +1243,73 @@ impl Watcher {
 
         for issue in self.sync_source_dirs() {
             if !logged.contains(&issue.dir) {
-                tracing::warn!(
-                    dir = %issue.dir.display(),
-                    error = %issue.error,
-                    "cannot watch the directory of a source yet"
-                );
+                issue.warn();
             }
         }
     }
 }
 
 #[cfg(test)]
+impl Watcher {
+    /// A watcher of nothing yet.
+    pub(crate) fn new(config: WatcherConfig) -> Result<Self, WatchError> {
+        let mut watcher = Self::spawn(config)?;
+        watcher.settle();
+
+        Ok(watcher)
+    }
+
+    /// Watch a directory and everything under it, and wait until the watch is live.
+    pub(crate) fn watch(&mut self, path: &Path) -> Result<(), WatchError> {
+        let root = Root::new(path);
+        self.send(Action::WatchTree(root.reported.clone()));
+        if !self.rule.roots.contains(&root) {
+            self.rule.roots.push(root);
+        }
+        self.settle();
+        assert_eq!(self.outage(), None);
+
+        Ok(())
+    }
+
+    /// Wait until the backend has done everything it was asked for.
+    pub(crate) fn settle(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+
+        while self.ticket().is_some() {
+            assert!(Instant::now() < deadline, "still {:?}", self.sent);
+            std::thread::sleep(Duration::from_millis(1));
+            self.take_results();
+        }
+    }
+}
+
+fn report(
+    batch: &mut EventBatch,
+    appeared: &mut HashSet<PathBuf>,
+    source: &Path,
+    kind: FileEventKind,
+) {
+    if kind == FileEventKind::Created {
+        appeared.insert(source.to_path_buf());
+    }
+
+    batch.add(FileEvent {
+        path: source.to_path_buf(),
+        kind,
+        source: Some(source.to_path_buf()),
+    });
+}
+
+/// A duration for a log line, in seconds with one decimal.
+fn seconds(duration: Duration) -> String {
+    format!("{:.1}s", duration.as_secs_f64())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{Call, Gate};
     use crate::{volume, PatternSet};
     use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
@@ -1152,9 +1776,11 @@ mod tests {
         let mut watcher = watcher();
         watcher.watch(tree.path()).unwrap();
         watcher.set_sources(&[first_dir.join("a")]);
+        watcher.settle();
         assert_eq!(watcher.source_dirs, HashSet::from([first_dir.clone()]));
 
         watcher.set_sources(&[second_dir.join("b")]);
+        watcher.settle();
         assert_eq!(watcher.source_dirs, HashSet::from([second_dir.clone()]));
 
         let missing = second_dir.join("gone").join("c");
@@ -1233,6 +1859,7 @@ mod tests {
         let mut watcher = watcher();
         watcher.watch(&root).unwrap();
         assert!(watcher.set_sources(&[outside.join(".env")]).is_empty());
+        watcher.settle();
 
         let created = |kind: &EventKind| matches!(kind, EventKind::Create(_));
         let removed = |kind: &EventKind| matches!(kind, EventKind::Remove(_));
@@ -1267,6 +1894,7 @@ mod tests {
         let mut watcher = watcher();
         watcher.watch(tree.path()).unwrap();
         assert!(watcher.set_sources(&[dir.join(".env")]).is_empty());
+        watcher.settle();
 
         std::fs::rename(&dir, outside.join("moved")).unwrap();
         let event = next_event(&mut watcher, &dir, |kind| {
@@ -1294,6 +1922,7 @@ mod tests {
         let mut watcher = watcher();
         watcher.watch(&root).unwrap();
         assert!(watcher.set_sources(&[files[1].clone()]).is_empty());
+        watcher.settle();
 
         for file in &files {
             std::fs::write(file, "changed").unwrap();
@@ -1316,6 +1945,7 @@ mod tests {
         assert_eq!(watcher.take_changes().changed, None);
 
         watcher.set_sources(&[outside.path().join(".env")]);
+        watcher.settle();
         assert!(watcher.take_changes().changed.is_some());
 
         watcher.set_sources(&[]);
@@ -1551,6 +2181,339 @@ mod tests {
 
             std::fs::write(&file, "saved").unwrap();
             named_sources(&mut watcher, &sources, "a save");
+        }
+    }
+
+    /// Look at the directories of the sources again, as a poll a second later does.
+    fn look_again(watcher: &mut Watcher) -> Option<Vec<FileEvent>> {
+        watcher.dirs_checked_at = Instant::now() - DIR_CHECK_CADENCE;
+        watcher.poll()
+    }
+
+    /// Poll until `is_reached` holds, or fail after a generous wait.
+    fn poll_until(watcher: &mut Watcher, what: &str, is_reached: impl Fn(&Watcher) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+
+        while !is_reached(watcher) {
+            assert!(Instant::now() < deadline, "never {what}");
+            std::thread::sleep(Duration::from_millis(5));
+            watcher.poll();
+        }
+    }
+
+    /// What this thread logs while it is held.
+    struct Logged {
+        lines: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        _default: tracing::subscriber::DefaultGuard,
+
+        // With one dispatcher alive, a call site that another test's thread reaches first is cached
+        // as never enabled. A second one makes tracing ask them all.
+        _second: tracing::Dispatch,
+    }
+
+    #[derive(Clone)]
+    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Logged {
+        fn capture() -> Self {
+            let sink = Sink(Default::default());
+            let lines = std::sync::Arc::clone(&sink.0);
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || sink.clone())
+                .finish();
+
+            Self {
+                lines,
+                _default: tracing::subscriber::set_default(subscriber),
+                _second: tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
+            }
+        }
+
+        fn count(&self, text: &str) -> usize {
+            String::from_utf8_lossy(&self.lines.lock().unwrap())
+                .matches(text)
+                .count()
+        }
+    }
+
+    /// Catches a watcher that hands out an unfinished start, and one that reports nothing of a save
+    /// made while the system set the watch up.
+    #[test]
+    fn a_start_is_ready_once_every_watch_is_and_reports_what_changed_meanwhile() {
+        let places = places();
+        let sources = [places.root.join("in.env"), places.outside.join("out.env")];
+        for source in &sources {
+            std::fs::write(source, "x").unwrap();
+        }
+        let still = places.outside.join("still.env");
+        std::fs::write(&still, "x").unwrap();
+
+        let gate = Gate::held_at(&places.root);
+        let all = [sources[0].clone(), sources[1].clone(), still];
+        let config = WatcherConfig {
+            root: places.root.clone(),
+            debounce: Duration::from_millis(30),
+        };
+        let start = Watcher::start(config, &all).unwrap();
+        gate.wait_for_held_call();
+        for source in &sources {
+            std::fs::write(source, "saved").unwrap();
+        }
+
+        let (ready_tx, ready) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = ready_tx.send(start.wait().map_err(|e| e.to_string()));
+        });
+        assert!(ready.try_recv().is_err());
+
+        gate.release();
+        let ready = ready.recv_timeout(Duration::from_secs(15)).unwrap();
+        let (mut watcher, issues) = ready.unwrap();
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(watcher.ticket(), None);
+        assert_eq!(watcher.source_dirs, HashSet::from([places.outside.clone()]));
+
+        let named = named_sources(&mut watcher, &[&sources[0], &sources[1]], "saves");
+        assert_eq!(named, HashSet::from(sources));
+    }
+
+    #[test]
+    fn a_start_fails_when_its_tree_cannot_be_watched() {
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path().canonicalize().unwrap();
+        let gate = Gate::at(&root);
+        gate.fail_next(1);
+
+        let config = WatcherConfig {
+            root: root.clone(),
+            ..Default::default()
+        };
+        let start = Watcher::start(config, &[]).unwrap();
+        let error = start.wait().err().expect("the start fails").to_string();
+        assert!(error.contains("failed to watch path"), "{error}");
+        assert!(error.contains(&root.display().to_string()), "{error}");
+    }
+
+    /// Catches a look that sends a command again while the first is still under way, and a pending
+    /// watch that nobody can ask about.
+    #[test]
+    fn a_held_watch_is_pending_and_is_asked_for_once() {
+        let places = places();
+        let source = places.outside.join("app.env");
+        std::fs::write(&source, "x").unwrap();
+        let mut watcher = watching_sources(&places.root, &[]);
+
+        let gate = Gate::held_at(&places.outside);
+        assert!(watcher
+            .set_sources(std::slice::from_ref(&source))
+            .is_empty());
+        let ticket = watcher.ticket().expect("the watch is not live yet");
+        gate.wait_for_held_call();
+
+        for _ in 0..3 {
+            assert!(look_again(&mut watcher).is_none());
+        }
+        assert!(!watcher.is_done(ticket));
+        assert!(watcher.source_dirs.is_empty());
+
+        let pending = watcher.pending(Instant::now() + Duration::from_secs(60));
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        assert_eq!(pending[0].dir, places.outside);
+        assert!(!pending[0].is_ending);
+        assert!(pending[0].age >= Duration::from_secs(60));
+
+        std::fs::write(&source, "saved").unwrap();
+        gate.release();
+        named_sources(&mut watcher, &[&source], "the save during the wait");
+        assert!(watcher.is_done(ticket));
+        assert!(watcher.pending(Instant::now()).is_empty());
+        assert_eq!(gate.calls(), [Call::Watch(places.outside.clone())]);
+    }
+
+    /// Catches an unchanged source that is reported once its watch is live, which would evaluate the
+    /// environment a second time after every reload.
+    #[test]
+    fn a_source_that_did_not_change_during_the_wait_is_not_reported() {
+        let places = places();
+        let source = places.outside.join("app.env");
+        std::fs::write(&source, "x").unwrap();
+        let mut watcher = watching_sources(&places.root, &[]);
+
+        watcher.set_sources(&[source]);
+        watcher.settle();
+
+        assert!(watcher.batch.is_empty());
+    }
+
+    /// Catches an answer that comes too late and brings back a watch that is no longer wanted.
+    #[test]
+    fn a_watch_that_is_out_of_date_when_it_lands_is_undone() {
+        let places = places();
+        let source = places.outside.join("app.env");
+        let mut watcher = watching_sources(&places.root, &[]);
+
+        let gate = Gate::held_at(&places.outside);
+        watcher.set_sources(&[source]);
+        gate.wait_for_held_call();
+        watcher.set_sources(&[]);
+        assert!(watcher.pending(Instant::now())[0].is_ending);
+
+        gate.release();
+        watcher.settle();
+        assert!(watcher.source_dirs.is_empty());
+        assert_eq!(
+            gate.calls(),
+            [
+                Call::Watch(places.outside.clone()),
+                Call::Unwatch(places.outside.clone())
+            ]
+        );
+    }
+
+    /// Catches a watch that fails and is forgotten. The directory goes away between the look at it
+    /// and the call.
+    #[test]
+    fn a_watch_that_fails_is_logged_once_and_made_when_it_can_be() {
+        let places = places();
+        let dir = places.outside.join("late");
+        let source = make_source(&dir);
+        let mut watcher = watching_sources(&places.root, &[]);
+        let logged = Logged::capture();
+
+        let gate = Gate::held_at(&dir);
+        watcher.set_sources(std::slice::from_ref(&source));
+        gate.wait_for_held_call();
+        std::fs::remove_dir_all(&dir).unwrap();
+        gate.release();
+        watcher.settle();
+        for _ in 0..3 {
+            look_again(&mut watcher);
+        }
+
+        assert_eq!(watcher.outage(), None);
+        assert!(watcher.source_dirs.is_empty());
+        assert_eq!(
+            logged.count("cannot watch the directory of a source yet"),
+            1
+        );
+        assert!(logged.count(&dir.display().to_string()) > 0);
+
+        make_source(&dir);
+        poll_until(&mut watcher, "watched", |w| w.source_dirs.contains(&dir));
+    }
+
+    /// Catches a warning that repeats on every poll, and a wait whose end is not told.
+    #[test]
+    fn a_slow_watch_is_logged_once_and_so_is_its_end() {
+        let places = places();
+        let mut watcher = watching_sources(&places.root, &[]);
+        let logged = Logged::capture();
+        let slow = "the system is slow to set up a file watch";
+        let finished = "the system has finished setting up the file watches";
+
+        let gate = Gate::held_at(&places.outside);
+        watcher.set_sources(&[places.outside.join("app.env")]);
+        gate.wait_for_held_call();
+        watcher.poll_at(Instant::now() + SLOW_AFTER - Duration::from_secs(1));
+        assert_eq!(logged.count(slow), 0);
+
+        for _ in 0..3 {
+            watcher.poll_at(Instant::now() + SLOW_AFTER);
+        }
+        assert_eq!(logged.count(slow), 1);
+        assert_eq!(logged.count(&places.outside.display().to_string()), 1);
+        assert_eq!(logged.count(finished), 0);
+
+        gate.release();
+        watcher.settle();
+        assert_eq!(logged.count(finished), 1);
+    }
+
+    /// Catches an event stream that is gone while the watcher says nothing and never tries again,
+    /// and a retry that does not slow down.
+    #[test]
+    fn a_lost_stream_is_known_and_set_up_again_with_a_growing_pause() {
+        let places = places();
+        let source = places.outside.join("app.env");
+        std::fs::write(&source, "x").unwrap();
+        let mut watcher = watching_sources(&places.root, &[]);
+        let logged = Logged::capture();
+
+        let gate = Gate::at(&places.outside);
+        gate.fail_next(3);
+        watcher.set_sources(std::slice::from_ref(&source));
+        watcher.settle();
+        assert_eq!(watcher.outage(), Some("Failed to start watching."));
+        assert!(watcher.source_dirs.is_empty());
+
+        // The looks at the directory leave it to the retry.
+        look_again(&mut watcher);
+        assert_eq!(gate.calls().len(), 1);
+
+        let lost = Instant::now();
+        for (pause, calls) in [(RETRY_FIRST, 2), (RETRY_FIRST * 2, 3)] {
+            let retry_at = watcher.outage.as_ref().unwrap().retry_at;
+            assert!(retry_at >= lost + pause - Duration::from_secs(1));
+            assert_eq!(watcher.outage.as_ref().unwrap().pause, pause);
+
+            watcher.poll_at(retry_at - Duration::from_millis(1));
+            assert_eq!(watcher.ticket(), None);
+            watcher.poll_at(retry_at);
+            watcher.settle();
+            assert_eq!(gate.calls().len(), calls);
+            assert!(watcher.outage().is_some());
+        }
+
+        std::fs::write(&source, "saved during the outage").unwrap();
+        watcher.poll_at(watcher.outage.as_ref().unwrap().retry_at);
+        watcher.settle();
+        assert_eq!(watcher.outage(), None);
+        assert_eq!(watcher.source_dirs, HashSet::from([places.outside.clone()]));
+        named_sources(&mut watcher, &[&source], "the save during the outage");
+
+        assert_eq!(logged.count("the system stopped watching files"), 1);
+        assert_eq!(logged.count("could not be set up again"), 2);
+        assert_eq!(logged.count("the system watches files again"), 1);
+    }
+
+    /// Catches a watcher that waits for answers from a thread that died.
+    #[test]
+    fn a_backend_whose_thread_ended_is_replaced() {
+        let places = places();
+        let source = places.outside.join("app.env");
+        let mut watcher = watching_sources(&places.root, &[]);
+
+        watcher.backend.done = mpsc::channel().1;
+        watcher.set_sources(std::slice::from_ref(&source));
+        assert!(watcher.ticket().is_some());
+        watcher.poll();
+        assert!(watcher.outage().is_some());
+        assert_eq!(watcher.ticket(), None);
+        watcher.take_changes();
+
+        watcher.poll_at(Instant::now() + RETRY_FIRST);
+        watcher.settle();
+        assert_eq!(watcher.outage(), None);
+        assert!(watcher.take_changes().lost_events.is_some());
+
+        let texts = PatternSet::new(&["*.txt".to_string()], &[], &places.root).unwrap();
+        for file in [&source, &places.root.join("inside.txt")] {
+            std::fs::write(file, "x").unwrap();
+            wait_for(&mut watcher, &texts, |events| {
+                events.iter().any(|e| e.path == *file)
+            });
         }
     }
 }

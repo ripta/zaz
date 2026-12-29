@@ -339,6 +339,7 @@ mod tests {
         assert!(watcher
             .set_sources(&[root.join(".env"), outside.join("out.env")])
             .is_empty());
+        watcher.settle();
         settle(&mut watcher);
 
         let expected: BTreeSet<PathBuf> =
@@ -531,6 +532,7 @@ mod tests {
         assert!(watcher
             .set_sources(&[root.join("one.env"), outside.path().join("two.env")])
             .is_empty());
+        watcher.settle();
 
         assert_eq!(count(&watcher).unwrap(), 1);
     }
@@ -559,6 +561,7 @@ mod tests {
                 outside.join("absent.env"),
             ])
             .is_empty());
+        watcher.settle();
         assert_eq!(count(&watcher).unwrap(), 1);
 
         fs::remove_file(outside.join("moving.env")).unwrap();

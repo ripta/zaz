@@ -8,14 +8,17 @@
 mod support;
 
 use serde_json::Value;
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 use support::{run_zaz, stderr_string, stdout_string, wait_for_socket_gone, zaz_command};
 use tempfile::TempDir;
+use zaz_watch::testing::GATE_PIPE_VAR;
 
 const CONFIG: &str = r#"
 [[group]]
@@ -719,4 +722,81 @@ fn start_keeps_its_output_log_out_of_the_working_directory() {
         .path()
         .join(".local/state/zaz/daemon-output.log")
         .exists());
+}
+
+impl Project {
+    /// `zaz` whose daemon holds its first file watch call until [`Project::held_watch`] is dropped.
+    fn spawn_with_held_watch(&self, subcommand: &[&str]) -> Child {
+        let pipe = self.path().join("gate");
+        let status = Command::new("mkfifo").arg(&pipe).status().unwrap();
+        assert!(status.success(), "mkfifo is required for these tests");
+
+        self.zaz(subcommand)
+            .env(GATE_PIPE_VAR, pipe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn zaz")
+    }
+
+    /// Wait until the daemon is inside the file watch call. Dropping the file lets it go on.
+    fn held_watch(&self) -> File {
+        let pipe = self.path().join("gate");
+        let (tx, rx) = mpsc::channel();
+
+        // Opening a pipe for writing returns once somebody reads from it.
+        thread::spawn(move || tx.send(OpenOptions::new().write(true).open(pipe)));
+
+        rx.recv_timeout(Duration::from_secs(20))
+            .expect("the daemon never set up its file watch")
+            .unwrap()
+    }
+}
+
+/// Catches a daemon that answers nothing while the system sets up its file watch. `zaz start` then
+/// takes it for hung after ten seconds and kills it.
+#[test]
+fn start_waits_for_a_slow_file_watch_and_the_daemon_answers_meanwhile() {
+    let project = Project::new(PLAIN_CONFIG);
+    let mut start = project.spawn_with_held_watch(&["start"]);
+    let held = project.held_watch();
+
+    // The line is only printed after a reply that says `Starting`.
+    let mut stderr = BufReader::new(start.stderr.take().unwrap());
+    let mut line = String::new();
+    stderr.read_line(&mut line).unwrap();
+    assert!(
+        line.contains("waiting for the daemon to finish loading"),
+        "{line}"
+    );
+    let status = project.status();
+    assert!(status.contains("Daemon Status: Starting"), "{status}");
+    assert!(!status.contains("Load error"), "{status}");
+
+    drop(held);
+    let output = wait_exit(start, Duration::from_secs(15));
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(project.status().contains("Daemon Status: Running"));
+}
+
+/// Catches a shutdown that is acted on only once the system has set up the file watch.
+#[test]
+fn a_signal_and_a_stop_end_a_daemon_whose_file_watch_is_not_set_up_yet() {
+    for by_signal in [true, false] {
+        let project = Project::new(PLAIN_CONFIG);
+        let daemon = project.spawn_with_held_watch(&["daemon", "--quiet"]);
+        let held = project.held_watch();
+
+        if by_signal {
+            signal(&daemon, "TERM");
+        } else {
+            let stop = project.run(&["stop", "--wait-timeout", "5"]);
+            assert_eq!(stop.status.code(), Some(0), "{}", stderr_string(&stop));
+        }
+
+        let output = wait_exit(daemon, Duration::from_secs(5));
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        drop(held);
+    }
 }

@@ -1236,7 +1236,9 @@ env_watch = [".envrc", "flake.nix", "flake.lock"]
 ```
 
 A watched file and its directory may be missing at load. zaz finds the file when it appears. It also finds a directory
-that was deleted, moved, or replaced, within about a second.
+that was deleted, moved, or replaced, within about a second. The system can take longer to set up the watch of such a
+directory. [`zaz status`](cli.md#zaz-status) says so then, and a save made meanwhile is noticed once the watch is set
+up.
 
 With `env_watch` unset, a command re-runs only on `zaz reload`. `env_watch` takes literal files and no globs, so a
 directory that the command writes, such as nix-direnv's `.direnv/`, is never watched by accident. Listing it at a level
@@ -1325,8 +1327,8 @@ Codes appear in `zaz check --json`, in a `load_error`, and in reload results.
 | `config_not_found` | The config file does not exist. |
 
 While the daemon is `Starting`, a restart request answers `daemon_starting`. After a failed first load it answers
-`first_load_failed`. While a reload waits for the services it stops, it answers `daemon_busy`. A pending start does
-not make the daemon busy.
+`first_load_failed`. While a reload waits for the services it stops, or for the file watches it needs, it answers
+`daemon_busy`. A pending start does not make the daemon busy.
 
 ## Enums
 

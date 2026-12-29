@@ -29,7 +29,7 @@ written to stderr or to `--log-file`. Never redirect stdout when invoking
 
 | Tool | Args | Purpose |
 |------|------|---------|
-| `zaz_status` | (none) | Daemon state, all groups and processes (pid, exit code, duration), with when each last started and finished. A process owed a restart has `restart_owed`. See [Freshness](#freshness). `watched_files` is the count of [watched files](#watched-files). |
+| `zaz_status` | (none) | Daemon state, all groups and processes (pid, exit code, duration), with when each last started and finished. A process owed a restart has `restart_owed`. See [Freshness](#freshness). `pending_watches` and `watch_error` say when a save may be noticed late, or not at all. `watched_files` is the count of [watched files](#watched-files). |
 | `zaz_list_groups` | (none) | Slim group listing: name, status, task and service counts. |
 | `zaz_logs` | `name?`, `offset?`, `limit?`, `search?` | Paginated log lines for one process, or `*` for all. Includes silenced lines, marked by `silenced`. |
 | `zaz_records` | `kind`, `group`, `name?`, `project?`, `limit?`, `before?`, `outcomes?` | Stored records of a task, service, or group, newest first, with p50, p95, and max durations of a task or group. See [Run records](#run-records). |
