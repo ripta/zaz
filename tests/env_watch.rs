@@ -13,7 +13,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
-use support::{run_zaz, stdout_string, StartedDaemon};
+use support::{run_zaz, stdout_string, volume_ignores_case, StartedDaemon};
 use tempfile::TempDir;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -455,6 +455,88 @@ fn a_symlinked_source_is_followed_when_created_edited_through_the_link_and_delet
     let lines = project.wait_for_lines("a.log", 5);
 
     assert_eq!(lines, ["V=none", "V=one", "V=two", "V=three", "V=none"]);
+}
+
+/// The lines of the daemon's log that warn of a source spelled differently from its file.
+fn spelling_warnings(project: &Project) -> Vec<String> {
+    let mut lines = project.lines("zaz.daemon-output.log");
+    lines.retain(|line| line.contains("another letter case"));
+
+    lines
+}
+
+#[test]
+fn a_source_named_in_another_case_is_watched_and_warned_about_once() {
+    let mut project = Project::new();
+    if !volume_ignores_case(&project.dir) {
+        return;
+    }
+
+    project.write("app.env", "V=1\n");
+    project.start(&format!(
+        "{FAST}\n[[group]]\nname = \"a\"\nenv_file = \"APP.env\"\n{}",
+        task("a.log")
+    ));
+    project.wait_for_lines("a.log", 1);
+
+    project.write("app.env", "V=2\n");
+    project.wait_for_lines("a.log", 2);
+    project.wait_until("the warning at load", |p| !spelling_warnings(p).is_empty());
+    project.write("app.env", "V=3\n");
+    let lines = project.wait_for_lines("a.log", 3);
+    assert_eq!(lines, ["V=1", "V=2", "V=3"]);
+
+    let warnings = spelling_warnings(&project);
+    assert_eq!(warnings.len(), 1, "{warnings:#?}");
+    let warning = &warnings[0];
+    for part in [
+        "WARN",
+        "group 'a' env_file",
+        project.dir.join("APP.env").to_str().unwrap(),
+        project.dir.join("app.env").to_str().unwrap(),
+        "Linux",
+    ] {
+        assert!(warning.contains(part), "no {part:?} in {warning}");
+    }
+}
+
+#[test]
+fn a_source_that_appears_in_another_case_is_warned_about_then() {
+    let mut project = Project::new();
+    if !volume_ignores_case(&project.dir) {
+        return;
+    }
+
+    let stub = project.stub(
+        "envcmd",
+        "printf '{\"V\":\"%s\"}' \"$(cat later 2>/dev/null || echo none)\"",
+    );
+    project.start(&format!(
+        "{FAST}\n[[group]]\nname = \"a\"\nenv_command = '{stub}'\nenv_watch = [\"LATER\"]\n{}",
+        task("a.log")
+    ));
+    project.wait_for_lines("a.log", 1);
+    assert_eq!(spelling_warnings(&project), Vec::<String>::new());
+
+    project.write("later", "one\n");
+    project.wait_for_lines("a.log", 2);
+    project.wait_until("the warning", |p| !spelling_warnings(p).is_empty());
+
+    project.write("later", "two\n");
+    project.wait_for_lines("a.log", 3);
+    std::fs::remove_file(project.dir.join("later")).unwrap();
+    project.wait_for_lines("a.log", 4);
+    project.write("later", "three\n");
+    let lines = project.wait_for_lines("a.log", 5);
+    assert_eq!(lines, ["V=none", "V=one", "V=two", "V=none", "V=three"]);
+
+    let warnings = spelling_warnings(&project);
+    assert_eq!(warnings.len(), 1, "{warnings:#?}");
+    assert!(
+        warnings[0].contains("group 'a' env_watch"),
+        "{}",
+        warnings[0]
+    );
 }
 
 #[test]

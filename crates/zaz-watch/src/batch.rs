@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 /// A batch of file events accumulated during the debounce period.
 #[derive(Debug, Clone, Default)]
 pub struct EventBatch {
-    events: HashMap<PathBuf, FileEvent>,
+    /// One event for each path and source. Two sources can name one file.
+    events: HashMap<(PathBuf, Option<PathBuf>), FileEvent>,
     first_event: Option<Instant>,
 }
 
@@ -23,8 +24,9 @@ impl EventBatch {
         if self.first_event.is_none() {
             self.first_event = Some(Instant::now());
         }
-        // Later events for the same path override earlier ones
-        self.events.insert(event.path.clone(), event);
+        // Later events for the same path and source override earlier ones
+        let key = (event.path.clone(), event.source.clone());
+        self.events.insert(key, event);
     }
 
     /// Check if the batch is ready to be flushed (debounce period elapsed).

@@ -2291,6 +2291,9 @@ struct ConfigCheck {
 struct LoadedCheck {
     env_files: EnvFileCheck,
 
+    /// The sources whose files the file system names differently.
+    misspelled: Vec<zaz_daemon::MisspelledSource>,
+
     /// The `env_command`s the config declares, which check never runs.
     not_run: Vec<zaz_config::EnvCommandSource>,
 }
@@ -2300,6 +2303,10 @@ impl ConfigCheck {
         let path = zaz_config::absolute_config_path(config_path)?;
         let loaded = zaz_config::load(&path).map(|config| LoadedCheck {
             env_files: check_env_files(&config, &path),
+            misspelled: zaz_daemon::misspelled_sources(
+                &config,
+                path.parent().unwrap_or(Path::new(".")),
+            ),
             not_run: zaz_config::env_command_sources(
                 &config,
                 path.parent().unwrap_or(Path::new(".")),
@@ -2333,7 +2340,11 @@ impl ConfigCheck {
         let err = Condition::cached(color_for(std::io::stderr()));
 
         match &self.loaded {
-            Ok(LoadedCheck { env_files, not_run }) => {
+            Ok(LoadedCheck {
+                env_files,
+                misspelled,
+                not_run,
+            }) => {
                 if valid {
                     outln!(
                         "{}: {}",
@@ -2368,6 +2379,10 @@ impl ConfigCheck {
                         plural.red().bold().whenever(err),
                         config_path.display().bold().whenever(err)
                     );
+                }
+
+                for source in misspelled {
+                    errln!("note: {source}");
                 }
 
                 if !env_files.missing.is_empty() {
@@ -2465,6 +2480,18 @@ impl ConfigCheck {
             /// Sources check did not evaluate. They are never errors.
             #[serde(skip_serializing_if = "Option::is_none")]
             not_evaluated: Option<NotEvaluated>,
+            /// Sources that are found here and not on a file system that tells their two
+            /// spellings apart. They are never errors.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            misspelled: Option<Vec<Misspelled>>,
+        }
+
+        #[derive(Serialize)]
+        struct Misspelled {
+            field: String,
+            path: String,
+            file: String,
+            reason: String,
         }
 
         #[derive(Serialize)]
@@ -2524,7 +2551,11 @@ impl ConfigCheck {
 
         let path = self.path.display().to_string();
         let result = match &self.loaded {
-            Ok(LoadedCheck { env_files, not_run }) => CheckResult {
+            Ok(LoadedCheck {
+                env_files,
+                misspelled,
+                not_run,
+            }) => CheckResult {
                 valid: self.is_valid(),
                 path,
                 errors: env_files
@@ -2564,12 +2595,31 @@ impl ConfigCheck {
                         })
                         .collect(),
                 }),
+                misspelled: Some(
+                    misspelled
+                        .iter()
+                        .map(|source| {
+                            let (form, elsewhere) = source.difference();
+
+                            Misspelled {
+                                field: source.field.clone(),
+                                path: source.path.display().to_string(),
+                                file: source.file.display().to_string(),
+                                reason: format!(
+                                    "spelled in {form} than the file, so it is not found on \
+                                     {elsewhere}"
+                                ),
+                            }
+                        })
+                        .collect(),
+                ),
             },
             Err(ConfigError::Validation(validation_errors)) => CheckResult {
                 valid: false,
                 path,
                 errors: validation_errors_to_check_errors(validation_errors),
                 not_evaluated: None,
+                misspelled: None,
             },
             Err(e) => CheckResult {
                 valid: false,
@@ -2582,6 +2632,7 @@ impl ConfigCheck {
                     code: e.code().to_string(),
                 }],
                 not_evaluated: None,
+                misspelled: None,
             },
         };
 

@@ -1,7 +1,9 @@
 //! File system watcher implementation.
 
+use crate::detached::DetachedDrop;
 use crate::paths::{normalize, normalize_cached};
 use crate::rule::{Root, Rule};
+use crate::spelling;
 use crate::{EventBatch, PatternSet, WalkPlan, WatchError};
 use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher};
@@ -62,6 +64,8 @@ pub struct FileEvent {
     ///
     /// An event on a source symlink and an event on the file the link points at both name the
     /// link. It is `None` for an event that only the group patterns matched.
+    ///
+    /// A path that two sources name has one event for each of them.
     pub source: Option<PathBuf>,
 }
 
@@ -80,8 +84,8 @@ pub(crate) struct Source {
     /// The source path in normal form. The last component is never resolved.
     pub(crate) key: PathBuf,
 
-    /// The resolved target while the source is a symlink, or its real path while its directory has
-    /// become one.
+    /// While the source is a symlink, the file it leads to, which may not exist yet. While its
+    /// directory has become one, its real path.
     ///
     /// notify reports an edit made through a link under the target's own entry, so the target
     /// is a second key for the same source.
@@ -113,7 +117,7 @@ pub struct SourceIssue {
 
 /// File system watcher that monitors for changes.
 pub struct Watcher {
-    watcher: RecommendedWatcher,
+    watcher: DetachedDrop<RecommendedWatcher>,
     receiver: mpsc::Receiver<(Instant, Result<notify::Event, notify::Error>)>,
     sender: broadcast::Sender<Vec<FileEvent>>,
     config: WatcherConfig,
@@ -144,12 +148,26 @@ pub struct Watcher {
     /// Registered sources, by their link key.
     sources: HashMap<PathBuf, Source>,
 
-    /// The link key of the source each resolved target belongs to.
-    by_target: HashMap<PathBuf, PathBuf>,
+    /// Every key, under its folded form, so that an event finds the keys it could name.
+    by_fold: HashMap<OsString, Vec<SourceName>>,
 
-    /// The last component of every key. An event whose file name is not here names no source, so
-    /// it never needs its path normalized to find out.
+    /// The last component of every key, folded. An event whose file name is not here names no
+    /// source, so it never needs its path normalized to find out.
     names: HashSet<OsString>,
+
+    /// The name each key's file was last seen under, where that is not the key itself. A deleted
+    /// file has no inode left to compare, so its event is matched against this.
+    seen_as: HashMap<PathBuf, PathBuf>,
+
+    /// The sources whose file may have appeared since [`Watcher::take_appeared`] was last called.
+    appeared: HashSet<PathBuf>,
+}
+
+/// One key of a source: the source path itself, or its second key.
+#[derive(Debug, Clone)]
+struct SourceName {
+    path: PathBuf,
+    source: PathBuf,
 }
 
 impl Watcher {
@@ -172,7 +190,7 @@ impl Watcher {
         let (broadcast_tx, _) = broadcast::channel(16);
 
         Ok(Self {
-            watcher,
+            watcher: DetachedDrop::new(watcher),
             receiver: rx,
             sender: broadcast_tx,
             config,
@@ -185,8 +203,10 @@ impl Watcher {
             unwatched_dirs: HashSet::new(),
             dirs_checked_at: Instant::now(),
             sources: HashMap::new(),
-            by_target: HashMap::new(),
+            by_fold: HashMap::new(),
             names: HashSet::new(),
+            seen_as: HashMap::new(),
+            appeared: HashSet::new(),
         })
     }
 
@@ -271,20 +291,45 @@ impl Watcher {
     }
 
     fn reindex(&mut self) {
-        self.by_target.clear();
+        self.by_fold.clear();
         self.names.clear();
+        let mut keys = HashSet::new();
 
         for source in self.sources.values() {
             for key in std::iter::once(&source.key).chain(source.target.as_ref()) {
                 if let Some(name) = key.file_name() {
-                    self.names.insert(name.to_os_string());
+                    self.names.insert(spelling::fold(name));
                 }
-            }
 
-            if let Some(target) = &source.target {
-                self.by_target.insert(target.clone(), source.key.clone());
+                let named = self
+                    .by_fold
+                    .entry(spelling::fold(key.as_os_str()))
+                    .or_default();
+                named.push(SourceName {
+                    path: key.clone(),
+                    source: source.key.clone(),
+                });
+
+                keys.insert(key.clone());
             }
         }
+
+        self.seen_as.retain(|key, _| keys.contains(key));
+
+        // A missing file keeps the name it had, since the event of its delete may be unread.
+        for key in keys {
+            if let Some(actual) = spelling::on_disk(&key) {
+                self.seen_as.insert(key, actual);
+            } else if key.exists() {
+                self.seen_as.remove(&key);
+            }
+        }
+    }
+
+    /// The sources whose file may have appeared since the last call, as
+    /// [`Watcher::set_sources`] normalized them.
+    pub fn take_appeared(&mut self) -> HashSet<PathBuf> {
+        std::mem::take(&mut self.appeared)
     }
 
     /// The directories outside the watched trees that the registered sources need watched.
@@ -419,6 +464,10 @@ impl Watcher {
                 continue;
             };
 
+            if kind == FileEventKind::Created {
+                self.appeared.insert(source.key.clone());
+            }
+
             self.batch.add(FileEvent {
                 path: source.key.clone(),
                 kind,
@@ -431,12 +480,44 @@ impl Watcher {
         self.changes.changed = self.changes.changed.max(Some(at));
     }
 
-    /// The link key of the registered source that `path`, in normal form, names by either key.
-    fn source_for(&self, path: &Path) -> Option<&PathBuf> {
-        self.sources
-            .get_key_value(path)
-            .map(|(key, _)| key)
-            .or_else(|| self.by_target.get(path))
+    /// The sources that `path`, in normal form, names by either key.
+    ///
+    /// A key that is not `path` itself names it when the file system says both are one file, or
+    /// when its file was last seen under `path`.
+    fn sources_for(&mut self, path: &Path) -> Vec<PathBuf> {
+        let Some(named) = self.by_fold.get(&spelling::fold(path.as_os_str())) else {
+            return Vec::new();
+        };
+
+        let mut file = None;
+        let mut sources: Vec<PathBuf> = Vec::new();
+
+        for name in named {
+            let is_named = if name.path == path {
+                self.seen_as.remove(&name.path);
+                true
+            } else if self
+                .seen_as
+                .get(&name.path)
+                .is_some_and(|seen| seen == path)
+            {
+                true
+            } else {
+                let file = *file.get_or_insert_with(|| spelling::entry_id(path));
+                let is_one = file.is_some() && spelling::entry_id(&name.path) == file;
+                if is_one {
+                    self.seen_as.insert(name.path.clone(), path.to_path_buf());
+                }
+
+                is_one
+            };
+
+            if is_named && !sources.contains(&name.source) {
+                sources.push(name.source.clone());
+            }
+        }
+
+        sources
     }
 
     /// Subscribe to file events.
@@ -509,7 +590,7 @@ impl Watcher {
                 let by_pattern = self.rule.matches(&path);
                 let could_be_source = path
                     .file_name()
-                    .is_some_and(|name| self.names.contains(name));
+                    .is_some_and(|name| self.names.contains(&spelling::fold(name)));
 
                 // Normalizing costs syscalls, so a path that no source and no pattern can match
                 // is dropped before it.
@@ -518,24 +599,45 @@ impl Watcher {
                 }
 
                 let normal = normalize_cached(&path, &mut parents);
-                let source = if could_be_source {
-                    self.source_for(&normal).cloned()
+                let sources = if could_be_source {
+                    self.sources_for(&normal)
                 } else {
-                    None
+                    Vec::new()
                 };
 
-                if source.as_ref() == Some(&normal) {
+                // An event on a source's own path, under any spelling, can move its second key.
+                if sources.iter().any(|source| {
+                    spelling::fold(source.as_os_str()) == spelling::fold(normal.as_os_str())
+                }) {
                     resync = true;
                 }
 
-                if is_structural && source.is_some() {
+                // A target can itself be made as a link, which moves the second key one further.
+                if is_structural && !sources.is_empty() {
+                    resync = true;
+                    self.appeared.extend(sources.iter().cloned());
                     self.note_change(at);
                 }
 
                 let by_pattern = by_pattern && self.rule.admits(&normal);
 
-                if source.is_some() || by_pattern {
-                    self.batch.add(FileEvent { path, kind, source });
+                if sources.is_empty() {
+                    if by_pattern {
+                        self.batch.add(FileEvent {
+                            path,
+                            kind,
+                            source: None,
+                        });
+                    }
+                    continue;
+                }
+
+                for source in sources {
+                    self.batch.add(FileEvent {
+                        path: path.clone(),
+                        kind,
+                        source: Some(source),
+                    });
                 }
             }
         }
@@ -584,7 +686,7 @@ impl Watcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::PatternSet;
+    use crate::{volume, PatternSet};
     use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
 
@@ -743,12 +845,18 @@ mod tests {
     /// the file that `replace` left and a later save of it fire.
     fn assert_fires_after(source: &Path, replace: impl FnOnce()) {
         let tree = tempfile::tempdir().unwrap();
+
+        assert_fires_in(tree.path(), source, |_| replace());
+    }
+
+    /// [`assert_fires_after`] with `tree` as the watched tree.
+    fn assert_fires_in(tree: &Path, source: &Path, replace: impl FnOnce(&mut Watcher)) {
         let mut watcher = watcher();
-        watcher.watch(tree.path()).unwrap();
+        watcher.watch(tree).unwrap();
         watcher.set_sources(&[source.to_path_buf()]);
         drain(&mut watcher, &all_files());
 
-        replace();
+        replace(&mut watcher);
         wait_for(&mut watcher, &all_files(), |events| {
             events
                 .iter()
@@ -857,6 +965,100 @@ mod tests {
 
             wait_for_source(&mut watcher, &source, FileEventKind::Deleted);
         }
+    }
+
+    /// Make `app.env` in a new temp dir a link to `target`. Returns the temp dir and the link.
+    fn link_in_its_own_dir(target: &Path) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().canonicalize().unwrap().join("app.env");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+
+        (dir, link)
+    }
+
+    /// Catches a dangling link whose target is never registered.
+    #[test]
+    fn a_link_source_fires_once_its_missing_target_is_made() {
+        let outside = tempfile::tempdir().unwrap();
+        let dir = outside.path().canonicalize().unwrap();
+        let (_links, link) = link_in_its_own_dir(&dir.join("app.env"));
+
+        assert_fires_after(&link, || {
+            make_source(&dir);
+        });
+    }
+
+    /// Catches a missing target whose directory is never looked for.
+    #[test]
+    fn a_link_source_fires_once_the_missing_directory_of_its_target_appears() {
+        let outside = tempfile::tempdir().unwrap();
+        let dir = outside.path().canonicalize().unwrap().join("up/dir");
+        let (_links, link) = link_in_its_own_dir(&dir.join("app.env"));
+
+        assert_fires_after(&link, || {
+            make_source(&dir);
+        });
+    }
+
+    /// Catches a missing target under a watched tree, which needs its key and no watch of its own.
+    #[test]
+    fn a_link_source_fires_once_its_missing_target_is_made_in_the_watched_tree() {
+        let tree = tempfile::tempdir().unwrap();
+        let dir = tree.path().canonicalize().unwrap();
+        let (_links, link) = link_in_its_own_dir(&dir.join("app.env"));
+
+        assert_fires_in(&dir, &link, |_| {
+            make_source(&dir);
+        });
+    }
+
+    /// Catches a target that is dropped while its directory is gone.
+    #[test]
+    fn a_link_source_fires_after_the_directory_of_its_target_is_deleted_and_made_again() {
+        let tree = tempfile::tempdir().unwrap();
+        let (_outside, dir, target) = source_in_its_own_dir();
+        let (_links, link) = link_in_its_own_dir(&target);
+
+        assert_fires_in(tree.path(), &link, |watcher| {
+            // The watcher has to look while the directory is gone.
+            std::fs::remove_dir_all(&dir).unwrap();
+            drain(watcher, &all_files());
+            watcher.dirs_checked_at = Instant::now() - DIR_CHECK_CADENCE;
+            watcher.poll();
+
+            make_source(&dir);
+        });
+    }
+
+    /// Catches a target that appears as a link and is not followed one link further.
+    #[test]
+    fn a_link_source_follows_a_target_that_is_made_as_a_link() {
+        let outside = tempfile::tempdir().unwrap();
+        let base = outside.path().canonicalize().unwrap();
+        let target = base.join("first/app.env");
+        std::fs::create_dir(base.join("first")).unwrap();
+        let (_links, link) = link_in_its_own_dir(&target);
+
+        assert_fires_after(&link, || {
+            let real = make_source(&base.join("second"));
+            std::os::unix::fs::symlink(real, &target).unwrap();
+        });
+    }
+
+    /// Catches a target that leaves with its directory while nothing says so.
+    #[test]
+    fn a_link_source_is_deleted_when_the_directory_of_its_target_is_moved_away() {
+        let tree = tempfile::tempdir().unwrap();
+        let (_outside, dir, target) = source_in_its_own_dir();
+        let (_links, link) = link_in_its_own_dir(&target);
+        let mut watcher = watcher();
+        watcher.watch(tree.path()).unwrap();
+        assert!(watcher.set_sources(std::slice::from_ref(&link)).is_empty());
+        drain(&mut watcher, &all_files());
+
+        std::fs::rename(&dir, dir.with_file_name("old")).unwrap();
+
+        wait_for_source(&mut watcher, &link, FileEventKind::Deleted);
     }
 
     /// Catches a check that reports a source again on every pass.
@@ -1118,5 +1320,237 @@ mod tests {
 
         watcher.set_sources(&[]);
         assert!(watcher.take_changes().changed.is_some());
+    }
+
+    /// The sources that events name until each of `expected` has been named and the watcher stays
+    /// quiet. It fails when one of them never is.
+    fn named_sources(watcher: &mut Watcher, expected: &[&PathBuf], what: &str) -> HashSet<PathBuf> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut named = HashSet::new();
+        let mut quiet_since = Instant::now();
+
+        while Instant::now() < deadline {
+            if let Some(events) = watcher.poll() {
+                named.extend(events.into_iter().filter_map(|event| event.source));
+                quiet_since = Instant::now();
+            }
+
+            let all = expected.iter().all(|source| named.contains(*source));
+            if all && quiet_since.elapsed() > Duration::from_millis(500) {
+                return named;
+            }
+
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        panic!("{what}: expected {expected:?}, got {named:?}");
+    }
+
+    /// A watched tree and a directory outside it, both in real form.
+    struct Places {
+        _dirs: [tempfile::TempDir; 2],
+        root: PathBuf,
+        outside: PathBuf,
+    }
+
+    fn places() -> Places {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let [root, outside] = [&dirs[0], &dirs[1]].map(|dir| dir.path().canonicalize().unwrap());
+
+        Places {
+            _dirs: dirs,
+            root,
+            outside,
+        }
+    }
+
+    fn watching_sources(root: &Path, sources: &[PathBuf]) -> Watcher {
+        let mut watcher = watcher();
+        watcher.watch(root).unwrap();
+        assert!(watcher.set_sources(sources).is_empty());
+        drain(&mut watcher, &nothing());
+
+        watcher
+    }
+
+    fn nothing() -> PatternSet {
+        PatternSet::new(&[], &[], Path::new("/")).unwrap()
+    }
+
+    /// Save, rename away and back, delete, and recreate `file`, and expect `source` each time.
+    fn assert_every_change_names(watcher: &mut Watcher, file: &Path, source: &PathBuf) {
+        let aside = file.with_file_name("aside");
+        let steps: [(&str, &dyn Fn()); 5] = [
+            ("save", &|| std::fs::write(file, "saved").unwrap()),
+            ("rename away", &|| std::fs::rename(file, &aside).unwrap()),
+            ("rename back", &|| std::fs::rename(&aside, file).unwrap()),
+            ("delete", &|| std::fs::remove_file(file).unwrap()),
+            ("recreate", &|| std::fs::write(file, "again").unwrap()),
+        ];
+
+        for (what, change) in steps {
+            change();
+            named_sources(watcher, &[source], &format!("{what} of {file:?}"));
+            drain(watcher, &nothing());
+        }
+    }
+
+    /// Catches a source whose file is matched by name alone, so that a volume that ignores case
+    /// loads it and no change of it is seen. A delete has no file left to ask about.
+    #[test]
+    fn a_source_in_another_case_sees_every_change_of_its_file() {
+        let places = places();
+        if !volume::ignores_case(&places.root) {
+            return;
+        }
+
+        for dir in [&places.root, &places.outside] {
+            let file = dir.join("app.env");
+            std::fs::write(&file, "x").unwrap();
+            let source = dir.join("APP.env");
+            let mut watcher = watching_sources(&places.root, std::slice::from_ref(&source));
+
+            assert_every_change_names(&mut watcher, &file, &source);
+        }
+    }
+
+    /// Catches a source that can only be matched by what the disk held at registration.
+    #[test]
+    fn a_missing_source_that_appears_in_another_case_is_seen() {
+        let places = places();
+        if !volume::ignores_case(&places.root) {
+            return;
+        }
+
+        for dir in [&places.root, &places.outside] {
+            let source = dir.join("APP.env");
+            let mut watcher = watching_sources(&places.root, std::slice::from_ref(&source));
+
+            let file = dir.join("app.env");
+            std::fs::write(&file, "x").unwrap();
+            named_sources(&mut watcher, &[&source], "appearing");
+            drain(&mut watcher, &nothing());
+
+            assert_every_change_names(&mut watcher, &file, &source);
+        }
+    }
+
+    #[test]
+    fn a_missing_directory_in_another_case_inside_a_tree_is_seen() {
+        let places = places();
+        if !volume::ignores_case(&places.root) {
+            return;
+        }
+
+        let source = places.root.join("Conf/app.env");
+        let mut watcher = watching_sources(&places.root, std::slice::from_ref(&source));
+
+        std::fs::create_dir(places.root.join("conf")).unwrap();
+        let file = places.root.join("conf/app.env");
+        std::fs::write(&file, "x").unwrap();
+        named_sources(&mut watcher, &[&source], "appearing");
+        drain(&mut watcher, &nothing());
+
+        assert_every_change_names(&mut watcher, &file, &source);
+    }
+
+    #[test]
+    fn a_source_in_another_unicode_form_sees_every_change_of_its_file() {
+        let places = places();
+        if !volume::ignores_unicode_form(&places.root) {
+            return;
+        }
+
+        for dir in [&places.root, &places.outside] {
+            let file = dir.join("e\u{301}.env");
+            std::fs::write(&file, "x").unwrap();
+            let source = dir.join("\u{e9}.env");
+            let mut watcher = watching_sources(&places.root, std::slice::from_ref(&source));
+
+            assert_every_change_names(&mut watcher, &file, &source);
+        }
+    }
+
+    /// Catches a second key that is compared by name alone, so a recreated target is missed.
+    #[test]
+    fn a_recreated_link_target_spelled_in_another_case_is_seen() {
+        let places = places();
+        if !volume::ignores_case(&places.root) {
+            return;
+        }
+
+        let file = places.outside.join("real.env");
+        std::fs::write(&file, "x").unwrap();
+        let link = places.root.join("link.env");
+        std::os::unix::fs::symlink(places.outside.join("REAL.env"), &link).unwrap();
+        let mut watcher = watching_sources(&places.root, std::slice::from_ref(&link));
+
+        assert_every_change_names(&mut watcher, &file, &link);
+    }
+
+    #[test]
+    fn a_save_names_every_spelling_that_is_configured() {
+        let places = places();
+        if !volume::ignores_case(&places.root) {
+            return;
+        }
+
+        let file = places.root.join("app.env");
+        std::fs::write(&file, "x").unwrap();
+        let sources = [file.clone(), places.root.join("APP.env")];
+        let mut watcher = watching_sources(&places.root, &sources);
+
+        std::fs::write(&file, "saved").unwrap();
+        named_sources(&mut watcher, &[&sources[0], &sources[1]], "save");
+    }
+
+    /// Catches a match by name alone, which hands a source the events of another file. The last
+    /// save is the source's own, so it shows that the others were read.
+    #[test]
+    fn a_file_whose_name_only_looks_alike_names_no_source() {
+        let places = places();
+        let root = &places.root;
+        std::fs::create_dir(root.join("sub")).unwrap();
+        let mut alike = vec![
+            root.join("app.env.bak"),
+            root.join("\u{430}pp.env"),
+            root.join("sub/APP.env"),
+        ];
+
+        // Only a volume that tells case apart can hold these two as other files.
+        let source = root.join("APP.env");
+        std::fs::write(&source, "x").unwrap();
+        if !root.join("app.env").exists() {
+            alike.push(root.join("app.env"));
+        }
+        let mut watcher = watching_sources(root, std::slice::from_ref(&source));
+
+        for file in alike {
+            std::fs::write(file, "x").unwrap();
+        }
+        let named = named_sources(&mut watcher, &[], "look-alikes");
+        assert!(named.is_empty(), "{named:?}");
+
+        std::fs::write(&source, "saved").unwrap();
+        named_sources(&mut watcher, &[&source], "save");
+    }
+
+    /// Catches a save that names only one of the sources that lead to its file.
+    #[test]
+    fn a_save_names_every_link_to_the_file_and_the_file_itself() {
+        let places = places();
+        let file = places.outside.join("real.env");
+        std::fs::write(&file, "x").unwrap();
+        let [one, two] = ["one.env", "two.env"].map(|name| places.outside.join(name));
+        for link in [&one, &two] {
+            std::os::unix::fs::symlink(&file, link).unwrap();
+        }
+
+        for sources in [[&one, &two], [&one, &file]] {
+            let mut watcher = watching_sources(&places.root, &sources.map(PathBuf::clone));
+
+            std::fs::write(&file, "saved").unwrap();
+            named_sources(&mut watcher, &sources, "a save");
+        }
     }
 }

@@ -58,6 +58,7 @@ pub use server::{
     discover_config_upward, discover_workspace_root_upward, resolve_control_target, resolve_target,
     resolve_workspace_socket, socket_path_for_config, Client, Replies, Server,
 };
+pub use sources::{misspelled_sources, MisspelledSource};
 pub use state::{
     DaemonState, DaemonStatus, GroupState, GroupStatus, LoadError, MemberError, MemberState,
     ProcessState, ProcessStatus,

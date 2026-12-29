@@ -183,6 +183,15 @@ pub(super) fn keeps_failed(group: &ManagedGroup) -> bool {
     group.state.status == GroupStatus::Failed && last_run_failed(group)
 }
 
+/// Whether a group reads `Skipped` or `Failed` while a restart still owes one of its tasks a rerun.
+/// Its services can come back, but only the run that starts the rerun moves the group on.
+pub(super) fn keeps_blocked_for_rerun(group: &ManagedGroup) -> bool {
+    matches!(
+        group.state.status,
+        GroupStatus::Skipped | GroupStatus::Failed
+    ) && !group.restart.reruns.is_empty()
+}
+
 pub(super) fn last_run_failed(group: &ManagedGroup) -> bool {
     group
         .state
@@ -544,7 +553,8 @@ impl Engine {
 
     /// Settle the owed restart of a group whose services spawned after every dependency was ready.
     ///
-    /// A service that still runs an old instance, with no start planned, keeps it owed.
+    /// A service that still runs an old instance, with no start planned, keeps it owed. So does a
+    /// task that is owed a rerun, since the owed restart is what starts it.
     pub(super) fn settle_owed_restart_on_spawn(&mut self, group_name: &str, spawned: &[String]) {
         if spawned.is_empty() {
             return;
@@ -554,7 +564,7 @@ impl Engine {
             return;
         };
 
-        if group.restart.owed.is_none() {
+        if group.restart.owed.is_none() || !group.restart.reruns.is_empty() {
             return;
         }
 

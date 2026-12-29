@@ -35,6 +35,7 @@ indexmap = { version = "2", features = ["serde"] }
 notify = "9"
 globset = "0.4"
 walkdir = "3"
+unicode-normalization = "0.1"
 
 # Content hashing
 sha2 = "0.11"

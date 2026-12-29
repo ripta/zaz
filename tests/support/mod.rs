@@ -626,3 +626,23 @@ pub fn await_log_lines(
         thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// Whether the volume of `dir` takes two letter cases of a name for one file. A `false` is written
+/// past the test harness's capture, so that a skipped test shows in the output.
+#[allow(dead_code)]
+pub fn volume_ignores_case(dir: &Path) -> bool {
+    use std::io::Write;
+
+    let probe = tempfile::tempdir_in(dir).unwrap();
+    std::fs::write(probe.path().join("probe"), "x").unwrap();
+    let ignores = probe.path().join("PROBE").exists();
+
+    if !ignores {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: the volume tells letter cases apart"
+        );
+    }
+
+    ignores
+}

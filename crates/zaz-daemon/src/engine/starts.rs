@@ -540,7 +540,9 @@ fn spawn_start(
             let waits = crashed && group.standing() == Standing::Waiting;
 
             if awaiting && !group.reached_ready && !waits && !restarts::keeps_failed(group) {
-                group.state.status = GroupStatus::Running;
+                if !restarts::keeps_blocked_for_rerun(group) {
+                    group.state.status = GroupStatus::Running;
+                }
 
                 // A group that failed or was skipped owes no `Ready` any more, so the respawn of
                 // a crashed service has to owe one again for its check to settle the group.
@@ -1646,7 +1648,10 @@ impl Engine {
         if must_wait || group_holds(group) {
             group.pending_ready = Some(PendingReady { cascade });
 
-            if group.state.status != GroupStatus::Ready && !restarts::keeps_failed(group) {
+            if group.state.status != GroupStatus::Ready
+                && !restarts::keeps_failed(group)
+                && !restarts::keeps_blocked_for_rerun(group)
+            {
                 group.state.status = GroupStatus::Running;
             }
 

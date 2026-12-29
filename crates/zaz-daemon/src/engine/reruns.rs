@@ -164,7 +164,8 @@ mod tests {
     use zaz_config::{Group, HumanDuration, RunTimeout, TaskCommand};
 
     use super::super::restarts::tests::{
-        expire, gated, pid, remove, save, service_group, settle, tick, touch,
+        crash_and_see_it, expire, expire_service, gated, gated_group, pid, remove, save,
+        service_group, settle, tick, touch,
     };
     use super::super::tests::{
         create_test_engine, group_status, pump_until, read_trace, test_config, KillOnDrop,
@@ -799,6 +800,159 @@ mod tests {
 
             engine.shutdown().await.unwrap();
         }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Respawn {
+        Crash,
+        Restart,
+        RestartWithoutCheck,
+        CrashAfterTimeout,
+    }
+
+    /// Wait for a new service process of `b`, other than `old`, to count as ready.
+    async fn respawned(engine: &mut Engine, old: Option<u32>) {
+        let done = pump_until(engine, |e| {
+            pid(e, "b").is_some()
+                && pid(e, "b") != old
+                && e.groups["b"].state.services[0].status == ProcessStatus::Running
+                && e.groups["b"].pending_ready.is_none()
+        })
+        .await;
+        assert!(done, "{:?}", engine.state().groups);
+    }
+
+    /// Run `b`'s task, stop it with a restart of every group, and let `a` fail its boot. `b` is then
+    /// skipped and owes its task a rerun, and its old service still runs.
+    async fn skip_b_while_it_owes_a_rerun(engine: &mut Engine, probes: &Probes, gate: &Path) {
+        settle(engine, &["a", "b", "c"]).await;
+        probes.touch("watch", "die");
+        save(engine, "x.b").await;
+        probes.started(engine, "watch", 1).await;
+
+        remove(gate);
+        engine.restart_all().await.unwrap();
+        drained(engine, "b:watch").await;
+        expire(engine, "a").await;
+        tick(engine, 5).await;
+
+        assert_eq!(group_status(engine, "b"), GroupStatus::Skipped);
+        assert_eq!(owed(engine, "b"), ["watch"]);
+    }
+
+    /// A service that comes back and passes leaves its skipped or failed group blocked while the
+    /// group owes a rerun. The rerun runs once its dependency recovers. Catches a group, and the
+    /// ones behind it, that read `Ready` on a task that never ran.
+    #[tokio::test]
+    async fn a_service_that_comes_back_leaves_a_group_that_owes_a_rerun_blocked() {
+        for case in [
+            Respawn::Crash,
+            Respawn::Restart,
+            Respawn::RestartWithoutCheck,
+            Respawn::CrashAfterTimeout,
+        ] {
+            let probes = Probes::new();
+            let [a_gate, b_gate] = ["a", "b"].map(|n| probes.dir.path().join(n));
+            touch(&a_gate);
+            touch(&b_gate);
+            let mut b = if case == Respawn::RestartWithoutCheck {
+                service_group("b", &["a"])
+            } else {
+                gated_group("b", &["a"], &b_gate)
+            };
+            b.tasks = vec![probes.on_change("watch")];
+            let c = service_group("c", &["b"]);
+            let mut engine = started_engine(vec![gated_a(&a_gate), b, c]).await;
+            skip_b_while_it_owes_a_rerun(&mut engine, &probes, &a_gate).await;
+
+            let mut old = pid(&engine, "b");
+            let mut blocked = GroupStatus::Skipped;
+            match case {
+                Respawn::Crash => crash_and_see_it(&mut engine, "b").await,
+                Respawn::Restart | Respawn::RestartWithoutCheck => {
+                    engine.restart_process("b", "b").await.unwrap();
+                }
+                Respawn::CrashAfterTimeout => {
+                    remove(&b_gate);
+                    crash_and_see_it(&mut engine, "b").await;
+                    expire_service(&mut engine, "b").await;
+                    tick(&mut engine, 5).await;
+                    blocked = GroupStatus::Failed;
+                    assert_eq!(group_status(&engine, "b"), blocked);
+
+                    touch(&b_gate);
+                    old = pid(&engine, "b");
+                    crash_and_see_it(&mut engine, "b").await;
+                }
+            }
+            respawned(&mut engine, old).await;
+            tick(&mut engine, 5).await;
+
+            assert_eq!(group_status(&engine, "b"), blocked, "{case:?}");
+            assert!(
+                matches!(
+                    group_status(&engine, "c"),
+                    GroupStatus::Skipped | GroupStatus::Waiting
+                ),
+                "{case:?}: {:?}",
+                engine.state().groups
+            );
+            assert_eq!(owed(&engine, "b"), ["watch"], "{case:?}");
+
+            probes.touch("watch", "go");
+            touch(&a_gate);
+            engine.restart_process("a", "a").await.unwrap();
+            settle(&mut engine, &["a", "b", "c"]).await;
+            tick(&mut engine, 5).await;
+
+            assert_eq!(probes.runs("watch").len(), 2, "{case:?}");
+            assert!(owed(&engine, "b").is_empty(), "{case:?}");
+            assert_eq!(group_status(&engine, "b"), GroupStatus::Ready, "{case:?}");
+            assert_eq!(group_status(&engine, "c"), GroupStatus::Ready, "{case:?}");
+
+            engine.shutdown().await.unwrap();
+        }
+    }
+
+    /// A service restarted by name is still exiting as its dependency recovers, so it spawns after
+    /// that. Catches a spawn that drops the owed restart, which is what would start the rerun.
+    #[tokio::test]
+    async fn a_service_that_spawns_after_its_dependency_recovers_keeps_the_owed_rerun() {
+        let probes = Probes::new();
+        let gate = probes.dir.path().join("gate");
+        touch(&gate);
+        let mut b = service_group("b", &["a"]);
+        b.tasks = vec![probes.on_change("watch")];
+        b.services[0].command = format!(
+            "trap \"while [ -d '{dir}' ] && [ ! -f '{die}' ]; do sleep 0.02; done; exit\" TERM; \
+             while [ -d '{dir}' ]; do sleep 0.02; done",
+            dir = probes.dir.path().display(),
+            die = probes.path("service", "die").display(),
+        );
+        let c = service_group("c", &["b"]);
+        let mut engine = started_engine(vec![gated_a(&gate), b, c]).await;
+        skip_b_while_it_owes_a_rerun(&mut engine, &probes, &gate).await;
+
+        let old = pid(&engine, "b");
+        engine.restart_process("b", "b").await.unwrap();
+        probes.touch("watch", "go");
+        touch(&gate);
+        engine.restart_process("a", "a").await.unwrap();
+        settle(&mut engine, &["a"]).await;
+        tick(&mut engine, 5).await;
+        assert_eq!(pid(&engine, "b"), old, "the old service exited early");
+
+        probes.touch("service", "die");
+        let ran = pump_until(&mut engine, |_| probes.runs("watch").len() == 2).await;
+        assert!(ran, "{:?}", engine.state().groups);
+        settle(&mut engine, &["a", "b", "c"]).await;
+        tick(&mut engine, 5).await;
+
+        assert_eq!(probes.runs("watch").len(), 2);
+        assert!(owed(&engine, "b").is_empty());
+        assert_eq!(group_status(&engine, "c"), GroupStatus::Ready);
+
+        engine.shutdown().await.unwrap();
     }
 
     /// A restart of a waiting group runs what it is owed, and leaves the change that waits.

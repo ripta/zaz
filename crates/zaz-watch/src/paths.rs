@@ -64,7 +64,13 @@ fn canonical_through_ancestor(dir: &Path) -> PathBuf {
     }
 }
 
-/// The fully resolved target of `path` when it is a symlink that points at something.
+/// How many links [`link_target`] follows before it takes them for a loop.
+const MAX_LINK_HOPS: usize = 40;
+
+/// The file that `path` leads to when it is a symlink, in normal form.
+///
+/// A target that does not resolve yet is found by following the links one at a time, up to the
+/// first path that is missing or is not a link. A loop of links has no target.
 pub fn link_target(path: &Path) -> Option<PathBuf> {
     let is_link = std::fs::symlink_metadata(path)
         .map(|meta| meta.file_type().is_symlink())
@@ -74,7 +80,22 @@ pub fn link_target(path: &Path) -> Option<PathBuf> {
         return None;
     }
 
-    path.canonicalize().ok().map(|target| normalize(&target))
+    if let Ok(target) = path.canonicalize() {
+        return Some(normalize(&target));
+    }
+
+    let mut hop = path.to_path_buf();
+    for _ in 0..MAX_LINK_HOPS {
+        let Ok(next) = std::fs::read_link(&hop) else {
+            return Some(hop);
+        };
+
+        // A `..` stays in the path for the file system to resolve. Behind a linked directory it
+        // does not name what removing it as text would.
+        hop = normalize(&hop.parent()?.join(next));
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -117,12 +138,72 @@ mod tests {
         assert_eq!(link_target(&real.join("target")), None);
     }
 
-    #[test]
-    fn a_dangling_link_has_no_target() {
+    /// A temp dir in real form, holding `links`, each a link name and what it points at.
+    fn links(links: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().canonicalize().unwrap();
-        std::os::unix::fs::symlink(real.join("missing"), real.join("link")).unwrap();
 
-        assert_eq!(link_target(&real.join("link")), None);
+        for (name, points_at) in links {
+            let link = real.join(name);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(points_at, link).unwrap();
+        }
+
+        (dir, real)
+    }
+
+    #[test]
+    fn a_dangling_link_names_the_file_it_waits_for() {
+        let (_dir, real) = links(&[("link", "missing/app.env")]);
+
+        assert_eq!(
+            link_target(&real.join("link")),
+            Some(real.join("missing/app.env"))
+        );
+    }
+
+    /// Catches a `..` that is collapsed as text. Behind a linked directory it names the parent of
+    /// the directory the link leads to.
+    #[test]
+    fn a_relative_dangling_link_resolves_from_the_directory_that_holds_it() {
+        let (_dir, real) = links(&[
+            ("near/link", "../far/app.env"),
+            ("alias", "deep/inner"),
+            ("through", "alias/../app.env"),
+        ]);
+        std::fs::create_dir_all(real.join("deep/inner")).unwrap();
+
+        assert_eq!(
+            link_target(&real.join("near/link")),
+            Some(real.join("far/app.env"))
+        );
+        assert_eq!(
+            link_target(&real.join("through")),
+            Some(real.join("deep/app.env"))
+        );
+    }
+
+    /// Catches a walk that stops after one link, or that resolves a later link from the directory
+    /// of the first.
+    #[test]
+    fn a_dangling_chain_of_links_names_its_missing_end() {
+        let (_dir, real) = links(&[
+            ("first", "sub/second"),
+            ("sub/second", "third"),
+            ("sub/third", "../end/app.env"),
+        ]);
+
+        assert_eq!(
+            link_target(&real.join("first")),
+            Some(real.join("end/app.env"))
+        );
+    }
+
+    /// Catches a walk that never ends.
+    #[test]
+    fn a_loop_of_links_has_no_target() {
+        let (_dir, real) = links(&[("one", "two"), ("two", "one")]);
+
+        assert_eq!(link_target(&real.join("one")), None);
     }
 }

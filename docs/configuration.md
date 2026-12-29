@@ -826,6 +826,10 @@ group, as [Dependency order](#dependency-order) describes.
 A group that fails or is skipped is gated again on its next run. A service with
 a `ready_check` that crashes in such a group can end the failure too. The group
 is `Ready` once the respawn passes its check, unless its last task run failed.
+It also stays failed or skipped while a restart still owes one of its tasks a
+[rerun](#restarting-a-running-task). The same holds for a restart of that one
+service, with or without a `ready_check`. The service still respawns, and the
+group's next run starts the rerun.
 
 The service's own log names the check once per window, then carries either
 the pass or the give-up. The give-up line quotes the last failing probe's
@@ -1220,6 +1224,10 @@ below them, then rebuilds only the groups whose environment changed. It does not
 for that. A group whose `patterns` also matched the same save runs once, after the new environment is applied. Until
 then it counts as restarting, so the groups behind it wait too. A rebuilt group waits on its `depends_on` groups the
 way it does after a reload.
+
+A file system that ignores letter case or Unicode form, as macOS does by default, finds an `env_file` or `env_watch`
+path under another spelling of the file's name. zaz watches that file too, and warns in the daemon log and in
+`zaz check` that the same config does not find it on Linux.
 
 ```toml
 [settings]
