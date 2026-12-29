@@ -1427,8 +1427,8 @@ async fn run_daemon(
     // one on this socket stops here.
     let lock = lock_socket(socket_path).await?;
 
-    // A daemon from a zaz that takes no lock can still be live on the socket. Only an answer
-    // tells it apart from a stale socket file.
+    // A daemon from a zaz that takes no lock can still be live on the socket. An answer says so.
+    // The bind refuses a socket whose server is there and does not answer.
     let check_timeout = Duration::from_secs(1);
     match tokio::time::timeout(check_timeout, Client::connect(socket_path)).await {
         Ok(Ok(mut client)) => {
@@ -1440,10 +1440,10 @@ async fn run_daemon(
                     .into());
                 }
                 Ok(Err(e)) => {
-                    tracing::debug!(error = %e, "stale socket (request failed), will replace");
+                    tracing::debug!(error = %e, "socket did not answer (request failed)");
                 }
                 Err(_) => {
-                    tracing::debug!("stale socket (request timed out), will replace");
+                    tracing::debug!("socket did not answer (request timed out)");
                 }
             }
         }

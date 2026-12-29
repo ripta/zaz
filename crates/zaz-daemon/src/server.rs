@@ -228,8 +228,9 @@ impl Server {
     /// response to a `Shutdown` request, so the daemon only tears down after the
     /// acknowledgement has reached the wire.
     ///
-    /// `lock` must be held for `path`. With it held no other daemon serves the
-    /// socket, so a socket file already there is stale and is replaced.
+    /// `lock` must be held for `path`, which keeps out every daemon that takes
+    /// the lock. A socket file already there is replaced when no process has it
+    /// open. One that is open, and a file that is not a socket, are refused.
     ///
     /// The server answers only clients that run as this process's effective user.
     pub async fn bind(
@@ -244,6 +245,10 @@ impl Server {
         // Before anything is removed, since the removal is in the directory being checked.
         crate::state_dir::secure_fallback(path, true)?;
 
+        // An older daemon takes no lock, and another program knows of none. The check sits right
+        // before the removal, since a process can still bind the path between the two.
+        let owner_uid = nix::unistd::geteuid().as_raw();
+        crate::peer::check_replaceable(path, owner_uid)?;
         if path.exists() {
             std::fs::remove_file(path).map_err(DaemonError::Bind)?;
         }
@@ -265,7 +270,7 @@ impl Server {
         Ok(Self {
             listener,
             socket_path: path.to_path_buf(),
-            owner_uid: nix::unistd::geteuid().as_raw(),
+            owner_uid,
             command_tx,
             shutdown_tx,
         })
@@ -406,6 +411,35 @@ async fn handle_connection(
     Ok(())
 }
 
+/// How long a connect waits before it tries a refused socket again. A server is between its bind and
+/// its listen for microseconds.
+const REFUSED_RETRY: Duration = Duration::from_millis(20);
+
+/// Connect to `path`, and tell a full backlog from a socket that nobody serves.
+async fn connect_stream(path: &Path, own_uid: u32) -> Result<UnixStream, DaemonError> {
+    let refused = match UnixStream::connect(path).await {
+        Ok(stream) => return Ok(stream),
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => e,
+        Err(e) => return Err(crate::peer::connect_error(path, e, own_uid)),
+    };
+    if !crate::peer::is_open(path).unwrap_or(false) {
+        return Err(crate::peer::connect_error(path, refused, own_uid));
+    }
+
+    // A server that has bound and does not listen yet refuses too, and is not busy.
+    tokio::time::sleep(REFUSED_RETRY).await;
+    match UnixStream::connect(path).await {
+        Ok(stream) => Ok(stream),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::ConnectionRefused
+                && crate::peer::is_open(path).unwrap_or(false) =>
+        {
+            Err(crate::peer::busy(path, own_uid))
+        }
+        Err(e) => Err(crate::peer::connect_error(path, e, own_uid)),
+    }
+}
+
 /// Client for connecting to the daemon API.
 pub struct Client {
     reader: BufReader<tokio::net::unix::OwnedReadHalf>,
@@ -433,9 +467,7 @@ impl Client {
             other => other,
         })?;
 
-        let stream = UnixStream::connect(path)
-            .await
-            .map_err(|source| crate::peer::connect_error(path, source, own_uid))?;
+        let stream = connect_stream(path, own_uid).await?;
         crate::peer::check_server(&stream, path, own_uid)?;
         let server_pid = crate::peer::server_pid(&stream);
         let (reader, writer) = stream.into_split();

@@ -180,18 +180,77 @@ fn every_command_refuses_a_socket_another_user_serves_and_leaves_it() {
     }
 }
 
-/// A server with a full backlog is alive, and no command may remove its socket. Only Linux says so:
-/// macOS refuses the connect as it does for a socket nobody listens on.
-#[cfg(target_os = "linux")]
+/// Listen on `socket` and fill the queue of waiting connections. Nothing accepts them.
+async fn serve_with_a_full_queue(
+    socket: &Path,
+) -> (tokio::net::UnixListener, Vec<tokio::net::UnixStream>) {
+    let unbound = tokio::net::UnixSocket::new_stream().unwrap();
+    unbound.bind(socket).unwrap();
+    let listener = unbound.listen(1).unwrap();
+    let mut pending = Vec::new();
+
+    while let Ok(stream) = tokio::net::UnixStream::connect(socket).await {
+        pending.push(stream);
+        assert!(pending.len() < 100, "the queue never filled");
+    }
+
+    (listener, pending)
+}
+
+/// A daemon that starts takes a socket path over only from a server that is gone. Catches a start
+/// that reads a live server it cannot talk to as a stale socket, which leaves that server running
+/// where no client can reach it.
+#[tokio::test]
+async fn a_daemon_leaves_a_live_server_that_does_not_answer() {
+    let fixture = Fixture::new();
+    let full = fixture.path("full.sock");
+    let _full = serve_with_a_full_queue(&full).await;
+    let silent = fixture.path("silent.sock");
+    let _silent = UnixListener::bind(&silent).unwrap();
+    let datagram = fixture.path("datagram.sock");
+    let _datagram = std::os::unix::net::UnixDatagram::bind(&datagram).unwrap();
+
+    let mut replaced = Vec::new();
+    for socket in [&full, &silent, &datagram] {
+        let inode = std::fs::metadata(socket).unwrap().ino();
+        let output = fixture.run(socket, &["run-daemon"]);
+
+        if !std::fs::metadata(socket).is_ok_and(|found| found.ino() == inode) {
+            replaced.push(socket.file_name().unwrap().to_owned());
+            continue;
+        }
+        assert_refused("run-daemon", &output, socket, &["pass another path"]);
+    }
+
+    assert!(replaced.is_empty(), "taken over: {replaced:?}");
+}
+
+/// Catches a start that deletes a file a mistyped `--socket` names.
+#[test]
+fn a_daemon_leaves_a_file_that_is_not_a_socket() {
+    let fixture = Fixture::new();
+    let notes = fixture.path("notes.txt");
+    std::fs::write(&notes, "keep me").unwrap();
+
+    for command in ["start", "run-daemon"] {
+        let output = fixture.run(&notes, &[command]);
+
+        assert!(!output.status.success(), "{command}");
+        let kept = std::fs::read_to_string(&notes);
+        assert_eq!(kept.ok().as_deref(), Some("keep me"), "{command}");
+        if command == "run-daemon" {
+            assert_refused(command, &output, &notes, &["is not a socket"]);
+        }
+    }
+}
+
+/// A server with a full backlog is alive, and no command may remove its socket. macOS refuses the
+/// connect as it does for a socket nobody listens on, so the two have to be told apart.
 #[tokio::test]
 async fn every_command_leaves_a_server_too_busy_to_accept() {
     let fixture = Fixture::new();
     let socket = fixture.path("s.sock");
-    let unbound = tokio::net::UnixSocket::new_stream().unwrap();
-    unbound.bind(&socket).unwrap();
-    // A backlog of 0 holds one pending connection, and nothing here accepts it.
-    let _listener = unbound.listen(0).unwrap();
-    let _pending = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    let _server = serve_with_a_full_queue(&socket).await;
     let inode = std::fs::metadata(&socket).unwrap().ino();
     let commands: &[&[&str]] = &[
         &["status"],
@@ -220,16 +279,12 @@ async fn every_command_leaves_a_server_too_busy_to_accept() {
 
 /// A start that loses the race for the lock exits as already running, even when the winner's queue
 /// is full, so its launcher goes on to find the winner. The test holds the winner's lock itself.
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_start_that_meets_a_held_lock_and_a_busy_server_is_already_running() {
     let fixture = Fixture::new();
     let socket = fixture.path("s.sock");
     let _lock = DaemonLock::acquire(&socket).unwrap();
-    let unbound = tokio::net::UnixSocket::new_stream().unwrap();
-    unbound.bind(&socket).unwrap();
-    let _listener = unbound.listen(0).unwrap();
-    let _pending = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    let _server = serve_with_a_full_queue(&socket).await;
     let config = fixture.path("p/zaz.toml");
     let config = config.to_str().unwrap();
 

@@ -256,10 +256,12 @@ A connect that the system denies is refused in the same way. The error names the
 socket file's owner when it can, or says that a directory above it cannot be
 searched. So is a socket whose server the system will not name.
 
-On Linux, a server whose queue of pending connections is full is refused too.
-zaz leaves the socket alone and says to run the command again. macOS refuses
-such a connect the same way it does when nothing listens, so zaz cannot tell the
-two apart there.
+A server whose queue of pending connections is full is refused too. zaz leaves
+the socket alone and says to run the command again.
+
+A daemon that starts replaces only a socket that no process has open. It refuses
+a socket whose server does not answer, and a path that is not a socket. Stop the
+process that has the socket open, or pass another path.
 
 A command that is waiting for a daemon to start is the exception. A busy server
 is alive, so the command counts it as no answer yet and keeps waiting within its
