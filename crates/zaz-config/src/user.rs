@@ -188,14 +188,15 @@ pub struct LogColorConfig {
     /// Each rule maps a regex pattern to a color name.
     pub rules: Vec<ColorRule>,
 
-    /// Enable JSON log parsing (default: false).
-    /// When enabled, attempts to parse JSON logs and extract structured fields.
+    /// Show a log line that is a JSON object tidied in the TUI (default: false): the level, the
+    /// message, then every other field as `key=value`. Stored lines are not changed.
     pub parse_json: bool,
 
-    /// JSON field to use as log level (e.g., "level", "severity").
+    /// JSON field shown first on a tidied line (e.g., "level", "severity").
     pub json_level_field: Option<String>,
 
-    /// JSON field to use as message (e.g., "msg", "message").
+    /// JSON field shown after the level (e.g., "msg", "message"). A line without it shows as it
+    /// is.
     pub json_message_field: Option<String>,
 }
 

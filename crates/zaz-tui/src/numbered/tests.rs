@@ -47,6 +47,7 @@ impl Sim {
                 timestamp: 1000,
                 content: format!("{} {}", row.1, row.0),
                 source: LogSource::Process,
+                shown: Default::default(),
             },
         }
     }
@@ -185,6 +186,7 @@ fn lines_that_share_a_timestamp_all_arrive() {
             timestamp: 5,
             content: format!("web {number}"),
             source: LogSource::Process,
+            shown: Default::default(),
         },
     };
 
@@ -706,6 +708,7 @@ fn the_merge_reads_from_either_end_in_number_order() {
             timestamp: 0,
             content: String::new(),
             source: LogSource::Process,
+            shown: Default::default(),
         },
     };
     procs.insert(
@@ -740,6 +743,7 @@ fn a_gap_in_the_numbers_inside_the_follow_read_is_not_a_hole() {
             timestamp: 1,
             content: format!("web {number}"),
             source: LogSource::Process,
+            shown: Default::default(),
         },
     };
     model.apply_follow(vec![line(1), line(2)], 0);

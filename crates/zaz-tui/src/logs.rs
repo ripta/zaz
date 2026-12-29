@@ -4,11 +4,15 @@
 
 use chrono::{DateTime, Datelike, NaiveDateTime, TimeZone};
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::LazyLock;
 use std::time::Instant;
+use zaz_config::LogColorConfig;
 
+use crate::ansi;
 use crate::daemon::{LogLine, LogSource, NumberedLogLine, PageKey, ReadMode};
+use crate::json::JsonFields;
 use crate::numbered::{Incoming, NumberedLogs, NumberedView, RETRY_AFTER};
 
 /// Regex to match ANSI escape sequences that are NOT color/style codes.
@@ -50,7 +54,7 @@ static STRIP_ANSI_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Sanitize a log line by stripping terminal control sequences that would
 /// corrupt the TUI display while preserving ANSI SGR color codes.
-fn sanitize_log_content(content: &str) -> String {
+pub(crate) fn sanitize_log_content(content: &str) -> String {
     // Strip escape sequences and control characters
     let sanitized = STRIP_ANSI_REGEX.replace_all(content, "");
     // Also strip carriage returns (progress overwrites) and backspaces
@@ -61,17 +65,13 @@ fn sanitize_log_content(content: &str) -> String {
 }
 
 /// Sanitize lines read by number into the model's form.
-fn incoming(lines: Vec<NumberedLogLine>) -> Vec<Incoming> {
+fn incoming(lines: Vec<NumberedLogLine>, json: Option<&JsonFields>) -> Vec<Incoming> {
     lines
         .into_iter()
         .map(|l| Incoming {
             number: l.number,
             process: l.line.process,
-            log: StoredLog {
-                timestamp: l.line.timestamp,
-                content: sanitize_log_content(&l.line.content),
-                source: l.line.source,
-            },
+            log: StoredLog::new(l.line.timestamp, &l.line.content, l.line.source, json),
         })
         .collect()
 }
@@ -85,9 +85,69 @@ pub struct StoredLog {
     pub content: String,
     /// Source of the log.
     pub source: LogSource,
+    /// Worked out once as the line is stored, since a filter reads every line on each draw.
+    pub(crate) shown: Shown,
+}
+
+/// How the text on the screen differs from a line's content.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum Shown {
+    #[default]
+    AsWritten,
+    /// The content without what the screen hides, such as color codes.
+    Uncolored(String),
+    /// A JSON line, tidied. It is drawn in place of the content.
+    Tidied(String),
 }
 
 impl StoredLog {
+    /// Store a line as it came from the daemon. The daemon's own messages are not parsed, and
+    /// their color codes are not read as colors.
+    fn new(timestamp: u64, raw: &str, source: LogSource, json: Option<&JsonFields>) -> Self {
+        let content = sanitize_log_content(raw);
+        let process = source != LogSource::Daemon;
+
+        let tidied = json
+            .filter(|_| process)
+            .and_then(|fields| fields.tidy(&content));
+
+        let shown = match tidied {
+            Some(text) => Shown::Tidied(text),
+            None if content.contains('\x1b') => {
+                let text = if process {
+                    ansi::strip_sgr(&content)
+                } else {
+                    Cow::Borrowed(content.as_str())
+                };
+                Shown::Uncolored(text.chars().filter(|c| !c.is_control()).collect())
+            }
+            None => Shown::AsWritten,
+        };
+
+        Self {
+            timestamp,
+            content,
+            source,
+            shown,
+        }
+    }
+
+    /// The text of the line as it is on the screen, which search and filter match.
+    pub(crate) fn shown_text(&self) -> &str {
+        match &self.shown {
+            Shown::AsWritten => &self.content,
+            Shown::Uncolored(text) | Shown::Tidied(text) => text,
+        }
+    }
+
+    /// The text to draw, with any color codes still in it.
+    pub(crate) fn drawn_text(&self) -> &str {
+        match &self.shown {
+            Shown::Tidied(text) => text,
+            Shown::AsWritten | Shown::Uncolored(_) => &self.content,
+        }
+    }
+
     /// Format the timestamp for display.
     ///
     /// - `reference_day`: The day number of the first log (for calculating +N days)
@@ -354,6 +414,8 @@ impl SearchState {
 /// stays beside it, for a daemon that cannot read by number. The mode says which one the views
 /// read.
 pub struct LogBuffer {
+    /// The fields that lead a tidied JSON line, while JSON parsing is on.
+    json: Option<JsonFields>,
     /// Which model the views read.
     mode: ReadMode,
     /// Offset pages that failed and are still wanted, by view name and page number.
@@ -412,6 +474,7 @@ impl LogBuffer {
     /// Create a new log buffer with default settings.
     pub fn new() -> Self {
         Self {
+            json: None,
             mode: ReadMode::Numbered,
             offset_failed: HashMap::new(),
             logs: HashMap::new(),
@@ -433,6 +496,7 @@ impl LogBuffer {
     /// Create a new log buffer with custom max lines.
     pub fn with_max_lines(max_lines: usize) -> Self {
         Self {
+            json: None,
             mode: ReadMode::Numbered,
             offset_failed: HashMap::new(),
             logs: HashMap::new(),
@@ -449,6 +513,12 @@ impl LogBuffer {
             clear_cutoffs: HashMap::new(),
             numbered: NumberedLogs::new(max_lines),
         }
+    }
+
+    /// Show the lines stored from now on by the user's log settings.
+    pub(crate) fn with_log_colors(mut self, config: &LogColorConfig) -> Self {
+        self.json = JsonFields::from_config(config);
+        self
     }
 
     /// Add a log line for a process.
@@ -469,11 +539,12 @@ impl LogBuffer {
             .or_default() += 1;
 
         let buffer = self.logs.entry(process.clone()).or_default();
-        buffer.push_back(StoredLog {
+        buffer.push_back(StoredLog::new(
             timestamp,
-            content: sanitize_log_content(&content),
+            &content,
             source,
-        });
+            self.json.as_ref(),
+        ));
 
         let mut newest_dropped = None;
         while buffer.len() > self.max_lines {
@@ -575,7 +646,9 @@ impl LogBuffer {
             Some(regex) => buffer
                 .iter()
                 .enumerate()
-                .filter(|(idx, log)| local_start + *idx >= cutoff && regex.is_match(&log.content))
+                .filter(|(idx, log)| {
+                    local_start + *idx >= cutoff && regex.is_match(log.shown_text())
+                })
                 .collect(),
             None => buffer
                 .iter()
@@ -602,7 +675,7 @@ impl LogBuffer {
             .enumerate()
             .filter_map(|(idx, (process, _raw_idx, log))| {
                 let filtered = match &self.filter {
-                    Some(regex) => regex.is_match(&log.content),
+                    Some(regex) => regex.is_match(log.shown_text()),
                     None => true,
                 };
                 let absolute_idx = local_start + idx;
@@ -734,12 +807,14 @@ impl LogBuffer {
     /// Apply a follow reply: the newest lines after the last number held, and how many new
     /// lines the reply left out.
     pub fn apply_follow(&mut self, lines: Vec<NumberedLogLine>, skipped: usize) {
-        self.numbered.apply_follow(incoming(lines), skipped);
+        self.numbered
+            .apply_follow(incoming(lines, self.json.as_ref()), skipped);
     }
 
     /// Apply a page reply.
     pub fn apply_page(&mut self, key: &PageKey, lines: Vec<NumberedLogLine>, rows_before: usize) {
-        self.numbered.apply_page(key, incoming(lines), rows_before);
+        self.numbered
+            .apply_page(key, incoming(lines, self.json.as_ref()), rows_before);
     }
 
     /// Record a failed page read.
@@ -1155,11 +1230,7 @@ impl LogBuffer {
             .map(|l| {
                 (
                     l.process,
-                    StoredLog {
-                        timestamp: l.timestamp,
-                        content: sanitize_log_content(&l.content),
-                        source: l.source,
-                    },
+                    StoredLog::new(l.timestamp, &l.content, l.source, self.json.as_ref()),
                 )
             })
             .collect();
@@ -1843,6 +1914,7 @@ mod tests {
                     timestamp: 1000,
                     content: "line 0".to_string(),
                     source: LogSource::Process,
+                    shown: Default::default(),
                 },
             ),
             (
@@ -1851,6 +1923,7 @@ mod tests {
                     timestamp: 2000,
                     content: "line 1".to_string(),
                     source: LogSource::Process,
+                    shown: Default::default(),
                 },
             ),
         ];
@@ -1884,6 +1957,7 @@ mod tests {
                         timestamp: i as u64 * 1000,
                         content: format!("page {}", i),
                         source: LogSource::Process,
+                        shown: Default::default(),
                     },
                 )],
             );

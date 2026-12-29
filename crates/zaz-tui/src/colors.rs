@@ -58,7 +58,7 @@ impl LogColors {
                     .add_modifier(Modifier::DIM),
             ));
         } else {
-            prefix.extend(self.spans(&log.content));
+            prefix.extend(self.spans(log.drawn_text()));
         }
 
         Line::from(prefix)

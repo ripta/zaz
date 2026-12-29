@@ -9,6 +9,7 @@ pub mod daemon;
 mod error;
 mod events;
 pub mod help;
+mod json;
 pub mod logs;
 mod numbered;
 pub mod styles;

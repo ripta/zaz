@@ -64,9 +64,9 @@ Controls how log lines are colorized in the TUI.
 |-------|------|---------|-------|
 | `preserve_ansi` | bool | `true` | Keep the colors a command prints. Disable to rely on `rules` alone. |
 | `rules` | array of `{ pattern, color }` | four built-ins (below) | Pattern-to-color rules, applied in order. See [How rules apply](#how-rules-apply). |
-| `parse_json` | bool | `false` | Not implemented yet, so it has no effect. Neither do the two fields below. |
-| `json_level_field` | string | `"level"` | Reserved for `parse_json`. |
-| `json_message_field` | string | `"msg"` | Reserved for `parse_json`. |
+| `parse_json` | bool | `false` | Show a line that is a JSON object tidied. See [JSON lines](#json-lines). |
+| `json_level_field` | string | `"level"` | The field shown first on a tidied line. |
+| `json_message_field` | string | `"msg"` | The field shown after the level. A line without it shows as it is. |
 
 Setting `rules` in user config **replaces** the built-in defaults. To
 keep the defaults and add your own, copy the four entries below into your
@@ -105,6 +105,46 @@ preserve_ansi = false
 pattern = "(?i)\\bfatal\\b"
 color = "magenta"
 ```
+
+### JSON lines
+
+With `parse_json = true`, the TUI shows a line that is a JSON object as its
+level, its message, and then every other field as `key=value`, in the order of
+the line.
+
+```toml
+[log_colors]
+parse_json = true
+json_message_field = "message"
+```
+
+With that config, this line:
+
+```json
+{"level":"error","message":"disk full","path":"/var"}
+```
+
+shows as:
+
+```text
+error disk full path=/var
+```
+
+- A key or value is shown in JSON quotes when it is empty, or holds a space, a
+  quote, an `=`, or a control character. A level or message is shown bare.
+- Numbers, `true`, `false`, and `null` show as written. An object or array
+  inside the line shows as compact JSON.
+- A newline in a level or message shows as `\n`. Color codes and other escape
+  sequences inside the strings are removed.
+- A repeated level or message field leads with its last value. The earlier ones
+  show as `key=value`.
+- A line with no level field starts at the message.
+- A line that is not one JSON object, or has no message field, shows as it is.
+  So does a JSON object with color codes around it.
+- The rules color the tidied text, and search and filter match it.
+
+Only the TUI tidies lines. The stored logs, and what MCP clients read, stay as
+the command printed them.
 
 ## `[notifications]`
 
