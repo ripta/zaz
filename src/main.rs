@@ -15,10 +15,10 @@ use zaz_config::{
     UserConfig,
 };
 use zaz_daemon::{
-    discover_config_upward, resolve_control_target, resolve_target, resolve_workspace_socket,
-    ApiRequest, ApiResponse, Client, ConfigOrigin, DaemonError, DaemonHost, DaemonLock,
-    DaemonState, DaemonTarget, Engine, EngineCommand, EpochMillis, LockHolder, LockProbe, Recorder,
-    RunRecord, Server, WriterKind,
+    discover_config_upward, end_console_line, resolve_control_target, resolve_target,
+    resolve_workspace_socket, ApiRequest, ApiResponse, Client, ConfigOrigin, ConsoleLog,
+    DaemonError, DaemonHost, DaemonLock, DaemonState, DaemonTarget, Engine, EngineCommand,
+    EpochMillis, LockHolder, LockProbe, Recorder, RunRecord, Server, WriterKind,
 };
 use zaz_mcp::{probe_kind, DaemonKind, McpError};
 use zaz_process::{CancelHandle, DaemonLauncher, LaunchHandle, KILL_GRACE, TERMINATE_GRACE};
@@ -159,6 +159,7 @@ fn init_tracing(
 
             let console_layer = tracing_subscriber::fmt::layer()
                 .event_format(console_format())
+                .with_writer(ConsoleLog::new)
                 .with_ansi(console_color)
                 .log_internal_errors(false);
 
@@ -172,6 +173,7 @@ fn init_tracing(
         // Non-TUI mode without file logging: console only
         (false, None) => {
             tracing_subscriber::fmt()
+                .with_writer(ConsoleLog::new)
                 .with_ansi(console_color)
                 .log_internal_errors(false)
                 .event_format(console_format())
@@ -467,7 +469,12 @@ fn main() {
 
 #[tokio::main]
 async fn run() {
-    let mut exit_code = match try_main().await {
+    let outcome = try_main().await;
+
+    // An error is printed to stderr, which may be the same terminal.
+    end_console_line();
+
+    let mut exit_code = match outcome {
         Ok(()) => 0,
         Err(err) if err.downcast_ref::<StatusNotRunning>().is_some() => 3,
         Err(err) if is_already_running(&err) => {

@@ -158,6 +158,11 @@ also mean unknown, because a daemon that predates the mark reports false for
 every line. Lines stored before the upgrade, or written by an older build, also
 report false.
 
+A line of output longer than 64 KiB comes back as several entries. Each one after
+the first has `continued` set to true, and the field is absent otherwise. Put
+back to back, the entries are the line as printed. A `search` misses a match that
+a split runs through. See [Long lines](cli.md#long-lines).
+
 ### Run records
 
 `zaz_records` reads the stored records of one task, service, or group. See

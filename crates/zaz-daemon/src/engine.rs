@@ -3,6 +3,7 @@
 //! The engine ties together configuration, file watching, and process management.
 
 use crate::api::{LogLine, OutputKind};
+use crate::console::Console;
 use crate::dependency::{DependencyResolver, Gate, Restarting, Standing, Stopping};
 use crate::env::{self, GroupEnv, ProcessRef};
 use crate::evaluate::{self, EvaluatedEnv, Prepared};
@@ -29,9 +30,9 @@ use tokio::sync::{mpsc, watch, Notify};
 use zaz_config::{Config, Group, LogFormat, LogStorageBackend, RestartHold, TaskCommand};
 use zaz_process::{
     describe_signal, output_channel, CancelHandle, CommandEnd, Executor, ExpiredDeadline,
-    GroupRegistry, HookOutputGuard, HookRun, KillAction, LiveSilence, OutputLine, OutputPipes,
-    ProcessError, ReadyPoll, Reservation, RunStop, Service, StopEscalation, KILL_GRACE,
-    TERMINATE_GRACE,
+    GroupRegistry, HookOutputGuard, HookRun, KillAction, LineAssembler, LinePiece, LiveSilence,
+    OutputLine, OutputPipes, ProcessError, ReadyPoll, Reservation, RunStop, Service,
+    StopEscalation, KILL_GRACE, TERMINATE_GRACE,
 };
 use zaz_vars::Context;
 use zaz_watch::{FileEvent, PatternSet, SourceIssue, WatchTicket, Watcher, WatcherConfig};
@@ -189,8 +190,7 @@ impl ServiceOutput {
 /// Read one pipe of a service to its end, sending each line to the log store.
 ///
 /// The pipe is read even when nobody wants the lines. A pipe left unread fills, and the
-/// service then blocks on its next write. So bytes that are not UTF-8 are replaced, not
-/// treated as an error, and a closed log channel does not end the read.
+/// service then blocks on its next write. So a closed log channel does not end the read.
 async fn read_pipe(
     pipe: impl tokio::io::AsyncRead + Unpin,
     process: String,
@@ -202,35 +202,107 @@ async fn read_pipe(
     use tokio::io::AsyncBufReadExt;
 
     let mut reader = tokio::io::BufReader::new(pipe);
-    let mut line = Vec::new();
+    let mut assembler = LineAssembler::new();
     let mut storing = true;
+    let mut reading = true;
 
-    loop {
-        line.clear();
-
-        match reader.read_until(b'\n', &mut line).await {
-            Ok(0) => break,
-            Ok(_) => {}
+    while reading {
+        let piece = match reader.fill_buf().await {
+            Ok([]) => {
+                reading = false;
+                assembler.finish()
+            }
+            Ok(held) => {
+                let (taken, piece) = assembler.take(held);
+                reader.consume(taken);
+                piece
+            }
             Err(e) => {
                 tracing::debug!(process = %process, error = %e, "service pipe read error");
-                break;
+                reading = false;
+                assembler.finish()
             }
-        }
+        };
 
-        let text = String::from_utf8_lossy(&line);
-        let content = text.trim_end();
-        if content.is_empty() || !storing {
-            continue;
+        let line = piece.and_then(|piece| service_line(&process, &group, kind, &silence, piece));
+        if let Some(line) = line.filter(|_| storing) {
+            storing = log_tx.send(line).await.is_ok();
         }
-
-        let log_line = LogLine::process(&process, content)
-            .with_output_kind(kind)
-            .with_group(group.clone())
-            .with_silenced(is_silenced(silence.get(), kind));
-        storing = log_tx.send(log_line).await.is_ok();
     }
 
     tracing::debug!(process = %process, "service pipe reader finished");
+}
+
+/// Read the PTY of a service until it closes, sending each line to the log store. It ends early
+/// once the store is gone.
+fn read_pty(
+    pty: impl std::io::Read,
+    process: &str,
+    group: &str,
+    silence: &LiveSilence,
+    log_tx: &LogSender,
+) {
+    use std::io::BufRead;
+
+    let mut reader = std::io::BufReader::new(pty);
+    let mut assembler = LineAssembler::new();
+    let mut reading = true;
+
+    while reading {
+        let piece = match reader.fill_buf() {
+            Ok([]) => {
+                reading = false;
+                assembler.finish()
+            }
+            Ok(held) => {
+                let (taken, piece) = assembler.take(held);
+                reader.consume(taken);
+                piece
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            // Linux reports a PTY whose other end has closed as an error.
+            Err(e) => {
+                tracing::debug!(process = %process, error = %e, "PTY read error");
+                reading = false;
+                assembler.finish()
+            }
+        };
+
+        let line = piece
+            .and_then(|piece| service_line(process, group, OutputKind::Combined, silence, piece));
+        if line.is_some_and(|line| log_tx.blocking_send(line).is_err()) {
+            break;
+        }
+    }
+
+    tracing::debug!(process = %process, "PTY reader finished");
+}
+
+/// The log line for a line of a service's output, marked by the service's silence now.
+///
+/// A blank line gives none, and the space at the end of a line is dropped. A piece of a split line
+/// is kept as printed, since the space at its end may be in the middle of the line.
+fn service_line(
+    process: &str,
+    group: &str,
+    kind: OutputKind,
+    silence: &LiveSilence,
+    mut piece: LinePiece,
+) -> Option<LogLine> {
+    if piece.split.is_none() {
+        piece.text.truncate(piece.text.trim_end().len());
+        if piece.text.is_empty() {
+            return None;
+        }
+    }
+
+    let line = LogLine::process(process, String::new())
+        .with_output_kind(kind)
+        .with_group(group)
+        .with_silenced(is_silenced(silence.get(), kind))
+        .with_piece(piece);
+
+    Some(line)
 }
 
 /// Whether `silence` hides a line of `kind`.
@@ -311,32 +383,6 @@ struct TaskLogSender {
     held: Option<SharedSilencedRuns>,
 }
 
-/// Where `zaz run-tasks` prints the lines of its own that its user has to see. Process output
-/// reaches the console through the log store, which prints no line the daemon writes.
-#[derive(Clone)]
-struct Console {
-    out: Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>>,
-    format: LogFormat,
-}
-
-impl Console {
-    fn new(out: Box<dyn std::io::Write + Send>, format: LogFormat) -> Self {
-        Self {
-            out: Arc::new(std::sync::Mutex::new(out)),
-            format,
-        }
-    }
-}
-
-fn print_to(console: &Console, line: &LogLine) {
-    let mut out = console
-        .out
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-    echo_line(&mut *out, console.format, line);
-}
-
 type SharedSilencedRuns = Arc<std::sync::Mutex<crate::silenced_runs::SilencedRuns>>;
 
 impl TaskLogSender {
@@ -354,16 +400,6 @@ impl TaskLogSender {
     }
 }
 
-/// Print a line to the console echo. A closed stdout, such as `zaz run-tasks | head`, drops the
-/// line. A drain can run on a reader's thread, where a panic would end the reader and block its
-/// child.
-pub(crate) fn echo_line(out: &mut impl std::io::Write, format: LogFormat, log: &LogLine) {
-    let _ = match format {
-        LogFormat::Json => writeln!(out, "{}", crate::json_line::JsonLine::log(log).render()),
-        LogFormat::Pretty | LogFormat::Plain => writeln!(out, "[{}] {}", log.process, log.content),
-    };
-}
-
 /// The log line for one line of a task's output, marked by the `silence` the task started with.
 fn task_output_line(
     task: &str,
@@ -372,8 +408,14 @@ fn task_output_line(
     line: OutputLine,
 ) -> LogLine {
     let (log_line, kind) = match line {
-        OutputLine::Stdout(content) => (LogLine::stdout(task, content), OutputKind::Stdout),
-        OutputLine::Stderr(content) => (LogLine::stderr(task, content), OutputKind::Stderr),
+        OutputLine::Stdout(piece) => (
+            LogLine::stdout(task, "").with_piece(piece),
+            OutputKind::Stdout,
+        ),
+        OutputLine::Stderr(piece) => (
+            LogLine::stderr(task, "").with_piece(piece),
+            OutputKind::Stderr,
+        ),
     };
 
     log_line
@@ -455,7 +497,7 @@ async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> T
                 let line = warning.line(run.pgid(), ctx.console.is_some());
                 let line = LogLine::daemon(&ctx.task_name, line).with_group(ctx.group_name.clone());
                 if let Some(console) = &ctx.console {
-                    print_to(console, &line);
+                    console.print(&line);
                 }
                 let _ = log_tx.send(line).await;
 
@@ -572,7 +614,7 @@ async fn execute_task(mut ctx: TaskExecutionContext, log_tx: TaskLogSender) -> T
                 let line = format!("warning: process {pid} survived SIGKILL and is left running");
                 let line = LogLine::daemon(&ctx.task_name, line).with_group(ctx.group_name.clone());
                 if let Some(console) = &ctx.console {
-                    print_to(console, &line);
+                    console.print(&line);
                 }
                 let _ = log_tx.send(line).await;
             }
@@ -1290,8 +1332,14 @@ async fn forward_hook_line(
     log_tx: &LogSender,
 ) {
     let (log_line, kind) = match line {
-        OutputLine::Stdout(content) => (LogLine::stdout(name, content), OutputKind::Stdout),
-        OutputLine::Stderr(content) => (LogLine::stderr(name, content), OutputKind::Stderr),
+        OutputLine::Stdout(piece) => (
+            LogLine::stdout(name, "").with_piece(piece),
+            OutputKind::Stdout,
+        ),
+        OutputLine::Stderr(piece) => (
+            LogLine::stderr(name, "").with_piece(piece),
+            OutputKind::Stderr,
+        ),
     };
 
     let _ = log_tx
@@ -2283,11 +2331,8 @@ impl Engine {
                 .with_max_lines_per_process(user_config.log_storage.hot_max_lines_per_process);
 
             if verbose_output {
-                store = store.with_verbose_callback(move |log| {
-                    if !log.silenced {
-                        echo_line(&mut std::io::stdout().lock(), log_format, log);
-                    }
-                });
+                let console = Console::stdout(log_format);
+                store = store.with_verbose_callback(move |log| console.print(log));
             }
 
             let db_path = match user_config.log_storage.backend {
@@ -2361,7 +2406,7 @@ impl Engine {
             warn_after: WARN_AFTER,
             stop_grace: TERMINATE_GRACE,
             show_pending_after: SHOW_PENDING_AFTER,
-            console: task_only.then(|| Console::new(Box::new(std::io::stdout()), log_format)),
+            console: task_only.then(|| Console::stdout(log_format)),
             ledger,
             ledger_pruned_at: Instant::now(),
             pending_tasks: HashMap::new(),
@@ -2635,7 +2680,10 @@ impl Engine {
 
         match source {
             OutputSource::Pty(reader) => {
-                self.spawn_pty_reader(process, Some(group), silence, reader)
+                let log_tx = self.log_store.sender();
+                tokio::task::spawn_blocking(move || {
+                    read_pty(reader, &process, &group, &silence, &log_tx);
+                });
             }
             OutputSource::Pipes(pipes) => {
                 if let Some(stdout) = pipes.stdout {
@@ -2661,56 +2709,6 @@ impl Engine {
                 }
             }
         }
-    }
-
-    /// Spawn a background task to read PTY output and push to logs.
-    fn spawn_pty_reader(
-        &self,
-        process: String,
-        group: Option<String>,
-        silence: LiveSilence,
-        reader: Box<dyn std::io::Read + Send>,
-    ) {
-        use std::io::BufRead;
-
-        let log_tx = self.log_store.sender();
-        tokio::task::spawn_blocking(move || {
-            let mut buf_reader = std::io::BufReader::new(reader);
-            let mut line = String::new();
-
-            loop {
-                line.clear();
-                match buf_reader.read_line(&mut line) {
-                    Ok(0) => break, // EOF
-                    Ok(_) => {
-                        // Trim trailing newline
-                        let content = line.trim_end().to_string();
-                        if !content.is_empty() {
-                            let mut log_line = LogLine::process(&process, content)
-                                .with_silenced(is_silenced(silence.get(), OutputKind::Combined));
-                            if let Some(ref g) = group {
-                                log_line = log_line.with_group(g.clone());
-                            }
-                            // Send to engine for storage
-                            if log_tx.blocking_send(log_line).is_err() {
-                                // Channel closed, engine is shutting down
-                                break;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        tracing::debug!(
-                            process = %process,
-                            error = %e,
-                            "PTY read error"
-                        );
-                        break;
-                    }
-                }
-            }
-
-            tracing::debug!(process = %process, "PTY reader finished");
-        });
     }
 
     /// Process incoming logs from spawned tasks.
@@ -3476,13 +3474,15 @@ impl Engine {
 
         if let Some(run) = run {
             if !completion.success && !self.interrupted {
-                crate::silenced_runs::write_failed_run(
-                    &mut std::io::stdout().lock(),
-                    self.log_format,
-                    &completion.group_name,
-                    &completion.task_name,
-                    &run,
-                );
+                Console::stdout(self.log_format).print_block(|out, format| {
+                    crate::silenced_runs::write_failed_run(
+                        out,
+                        format,
+                        &completion.group_name,
+                        &completion.task_name,
+                        &run,
+                    );
+                });
             }
         }
     }
@@ -3619,6 +3619,10 @@ impl Engine {
                 continue;
             }
 
+            // What the run printed comes first on the console, so that the event cannot break up its
+            // last line.
+            self.drain_task_logs();
+
             tracing::info!(
                 task_id = %completion.task_id,
                 success = %completion.success,
@@ -3640,10 +3644,7 @@ impl Engine {
             if let (Some(console), Some(reason)) = (self.console.clone(), stopped) {
                 // The run's last lines may still be on their way, and they print first.
                 self.drain_task_logs();
-                print_to(
-                    &console,
-                    &LogLine::daemon(&completion.task_name, reason.end_line()),
-                );
+                console.print(&LogLine::daemon(&completion.task_name, reason.end_line()));
             }
 
             // A reload may have removed the task, renamed it, or replaced it with a service of
@@ -10515,14 +10516,15 @@ stop_timeout = "1s"
             }
         }
 
-        echo_line(
+        let mut console = crate::console::OpenLine::default();
+        console.print(
             &mut Closed,
             LogFormat::Pretty,
             &LogLine::stdout("p", "line"),
         );
 
         let mut out = Vec::new();
-        echo_line(&mut out, LogFormat::Pretty, &LogLine::stdout("p", "line"));
+        console.print(&mut out, LogFormat::Pretty, &LogLine::stdout("p", "line"));
         assert_eq!(out, b"[p] line\n");
     }
 
@@ -13265,6 +13267,104 @@ silence = "{silence}"
                 .collect::<Vec<_>>(),
             [("before", false), ("after", true)]
         );
+    }
+
+    /// What a reader of `kind` stores for a service that prints `printed`, then closes its output.
+    async fn stored(
+        kind: OutputKind,
+        silence: zaz_config::Silence,
+        printed: &[u8],
+    ) -> Vec<LogLine> {
+        /// Linux ends the output of a PTY with this error, and macOS with an empty read.
+        struct Closed;
+
+        impl std::io::Read for Closed {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from_raw_os_error(nix::libc::EIO))
+            }
+        }
+
+        let store = crate::log_store::SharedLogStore::new(crate::log_store::LogStore::new());
+        let silence = LiveSilence::new(silence);
+        let sender = store.sender();
+
+        if kind == OutputKind::Combined {
+            let pty = std::io::Read::chain(printed, Closed);
+            read_pty(pty, "s", "g", &silence, &sender);
+        } else {
+            read_pipe(printed, "s".into(), "g".into(), kind, silence, sender).await;
+        }
+
+        store.drain().unwrap();
+        store.get("s", None).unwrap()
+    }
+
+    const EVERY_KIND: [OutputKind; 3] =
+        [OutputKind::Stdout, OutputKind::Stderr, OutputKind::Combined];
+
+    /// Catches a reader that stores a long line whole, one that trims the space at a cut, and one
+    /// that loses the mark.
+    #[tokio::test]
+    async fn a_service_line_past_the_limit_is_stored_in_marked_pieces() {
+        const MAX: usize = zaz_process::MAX_LINE_BYTES;
+
+        let line = "a".repeat(MAX - 9) + &" ".repeat(MAX) + "tail";
+        let printed = format!("before \r\n\r\n{line}\r\nafter");
+
+        for kind in EVERY_KIND {
+            let lines = stored(kind, zaz_config::Silence::None, printed.as_bytes()).await;
+
+            let marks: Vec<bool> = lines.iter().map(|line| line.continued).collect();
+            assert_eq!(marks, [false, false, true, false], "{kind:?}");
+            assert_eq!(lines[0].content, "before", "{kind:?}");
+            assert!(
+                lines[1].content.clone() + &lines[2].content == line,
+                "{kind:?}"
+            );
+            assert_eq!(lines[3].content, "after", "{kind:?}");
+            for line in &lines {
+                assert_eq!(line.group.as_deref(), Some("g"), "{kind:?}");
+                assert_eq!(line.output_kind, kind);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn each_piece_has_the_silence_mark_of_its_stream() {
+        use zaz_config::Silence;
+
+        let printed = "x".repeat(2 * zaz_process::MAX_LINE_BYTES + 1);
+        for kind in EVERY_KIND {
+            for silence in [
+                Silence::None,
+                Silence::All,
+                Silence::Stdout,
+                Silence::Stderr,
+            ] {
+                let lines = stored(kind, silence, printed.as_bytes()).await;
+
+                assert_eq!(lines.len(), 3, "{kind:?} {silence:?}");
+                for line in &lines {
+                    assert_eq!(
+                        line.silenced,
+                        is_silenced(silence, kind),
+                        "{kind:?} {silence:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Catches a PTY reader that stops for good at a byte that is not UTF-8.
+    #[tokio::test]
+    async fn a_byte_that_is_not_utf8_is_replaced_and_the_later_lines_are_stored() {
+        for kind in EVERY_KIND {
+            let printed = b"before\n\xff\nafter\n";
+            let lines = stored(kind, zaz_config::Silence::None, printed).await;
+
+            let text: Vec<&str> = lines.iter().map(|line| line.content.as_str()).collect();
+            assert_eq!(text, ["before", "\u{fffd}", "after"], "{kind:?}");
+        }
     }
 
     /// The tail path, taken with no offset, limit, or search, returns the newest `lines` unmarked

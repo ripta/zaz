@@ -155,7 +155,7 @@ mod testing {
     use crate::app::App;
 
     /// The screen a style draws, one string for each row.
-    pub(super) fn screen(style: &impl StyleRenderer, app: &mut App) -> String {
+    pub(super) fn screen(style: &(impl StyleRenderer + ?Sized), app: &mut App) -> String {
         let backend = ratatui::backend::TestBackend::new(150, 20);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal.draw(|frame| style.draw(frame, app)).unwrap();
@@ -543,6 +543,107 @@ mod tests {
             let mut app = app_with(style, colors.clone(), ReadMode::Numbered, &[DISK_FULL]);
 
             assert_eq!(rows(&mut app)[0].color, Color::Blue, "{style:?}");
+        }
+    }
+
+    /// An app that holds `lines` of the process `p`, each with whether it is continued.
+    fn app_with_pieces(style: TuiStyle, mode: ReadMode, lines: &[(&str, bool)]) -> App {
+        let mut app = app_with(style, json_colors("level", "message"), mode, &[]);
+        let lines = lines
+            .iter()
+            .map(|(text, continued)| {
+                zaz_daemon::LogLine::stdout("p", *text).with_continued(*continued)
+            })
+            .map(crate::daemon::LogLine::from);
+
+        match mode {
+            ReadMode::Numbered => {
+                let numbered = lines
+                    .zip(1..)
+                    .map(|(line, number)| NumberedLogLine { number, line })
+                    .collect();
+                app.logs.apply_follow(numbered, 0);
+            }
+            ReadMode::Legacy => lines.for_each(|line| app.logs.push(line)),
+        }
+
+        app
+    }
+
+    /// Catches a piece that looks like a line of its own, or whose text moves off the column of the
+    /// other lines. The mark is a character, so it does not depend on color.
+    #[test]
+    fn a_continued_piece_has_a_mark_in_place_of_its_timestamp() {
+        let pieces = [("start", false), ("rest", true), ("next", false)];
+        let time = regex::Regex::new(r"\d\d:\d\d:\d\d").unwrap();
+        let date = regex::Regex::new(r"\d{4}-\d\d-\d\d").unwrap();
+
+        for style in STYLES {
+            for mode in MODES {
+                for full in [false, true] {
+                    let mut app = app_with_pieces(style, mode, &pieces);
+                    app.show_full_timestamp = full;
+
+                    let screen = super::testing::screen(&*get_renderer(style), &mut app);
+                    let row = |text: &str| screen.lines().find(|row| row.contains(text)).unwrap();
+                    let column = |text: &str| {
+                        let row = row(text);
+                        row[..row.find(text).unwrap()].chars().count()
+                    };
+
+                    let name = if style == TuiStyle::Full { "[p] " } else { "" };
+                    let context = format!("{style:?} {mode:?} {full}\n{screen}");
+                    assert!(
+                        row("rest").contains(&format!(" \u{21b3} {name}rest")),
+                        "{context}"
+                    );
+                    assert!(!time.is_match(row("rest")), "{context}");
+                    assert!(!date.is_match(row("rest")), "{context}");
+                    assert!(time.is_match(row("next")), "{context}");
+                    assert_eq!(date.is_match(row("next")), full, "{context}");
+                    assert_eq!(screen.matches('\u{21b3}').count(), 1, "{context}");
+                    assert_eq!(column("rest"), column("start"), "{context}");
+                    assert!(screen.contains("(1-3/3)"), "{context}");
+                }
+            }
+        }
+    }
+
+    /// Search and filter look at one piece at a time, so a match across a cut is missed.
+    #[test]
+    fn a_filter_and_a_search_look_at_each_piece_alone() {
+        let pieces = [("one tw", false), ("o three", true)];
+
+        for style in STYLES {
+            for mode in MODES {
+                let mut app = app_with_pieces(style, mode, &pieces);
+                let name = if style == TuiStyle::Full { "*" } else { "p" };
+
+                for (pattern, matches) in [("one", 1), ("three", 1), ("^o", 2), ("two", 0)] {
+                    app.logs.set_filter(pattern).unwrap();
+                    assert_eq!(app.logs.log_total(name), matches, "{mode:?} {pattern}");
+                }
+            }
+        }
+    }
+
+    /// Catches the rest of a line that is tidied because it happens to be JSON of its own.
+    #[test]
+    fn a_continued_piece_is_not_read_as_json() {
+        for mode in MODES {
+            let pieces = [("cut [1,", false), (DISK_FULL, true), (DISK_FULL, false)];
+            let mut app = app_with_pieces(TuiStyle::Full, mode, &pieces);
+
+            let screen = super::testing::screen(&FullStyle, &mut app);
+
+            assert!(
+                screen.contains(&format!("[p] {DISK_FULL}")),
+                "{mode:?}\n{screen}"
+            );
+            assert!(
+                screen.contains("[p] error disk full path=/var"),
+                "{mode:?}\n{screen}"
+            );
         }
     }
 

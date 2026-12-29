@@ -8,6 +8,7 @@ mod error;
 mod executor;
 mod groups;
 mod launcher;
+mod lines;
 mod pty;
 mod pty_command;
 mod pty_helper;
@@ -30,6 +31,7 @@ pub use executor::{
 };
 pub use groups::{GroupGuard, GroupRegistry, Reservation, RunStop};
 pub use launcher::{DaemonLauncher, LaunchHandle};
+pub use lines::{LineAssembler, LinePiece, LineSplit, MAX_LINE_BYTES};
 pub use pty::{ManagedChild, OutputPipes};
 pub use pty_helper::{serve_pty_helper, use_pty_helper};
 pub use reaper::{reap_abandoned, Usage};

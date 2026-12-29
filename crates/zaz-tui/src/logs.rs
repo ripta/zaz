@@ -70,8 +70,8 @@ fn incoming(lines: Vec<NumberedLogLine>, json: Option<&JsonFields>) -> Vec<Incom
         .into_iter()
         .map(|l| Incoming {
             number: l.number,
+            log: StoredLog::new(&l.line, json),
             process: l.line.process,
-            log: StoredLog::new(l.line.timestamp, &l.line.content, l.line.source, json),
         })
         .collect()
 }
@@ -85,6 +85,8 @@ pub struct StoredLog {
     pub content: String,
     /// Source of the log.
     pub source: LogSource,
+    /// Whether the line goes on from an earlier one, as a piece of a long line that was split.
+    pub continued: bool,
     /// Worked out once as the line is stored, since a filter reads every line on each draw.
     pub(crate) shown: Shown,
 }
@@ -102,13 +104,14 @@ pub(crate) enum Shown {
 
 impl StoredLog {
     /// Store a line as it came from the daemon. The daemon's own messages are not parsed, and
-    /// their color codes are not read as colors.
-    fn new(timestamp: u64, raw: &str, source: LogSource, json: Option<&JsonFields>) -> Self {
-        let content = sanitize_log_content(raw);
-        let process = source != LogSource::Daemon;
+    /// their color codes are not read as colors. The rest of a split line is not parsed either,
+    /// since JSON that starts in the middle of a line is no line of JSON.
+    fn new(line: &LogLine, json: Option<&JsonFields>) -> Self {
+        let content = sanitize_log_content(&line.content);
+        let process = line.source != LogSource::Daemon;
 
         let tidied = json
-            .filter(|_| process)
+            .filter(|_| process && !line.continued)
             .and_then(|fields| fields.tidy(&content));
 
         let shown = match tidied {
@@ -125,11 +128,39 @@ impl StoredLog {
         };
 
         Self {
-            timestamp,
+            timestamp: line.timestamp,
             content,
-            source,
+            source: line.source,
+            continued: line.continued,
             shown,
         }
+    }
+
+    /// The estimated memory the line takes, in bytes.
+    pub(crate) fn size(&self) -> usize {
+        let shown = match &self.shown {
+            Shown::AsWritten => 0,
+            Shown::Uncolored(text) | Shown::Tidied(text) => text.len(),
+        };
+
+        std::mem::size_of::<Self>() + self.content.len() + shown
+    }
+
+    /// What stands before the line on the screen: its timestamp, or a mark at the same width for a
+    /// line that goes on from an earlier one.
+    pub(crate) fn time_column<Tz: TimeZone>(
+        &self,
+        reference_day: u64,
+        full: bool,
+        zone: &Tz,
+    ) -> String {
+        let timestamp = self.format_timestamp(reference_day, full, zone);
+        if !self.continued {
+            return timestamp;
+        }
+
+        let width = timestamp.chars().count();
+        format!("{CONTINUED_MARK:>width$}")
     }
 
     /// The text of the line as it is on the screen, which search and filter match.
@@ -235,6 +266,14 @@ fn local_day(local: &NaiveDateTime) -> u64 {
     u64::try_from(days).unwrap_or(0)
 }
 
+/// Shown in place of the timestamp of a line that goes on from an earlier one.
+const CONTINUED_MARK: char = '\u{21b3}';
+
+/// The most memory the lines held for one process take, in bytes. A line can hold 64 KiB, so the
+/// line bound alone would let a process take hundreds of megabytes. Lines of usual length reach
+/// the line bound long before.
+pub(crate) const MAX_BYTES: usize = 32 << 20;
+
 /// Default maximum lines per process.
 pub(crate) const DEFAULT_MAX_LINES: usize = 10_000;
 
@@ -243,6 +282,10 @@ pub const PAGE_SIZE: usize = 200;
 
 /// Maximum number of cached pages per name.
 const MAX_CACHED_PAGES: usize = 10;
+
+/// How many cached pages stay per name, however much memory they take. A view shows at most a few
+/// pages at once, and would fetch one it needs again and again if that page could not stay.
+pub(crate) const MIN_CACHED_PAGES: usize = 4;
 
 /// A log entry returned from paged access.
 #[derive(Debug, Clone)]
@@ -272,6 +315,8 @@ struct PageCache {
     lru_order: VecDeque<usize>,
     /// Maximum number of cached pages.
     max_pages: usize,
+    /// Most bytes the pages take, past [`MIN_CACHED_PAGES`] of them.
+    max_bytes: usize,
     /// Pages currently being fetched.
     pending: HashSet<usize>,
 }
@@ -282,6 +327,7 @@ impl PageCache {
             pages: HashMap::new(),
             lru_order: VecDeque::new(),
             max_pages: MAX_CACHED_PAGES,
+            max_bytes: MAX_BYTES,
             pending: HashSet::new(),
         }
     }
@@ -305,11 +351,21 @@ impl PageCache {
         self.pending.remove(&page_num);
 
         // Evict if over capacity
-        while self.pages.len() > self.max_pages {
+        while self.pages.len() > self.max_pages
+            || (self.pages.len() > MIN_CACHED_PAGES && self.bytes() > self.max_bytes)
+        {
             if let Some(evicted) = self.lru_order.pop_front() {
                 self.pages.remove(&evicted);
             }
         }
+    }
+
+    fn bytes(&self) -> usize {
+        self.pages
+            .values()
+            .flat_map(|page| &page.lines)
+            .map(|(_, log)| log.size())
+            .sum()
     }
 
     /// Get a line from a cached page.
@@ -422,11 +478,15 @@ pub struct LogBuffer {
     offset_failed: HashMap<(String, usize), FailedOffsetPage>,
     /// Logs keyed by process name.
     logs: HashMap<String, VecDeque<StoredLog>>,
-    /// Per process, the timestamp of the newest line the per-process cap dropped. The merged
+    /// Per process, the estimated size of the lines in `logs`.
+    log_bytes: HashMap<String, usize>,
+    /// Per process, the timestamp of the newest line the per-process caps dropped. The merged
     /// tail is complete only above the highest of these.
     evicted_through: HashMap<String, u64>,
     /// Maximum lines to keep per process.
     max_lines: usize,
+    /// Most bytes the lines kept per process take.
+    max_bytes: usize,
     /// Active filter pattern (hides non-matching lines).
     filter: Option<Regex>,
     /// Active search state (highlights and navigates matches).
@@ -478,8 +538,10 @@ impl LogBuffer {
             mode: ReadMode::Numbered,
             offset_failed: HashMap::new(),
             logs: HashMap::new(),
+            log_bytes: HashMap::new(),
             evicted_through: HashMap::new(),
             max_lines: DEFAULT_MAX_LINES,
+            max_bytes: MAX_BYTES,
             filter: None,
             search: None,
             follow_mode: true,
@@ -500,8 +562,10 @@ impl LogBuffer {
             mode: ReadMode::Numbered,
             offset_failed: HashMap::new(),
             logs: HashMap::new(),
+            log_bytes: HashMap::new(),
             evicted_through: HashMap::new(),
             max_lines,
+            max_bytes: MAX_BYTES,
             filter: None,
             search: None,
             follow_mode: true,
@@ -523,42 +587,48 @@ impl LogBuffer {
 
     /// Add a log line for a process.
     pub fn push(&mut self, log: LogLine) {
-        self.store(log.process, log.content, log.timestamp, log.source);
+        self.local_received_total += 1;
+        *self
+            .local_received_counts
+            .entry(log.process.clone())
+            .or_default() += 1;
+
+        let stored = StoredLog::new(&log, self.json.as_ref());
+        let buffer = self.logs.entry(log.process.clone()).or_default();
+        let bytes = self.log_bytes.entry(log.process.clone()).or_default();
+        *bytes += stored.size();
+        buffer.push_back(stored);
+
+        let mut newest_dropped = None;
+        while buffer.len() > self.max_lines || *bytes > self.max_bytes {
+            let Some(dropped) = buffer.pop_front() else {
+                break;
+            };
+            *bytes -= dropped.size();
+            newest_dropped = Some(dropped.timestamp);
+        }
+        if let Some(dropped) = newest_dropped {
+            let mark = self.evicted_through.entry(log.process).or_insert(0);
+            *mark = (*mark).max(dropped);
+        }
     }
 
     /// Add a log line with process, content, timestamp, and source directly.
     pub fn push_line(&mut self, process: &str, content: String, timestamp: u64, source: LogSource) {
-        self.store(process.to_string(), content, timestamp, source);
-    }
-
-    fn store(&mut self, process: String, content: String, timestamp: u64, source: LogSource) {
-        self.local_received_total += 1;
-        *self
-            .local_received_counts
-            .entry(process.clone())
-            .or_default() += 1;
-
-        let buffer = self.logs.entry(process.clone()).or_default();
-        buffer.push_back(StoredLog::new(
+        self.push(LogLine {
             timestamp,
-            &content,
+            process: process.to_string(),
+            group: None,
+            content,
             source,
-            self.json.as_ref(),
-        ));
-
-        let mut newest_dropped = None;
-        while buffer.len() > self.max_lines {
-            newest_dropped = buffer.pop_front().map(|log| log.timestamp);
-        }
-        if let Some(dropped) = newest_dropped {
-            let mark = self.evicted_through.entry(process).or_insert(0);
-            *mark = (*mark).max(dropped);
-        }
+            continued: false,
+        });
     }
 
     /// Clear all logs.
     pub fn clear_all(&mut self) {
         self.logs.clear();
+        self.log_bytes.clear();
         self.evicted_through.clear();
         self.page_caches.clear();
         self.daemon_total_counts.clear();
@@ -574,6 +644,7 @@ impl LogBuffer {
         if let Some(buffer) = self.logs.get_mut(process) {
             buffer.clear();
         }
+        self.log_bytes.remove(process);
         self.evicted_through.remove(process);
         self.page_caches.remove(process);
         self.daemon_total_counts.remove(process);
@@ -1228,10 +1299,8 @@ impl LogBuffer {
         let cached_lines: Vec<(String, StoredLog)> = lines
             .into_iter()
             .map(|l| {
-                (
-                    l.process,
-                    StoredLog::new(l.timestamp, &l.content, l.source, self.json.as_ref()),
-                )
+                let stored = StoredLog::new(&l, self.json.as_ref());
+                (l.process, stored)
             })
             .collect();
 
@@ -1407,6 +1476,67 @@ mod tests {
         assert_eq!(buffer.len_for("server"), 2);
         assert_eq!(buffer.len_for("worker"), 1);
         assert_eq!(buffer.total_len(), 3);
+    }
+
+    /// Catches a line bound that lets pieces of 64 KiB add up to hundreds of megabytes, in the live
+    /// lines or in the pages fetched. The bounds are lowered to keep the test small.
+    #[test]
+    fn huge_lines_are_bounded_by_their_size_in_both_read_modes() {
+        const SIZE: usize = 32 << 10;
+        const BOUND: usize = 11 * SIZE;
+
+        let huge = |n: u64| LogLine {
+            timestamp: n,
+            process: "noisy".to_string(),
+            group: None,
+            content: format!("{n} ") + &"x".repeat(SIZE),
+            source: LogSource::Process,
+            continued: n > 2,
+        };
+        let numbered = |line: LogLine| NumberedLogLine {
+            number: line.timestamp,
+            line,
+        };
+        let small = LogLine {
+            process: "quiet".to_string(),
+            content: "small".to_string(),
+            ..huge(1)
+        };
+
+        let mut legacy = LogBuffer::new();
+        let mut by_number = LogBuffer::new();
+        assert_eq!(legacy.max_bytes, MAX_BYTES);
+        assert_eq!(by_number.numbered.max_bytes, MAX_BYTES);
+        legacy.max_bytes = BOUND;
+        by_number.numbered.max_bytes = BOUND;
+
+        legacy.push(small.clone());
+        by_number.apply_follow(vec![numbered(small)], 0);
+        for n in 2..=40 {
+            legacy.push(huge(n));
+            by_number.apply_follow(vec![numbered(huge(n))], 0);
+        }
+
+        assert_eq!(legacy.len_for("noisy"), 10);
+        assert_eq!(legacy.len_for("quiet"), 1);
+        let newest = legacy.raw_logs("noisy").unwrap().back().unwrap();
+        assert!(newest.content.starts_with("40 "));
+
+        // The daemon still holds what was evicted, so the total stays.
+        assert_eq!(by_number.log_total("*"), 40);
+        by_number.set_filter(".").unwrap();
+        let held = ["noisy", "quiet"].map(|name| by_number.log_total(name));
+        assert_eq!(held, [10, 1], "a filter reads the live lines alone");
+
+        let mut cache = PageCache::new();
+        assert_eq!(cache.max_bytes, MAX_BYTES);
+        cache.max_bytes = BOUND;
+        for page in 0..8 {
+            let line = |n| ("noisy".to_string(), StoredLog::new(&huge(n), None));
+            cache.insert(page, (0..6).map(line).collect());
+        }
+        assert_eq!(cache.pages.len(), MIN_CACHED_PAGES);
+        assert!(cache.has_page(7) && !cache.has_page(3));
     }
 
     #[test]
@@ -1688,6 +1818,7 @@ mod tests {
             group: None,
             content: "Started".to_string(),
             source: LogSource::Process,
+            continued: false,
         });
 
         assert_eq!(buffer.len_for("server"), 1);
@@ -1914,6 +2045,7 @@ mod tests {
                     timestamp: 1000,
                     content: "line 0".to_string(),
                     source: LogSource::Process,
+                    continued: false,
                     shown: Default::default(),
                 },
             ),
@@ -1923,6 +2055,7 @@ mod tests {
                     timestamp: 2000,
                     content: "line 1".to_string(),
                     source: LogSource::Process,
+                    continued: false,
                     shown: Default::default(),
                 },
             ),
@@ -1957,6 +2090,7 @@ mod tests {
                         timestamp: i as u64 * 1000,
                         content: format!("page {}", i),
                         source: LogSource::Process,
+                        continued: false,
                         shown: Default::default(),
                     },
                 )],
@@ -2104,6 +2238,7 @@ mod tests {
                 group: None,
                 content: "old line 0".to_string(),
                 source: LogSource::Process,
+                continued: false,
             },
             LogLine {
                 timestamp: 200,
@@ -2111,6 +2246,7 @@ mod tests {
                 group: None,
                 content: "old line 1".to_string(),
                 source: LogSource::Process,
+                continued: false,
             },
         ];
         buffer.insert_page("server", 0, page_lines, 1000);
@@ -2399,6 +2535,7 @@ mod tests {
                 group: None,
                 content: format!("row {i}"),
                 source: LogSource::Process,
+                continued: false,
             })
             .collect()
     }
@@ -2486,6 +2623,7 @@ mod tests {
             group: None,
             content: format!("{process} {i}"),
             source: LogSource::Process,
+            continued: false,
         };
         let mut rows: Vec<LogLine> = (0..3).map(|i| line(i, "quiet")).collect();
         rows.extend((3..203).map(|i| line(i, "noisy")));

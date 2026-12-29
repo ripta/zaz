@@ -161,8 +161,9 @@ impl SqliteLogStorage {
             let mut stmt = tx
                 .prepare(
                     "INSERT INTO log_entries
-                        (timestamp_ms, process, group_name, source, output_kind, content, silenced)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        (timestamp_ms, process, group_name, source, output_kind, content, silenced,
+                         continued)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 )
                 .map_err(|e| BatchFailure::database(format!("prepare insert: {e}")))?;
             for (index, log) in logs.iter().enumerate() {
@@ -174,6 +175,7 @@ impl SqliteLogStorage {
                     output_kind_to_str(log.output_kind),
                     log.content,
                     log.silenced,
+                    log.continued,
                 ])
                 .map_err(|e| BatchFailure {
                     error: LogStorageError::Write(format!("insert log: {e}")),
@@ -335,7 +337,8 @@ impl SqliteLogStorage {
         };
 
         let select_sql = format!(
-            "SELECT timestamp_ms, process, group_name, source, output_kind, content, silenced
+            "SELECT timestamp_ms, process, group_name, source, output_kind, content, silenced,
+                    continued
              FROM log_entries {where_clause}
              ORDER BY timestamp_ms ASC, id ASC
              LIMIT ?{limit_idx} OFFSET ?{offset_idx}",
@@ -580,9 +583,11 @@ impl SqliteLogStorage {
         };
 
         let collected = if name == "*" {
-            let sql = "SELECT timestamp_ms, process, group_name, source, output_kind, content, silenced
+            let sql = "SELECT timestamp_ms, process, group_name, source, output_kind, content, silenced,
+                              continued
                        FROM (
-                           SELECT id, timestamp_ms, process, group_name, source, output_kind, content, silenced
+                           SELECT id, timestamp_ms, process, group_name, source, output_kind, content,
+                                  silenced, continued
                            FROM log_entries
                            ORDER BY timestamp_ms DESC, id DESC
                            LIMIT ?1
@@ -601,9 +606,11 @@ impl SqliteLogStorage {
             }
             out
         } else {
-            let sql = "SELECT timestamp_ms, process, group_name, source, output_kind, content, silenced
+            let sql = "SELECT timestamp_ms, process, group_name, source, output_kind, content, silenced,
+                              continued
                        FROM (
-                           SELECT id, timestamp_ms, process, group_name, source, output_kind, content, silenced
+                           SELECT id, timestamp_ms, process, group_name, source, output_kind, content,
+                                  silenced, continued
                            FROM log_entries
                            WHERE process = ?1
                            ORDER BY timestamp_ms DESC, id DESC
@@ -756,7 +763,8 @@ fn select_numbered(
     let direction = if newest { "DESC" } else { "ASC" };
     params.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
     let sql = format!(
-        "SELECT timestamp_ms, process, group_name, source, output_kind, content, silenced, id
+        "SELECT timestamp_ms, process, group_name, source, output_kind, content, silenced,
+                continued, id
          FROM log_entries {where_clause}
          ORDER BY id {direction}
          LIMIT ?{}",
@@ -769,7 +777,7 @@ fn select_numbered(
         .query_map(rusqlite::params_from_iter(params.iter()), |row| {
             Ok(NumberedLine {
                 line: row_to_log_line(row)?,
-                number: row.get::<_, i64>(7)?.max(0) as u64,
+                number: row.get::<_, i64>(8)?.max(0) as u64,
             })
         })
         .map_err(|e| LogStorageError::Query(format!("execute select: {e}")))?;
@@ -870,6 +878,7 @@ fn row_to_log_line(row: &rusqlite::Row<'_>) -> rusqlite::Result<LogLine> {
     let output_kind_str: String = row.get(4)?;
     let content: String = row.get(5)?;
     let silenced: bool = row.get(6)?;
+    let continued: bool = row.get(7)?;
 
     let source = parse_source(&source_str).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(
@@ -894,6 +903,8 @@ fn row_to_log_line(row: &rusqlite::Row<'_>) -> rusqlite::Result<LogLine> {
         source,
         output_kind,
         silenced,
+        continued,
+        split: None,
     })
 }
 
@@ -980,7 +991,8 @@ fn apply_pragmas(conn: &Connection) -> Result<(), LogStorageError> {
 /// that names `path`.
 fn migrate(conn: &Connection, path: &Path) -> Result<(), LogStorageError> {
     migrate_versions(conn, path)?;
-    ensure_silenced_column(conn, path)
+    ensure_flag_column(conn, path, "silenced")?;
+    ensure_flag_column(conn, path, "continued")
 }
 
 fn migrate_versions(conn: &Connection, path: &Path) -> Result<(), LogStorageError> {
@@ -1010,24 +1022,26 @@ fn migrate_versions(conn: &Connection, path: &Path) -> Result<(), LogStorageErro
         .map_err(|e| LogStorageError::SchemaInit(format!("commit migration: {e}")))
 }
 
-/// Add `log_entries.silenced` when the table lacks it.
+/// Add the yes-or-no column `name` to `log_entries` when the table lacks it.
 ///
 /// The check before the lock keeps an up-to-date file from taking the write lock on every open.
 /// The check under the lock covers two openers that both saw the column missing. The default
 /// stores 0 for an INSERT that does not name the column, which is what an older build sends.
-fn ensure_silenced_column(conn: &Connection, path: &Path) -> Result<(), LogStorageError> {
-    if has_column(conn, "log_entries", "silenced")? {
+fn ensure_flag_column(conn: &Connection, path: &Path, name: &str) -> Result<(), LogStorageError> {
+    if has_column(conn, "log_entries", name)? {
         return Ok(());
     }
 
-    let tx = begin_immediate(conn, path, "silenced column")?;
-    if !has_column(&tx, "log_entries", "silenced")? {
-        tx.execute_batch("ALTER TABLE log_entries ADD COLUMN silenced INTEGER NOT NULL DEFAULT 0")
-            .map_err(|e| LogStorageError::SchemaInit(format!("add silenced column: {e}")))?;
+    let tx = begin_immediate(conn, path, &format!("{name} column"))?;
+    if !has_column(&tx, "log_entries", name)? {
+        tx.execute_batch(&format!(
+            "ALTER TABLE log_entries ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0"
+        ))
+        .map_err(|e| LogStorageError::SchemaInit(format!("add {name} column: {e}")))?;
     }
 
     tx.commit()
-        .map_err(|e| LogStorageError::SchemaInit(format!("commit silenced column: {e}")))
+        .map_err(|e| LogStorageError::SchemaInit(format!("commit {name} column: {e}")))
 }
 
 fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, LogStorageError> {
@@ -1289,6 +1303,8 @@ mod tests {
             source: LogSource::Process,
             output_kind: OutputKind::Combined,
             silenced: false,
+            continued: false,
+            split: None,
         }
     }
 
@@ -1327,6 +1343,8 @@ mod tests {
                 source: LogSource::Process,
                 output_kind: OutputKind::Stdout,
                 silenced: false,
+                continued: false,
+                split: None,
             },
             LogLine {
                 timestamp: 200,
@@ -1336,6 +1354,8 @@ mod tests {
                 source: LogSource::Daemon,
                 output_kind: OutputKind::Combined,
                 silenced: false,
+                continued: false,
+                split: None,
             },
             LogLine {
                 timestamp: 300,
@@ -1345,6 +1365,8 @@ mod tests {
                 source: LogSource::Process,
                 output_kind: OutputKind::Stderr,
                 silenced: false,
+                continued: false,
+                split: None,
             },
         ];
         storage.push_batch(batch).expect("push_batch");
@@ -2200,6 +2222,91 @@ mod tests {
 
         let second = SqliteLogStorage::open(&path).expect("reopen");
         assert!(has_silenced(&second.conn));
+    }
+
+    /// Catches a write or a read that leaves the mark out. Every way to read a line goes through
+    /// its own SELECT.
+    #[test]
+    fn the_continued_mark_is_stored_and_read_back_by_every_read() {
+        let mut storage = SqliteLogStorage::open_in_memory().expect("open");
+        storage
+            .push_batch(vec![
+                line(100, "web", None, "first"),
+                line(100, "web", None, "second").with_continued(true),
+            ])
+            .expect("push");
+
+        let page = NumberedRead::Page {
+            process: None,
+            after: Some(0),
+            before: None,
+            limit: 10,
+            exclude_silenced: false,
+        };
+        let numbered = storage.read_numbered(&page).expect("page");
+        let numbers: Vec<u64> = numbered.lines.iter().map(|l| l.number).collect();
+        assert_eq!(numbers, [1, 2]);
+
+        for (read, lines) in [
+            ("page", numbered.lines.into_iter().map(|l| l.line).collect()),
+            ("query", storage.query(LogQuery::all()).expect("query").logs),
+            ("get one", storage.get("web", None).expect("get")),
+            ("get all", storage.get("*", None).expect("get")),
+        ] {
+            let lines: Vec<LogLine> = lines;
+            let marks: Vec<bool> = lines.iter().map(|l| l.continued).collect();
+            assert_eq!(marks, [false, true], "{read}");
+        }
+    }
+
+    /// The file of the build before this one has `silenced` and not `continued`.
+    #[test]
+    fn a_file_without_the_continued_column_gains_it_and_serves_an_older_build() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("logs.sqlite3");
+        write_v1_file(&path);
+        let older = Connection::open(&path).expect("open as the older build");
+        older
+            .execute_batch("ALTER TABLE log_entries ADD COLUMN silenced INTEGER NOT NULL DEFAULT 0")
+            .expect("the older build's column");
+
+        let mut storage = SqliteLogStorage::open(&path).expect("open");
+        assert!(has_column(&storage.conn, "log_entries", "continued").expect("columns"));
+        assert_eq!(user_version(&storage.conn), 1);
+        storage
+            .push(line(2_000, "new", None, "piece").with_continued(true))
+            .expect("push");
+
+        older
+            .execute(
+                "INSERT INTO log_entries
+                    (timestamp_ms, process, group_name, source, output_kind, content, silenced)
+                 VALUES (3000, 'older', NULL, 'process', 'stdout', 'whole', 1)",
+                (),
+            )
+            .expect("the older build's INSERT");
+        let read: i64 = older
+            .query_row(
+                "SELECT COUNT(content) FROM log_entries WHERE silenced = 0",
+                (),
+                |row| row.get(0),
+            )
+            .expect("the older build's SELECT");
+        assert_eq!(read, 2);
+
+        let rows = storage.query(LogQuery::all()).expect("query").logs;
+        let marks: Vec<(&str, bool)> = rows
+            .iter()
+            .map(|l| (l.content.as_str(), l.continued))
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                ("from the first build", false),
+                ("piece", true),
+                ("whole", false)
+            ]
+        );
     }
 
     #[test]

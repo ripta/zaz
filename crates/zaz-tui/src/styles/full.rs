@@ -496,7 +496,7 @@ impl FullStyle {
                 Some(paged) => {
                     let is_match = app.logs.is_search_match(paged.log.shown_text());
 
-                    let timestamp = paged.log.format_timestamp(
+                    let timestamp = paged.log.time_column(
                         reference_day,
                         app.show_full_timestamp,
                         &chrono::Local,

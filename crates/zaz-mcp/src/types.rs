@@ -968,6 +968,12 @@ pub struct LogEntry {
     /// mark reports false for every line.
     #[serde(default)]
     pub silenced: bool,
+    /// True when this goes on from an earlier entry, because the process printed a line of more
+    /// than 64 KiB and it was split. Absent otherwise. The pieces put back to back are the line as
+    /// printed. The piece before this one is the closest earlier entry with the same process,
+    /// group, and output_kind.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continued: bool,
     /// The log content.
     pub content: String,
 }
@@ -1417,6 +1423,7 @@ impl From<&LogLine> for LogEntry {
             source: line.source.into(),
             output_kind: line.output_kind.into(),
             silenced: line.silenced,
+            continued: line.continued,
             content: line.content.clone(),
         }
     }
@@ -2110,6 +2117,12 @@ mod tests {
         assert_eq!(value["silenced"], serde_json::json!(true));
         let shown = serde_json::to_value(&entry).unwrap();
         assert_eq!(shown["silenced"], serde_json::json!(false));
+        assert!(shown.get("continued").is_none(), "{shown}");
+
+        let piece = LogEntry::from(&LogLine::stdout("server", "rest").with_continued(true));
+        let value = serde_json::to_value(&piece).unwrap();
+        assert_eq!(value["continued"], serde_json::json!(true));
+        assert_eq!(value["output_kind"], serde_json::json!("stdout"));
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! its own buffer here, keyed by group and task, since two groups can hold tasks of one name.
 
 use crate::api::LogLine;
+use crate::console::OpenLine;
 use crate::log_store::LogStore;
 use std::collections::{HashMap, VecDeque};
 use zaz_config::LogFormat;
@@ -98,7 +99,7 @@ impl SilencedRuns {
 /// A run that held no lines and dropped none prints nothing, since a header with no lines under it
 /// says nothing. A closed stdout, such as `zaz run-tasks | head`, drops the output.
 pub(crate) fn write_failed_run(
-    out: &mut impl std::io::Write,
+    out: &mut (impl std::io::Write + ?Sized),
     format: LogFormat,
     group: &str,
     task: &str,
@@ -116,16 +117,19 @@ pub(crate) fn write_failed_run(
     let header =
         format!("task '{task}' in group '{group}' failed. Its silenced output follows{dropped}");
 
+    let mut open = OpenLine::default();
+
     if format == LogFormat::Json {
         let header = LogLine::daemon(task, header).with_group(group);
-        crate::engine::echo_line(out, format, &header);
+        open.print(out, format, &header);
     } else {
         let _ = writeln!(out, "--- {header} ---");
     }
 
     for line in &run.lines {
-        crate::engine::echo_line(out, format, line);
+        open.print(out, format, line);
     }
+    open.end(out);
 }
 
 #[cfg(test)]
@@ -212,6 +216,34 @@ mod tests {
             text,
             "--- task 't' in group 'g' failed. Its silenced output follows, the oldest 12 lines were dropped ---\n[t] kept\n"
         );
+    }
+
+    /// The bound may have dropped the start of a split line, so its rest gets a prefix too.
+    #[test]
+    fn a_long_silenced_line_prints_joined_and_ends_with_a_newline() {
+        let printed = "x".repeat(2 * zaz_process::MAX_LINE_BYTES + 3);
+        let mut assembler = zaz_process::LineAssembler::new();
+        let mut rest = printed.as_bytes();
+        let mut run = HeldRun::default();
+        while !rest.is_empty() {
+            let (taken, piece) = assembler.take(rest);
+            rest = &rest[taken..];
+            run.lines
+                .extend(piece.map(|piece| line("g", "t", "").with_piece(piece)));
+        }
+
+        for (dropped, length) in [(0, 2 * zaz_process::MAX_LINE_BYTES), (1, 64 * 1024)] {
+            let mut out = Vec::new();
+            write_failed_run(&mut out, LogFormat::Pretty, "g", "t", &run);
+            let text = String::from_utf8(out).unwrap();
+
+            let block = text.split_once(" ---\n").unwrap().1;
+            assert!(
+                block == format!("[t] {}\n", &printed[..length]),
+                "{dropped}"
+            );
+            run.lines.pop_front();
+        }
     }
 
     #[test]

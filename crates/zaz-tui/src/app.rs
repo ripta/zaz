@@ -1246,6 +1246,7 @@ mod tests {
                     group: None,
                     content: format!("{process} line {number}"),
                     source: LogSource::Process,
+                    continued: false,
                 },
             })
             .collect()
@@ -1605,6 +1606,7 @@ mod tests {
                 group: None,
                 content: format!("web line {n}"),
                 source: LogSource::Process,
+                continued: false,
             })
             .collect();
         app.apply_log_event(

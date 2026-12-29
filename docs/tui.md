@@ -113,6 +113,11 @@ changes which lines show.
 - **Scrolling** fetches pages of 200 lines by number, for the all-process view
   and for each pane alike. A line that has not arrived yet shows as
   `Loading...`. A pane fetches the lines a gap left out when scrolled to them.
+- **A long line** of more than 64 KiB shows as several rows, since the daemon
+  [stores it in pieces](cli.md#long-lines). Each row after the first has `↳` in
+  place of its timestamp. Rows of other processes can come in between.
+- **Memory** is bounded. The TUI holds up to 10,000 lines of each process, and up
+  to 32 MB of them. It fetches older lines again when you scroll to them.
 - **A log read that fails** keeps the lines on screen and shows the error at the
   bottom of the log view. The error stays until a read succeeds, and the view
   then resumes following. A page that fails, or is lost to a dropped
@@ -242,6 +247,9 @@ mark. Color codes are not part of that text. With
 its tidied form. Patterns are case-sensitive by default; prefix with `(?i)` for
 case-insensitive matching. Invalid regexes do not enter filter / search
 state; the TUI sets a status-bar error instead.
+
+A line longer than 64 KiB is matched one row at a time. A match that runs from
+one row into the next is missed, and `^` and `$` match at the ends of each row.
 
 | Key | Action |
 |-----|--------|

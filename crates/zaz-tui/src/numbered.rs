@@ -13,10 +13,10 @@
 //! - Everything else is unknown. A view fetches the unknown range it needs to show.
 //!
 //! The tail is always a suffix of the daemon's order. The start marker moves forward when a
-//! burst makes the tail restart after a gap, and when the per-process cap evicts a line.
+//! burst makes the tail restart after a gap, and when a per-process cap evicts a line.
 
 use crate::daemon::PageKey;
-use crate::logs::{PagedLogEntry, StoredLog, PAGE_SIZE};
+use crate::logs::{PagedLogEntry, StoredLog, MAX_BYTES, MIN_CACHED_PAGES, PAGE_SIZE};
 use regex::Regex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -64,6 +64,12 @@ struct Segment {
     /// How many rows of the same name the daemon held below the first line, when known.
     rows_before: Option<usize>,
     lines: Vec<SegLine>,
+}
+
+impl Segment {
+    fn bytes(&self) -> usize {
+        self.lines.iter().map(|line| line.log.size()).sum()
+    }
 }
 
 /// What a clear hid.
@@ -204,6 +210,9 @@ pub struct NumberedView {
 #[derive(Debug)]
 pub(crate) struct NumberedLogs {
     max_lines: usize,
+    /// Most bytes the live lines of one process take, and the segments of one view past the first
+    /// [`MIN_CACHED_PAGES`].
+    pub(crate) max_bytes: usize,
     procs: HashMap<String, VecDeque<Held>>,
     /// The number from which the live lines are complete. `None` before the first read.
     live_from: Option<u64>,
@@ -229,6 +238,7 @@ impl NumberedLogs {
     pub(crate) fn new(max_lines: usize) -> Self {
         Self {
             max_lines,
+            max_bytes: MAX_BYTES,
             procs: HashMap::new(),
             live_from: None,
             evicted: HashMap::new(),
@@ -332,19 +342,28 @@ impl NumberedLogs {
         self.tail_rows_before = rows_through + skipped;
     }
 
-    /// Drop each process's oldest lines past the cap, and move the start marker past them.
+    /// Drop each process's oldest lines past the caps on lines and bytes, and move the start marker
+    /// past them.
     fn evict(&mut self) {
-        if self.procs.values().all(|b| b.len() <= self.max_lines) {
+        let size = |lines: &VecDeque<Held>| lines.iter().map(|h| h.log.size()).sum::<usize>();
+        let fits = |b: &VecDeque<Held>| b.len() <= self.max_lines && size(b) <= self.max_bytes;
+        if self.procs.values().all(fits) {
             return;
         }
 
         let before = self.live_len(ALL);
         let max_lines = self.max_lines;
+        let max_bytes = self.max_bytes;
         for (name, buffer) in self.procs.iter_mut() {
             let mut popped = 0;
             let mut newest_popped = None;
-            while buffer.len() > max_lines {
-                newest_popped = buffer.pop_front().map(|h| h.number);
+            let mut bytes = size(buffer);
+            while buffer.len() > max_lines || bytes > max_bytes {
+                let Some(held) = buffer.pop_front() else {
+                    break;
+                };
+                bytes -= held.log.size();
+                newest_popped = Some(held.number);
                 popped += 1;
             }
             if let Some(number) = newest_popped {
@@ -439,11 +458,16 @@ impl NumberedLogs {
     }
 
     fn push_segment(&mut self, name: &str, segment: Segment) {
+        let max_bytes = self.max_bytes;
         let segments = self.segments.entry(name.to_string()).or_default();
         segments.retain(|s| !(s.lo == segment.lo && s.hi == segment.hi));
         segments.push(segment);
-        while segments.len() > MAX_SEGMENTS {
-            segments.remove(0);
+
+        let mut bytes: usize = segments.iter().map(Segment::bytes).sum();
+        while segments.len() > MAX_SEGMENTS
+            || (segments.len() > MIN_CACHED_PAGES && bytes > max_bytes)
+        {
+            bytes -= segments.remove(0).bytes();
         }
     }
 

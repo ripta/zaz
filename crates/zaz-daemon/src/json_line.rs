@@ -28,6 +28,10 @@ pub struct JsonLine<'a> {
     process: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<OutputKind>,
+
+    /// The line goes on from an earlier one of the same process and stream.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    continued: bool,
     message: &'a str,
     #[serde(skip_serializing_if = "Map::is_empty")]
     fields: Map<String, Value>,
@@ -51,6 +55,7 @@ impl<'a> JsonLine<'a> {
             group: None,
             process: None,
             stream: None,
+            continued: false,
             message,
             fields,
         }
@@ -69,6 +74,7 @@ impl<'a> JsonLine<'a> {
             group: log.group.as_deref(),
             process: Some(&log.process),
             stream: is_output.then_some(log.output_kind),
+            continued: log.continued,
             message: &log.content,
             fields: Map::new(),
         }
