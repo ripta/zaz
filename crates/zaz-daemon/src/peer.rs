@@ -6,7 +6,8 @@
 //! says that no daemon runs.
 
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::net::UnixDatagram;
 use std::path::Path;
 
 use nix::fcntl::AtFlags;
@@ -28,8 +29,12 @@ pub enum SocketReason {
     Denied { owner: Option<u32> },
     /// A directory on the way to the socket cannot be searched.
     DeniedByDirectory,
-    /// A server listens and its backlog is full. Only Linux tells this apart from no listener.
+    /// A server listens and its backlog is full.
     Busy,
+    /// A process has the socket open, and a start got no answer from it.
+    InUse,
+    /// The path names something other than a socket.
+    NotASocket,
 }
 
 impl SocketReason {
@@ -60,6 +65,13 @@ impl SocketReason {
                 "{socket} has a server that is too busy to accept a connection, so zaz leaves it \
                  alone"
             ),
+            Self::InUse => format!(
+                "{socket} is open in a process that does not answer as a daemon, so zaz will not \
+                 take it over"
+            ),
+            Self::NotASocket => {
+                format!("{socket} exists and is not a socket, so zaz will not replace it")
+            }
         }
     }
 }
@@ -166,6 +178,52 @@ pub(crate) fn check_server(
     }
 }
 
+/// Whether a process has the socket at `path` open.
+///
+/// A stream connect cannot say. macOS refuses one to a full backlog exactly as it refuses one to a
+/// socket file that a dead server left. A datagram connect can. The system looks up the socket's
+/// owner, then compares the types, and only a socket that is open has a type to differ in. The
+/// server never sees the attempt.
+pub(crate) fn is_open(path: &Path) -> io::Result<bool> {
+    match UnixDatagram::unbound()?.connect(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.raw_os_error() == Some(nix::libc::EPROTOTYPE) => Ok(true),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Check that a daemon may remove what is at `socket` and bind there. Only a missing path and a
+/// socket that no process has open pass.
+pub(crate) fn check_replaceable(socket: &Path, own_uid: u32) -> Result<(), DaemonError> {
+    match std::fs::metadata(socket) {
+        Ok(found) if !found.file_type().is_socket() => {
+            return Err(refusal(socket, SocketReason::NotASocket, own_uid))
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(connect_error(socket, e, own_uid)),
+    }
+
+    match is_open(socket) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(refusal(socket, SocketReason::InUse, own_uid)),
+        Err(e) => Err(connect_error(socket, e, own_uid)),
+    }
+}
+
+/// The refusal of a server whose backlog is full.
+pub(crate) fn busy(socket: &Path, own_uid: u32) -> DaemonError {
+    refusal(socket, SocketReason::Busy, own_uid)
+}
+
 /// What a failed connect to `socket` means. A denied one is a refusal, since a daemon may well be
 /// there. One that finds the backlog full is a refusal too, since a server is there.
 pub(crate) fn connect_error(socket: &Path, source: io::Error, own_uid: u32) -> DaemonError {
@@ -176,7 +234,7 @@ pub(crate) fn connect_error(socket: &Path, source: io::Error, own_uid: u32) -> D
 
     match source.kind() {
         io::ErrorKind::PermissionDenied => {}
-        io::ErrorKind::WouldBlock => return refusal(socket, SocketReason::Busy, own_uid),
+        io::ErrorKind::WouldBlock => return busy(socket, own_uid),
         _ => return unreached(source),
     }
 
@@ -223,6 +281,8 @@ fn advice(socket: &Path, reason: &SocketReason, own_uid: u32) -> String {
         SocketReason::PeerUnknown(_) | SocketReason::Busy => {
             format!("Run the command again, or {ELSEWHERE}")
         }
+        SocketReason::InUse => format!("Stop that process first, or {ELSEWHERE}"),
+        SocketReason::NotASocket => format!("Check the path, or {ELSEWHERE}"),
     }
 }
 
@@ -423,24 +483,44 @@ mod tests {
         );
     }
 
-    /// The same through a real full backlog. A backlog of 0 holds one pending connection, and
-    /// nothing here accepts it. macOS refuses such a connect outright.
-    #[cfg(target_os = "linux")]
+    /// The same through a real full backlog, which macOS answers as it does for a dead socket.
+    /// Nothing here accepts a connection.
     #[tokio::test]
     async fn a_full_backlog_is_a_busy_server() {
         let temp = TempDir::new().unwrap();
         let socket = temp.path().join("x.sock");
         let unbound = tokio::net::UnixSocket::new_stream().unwrap();
         unbound.bind(&socket).unwrap();
-        let _listener = unbound.listen(0).unwrap();
-        let _pending = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        let _listener = unbound.listen(1).unwrap();
+        let mut pending = Vec::new();
+        while let Ok(stream) = UnixStream::connect(&socket).await {
+            pending.push(stream);
+            assert!(pending.len() < 100, "the backlog never filled");
+        }
 
         let refused = crate::server::Client::connect(&socket).await.err();
 
         assert!(
-            refused.as_ref().is_some_and(DaemonError::is_refusal),
+            refused.as_ref().is_some_and(DaemonError::is_busy_refusal),
             "{refused:?}"
         );
+    }
+
+    /// Catches a start that is stopped by the socket file a killed daemon left.
+    #[tokio::test]
+    async fn a_dead_servers_socket_is_replaceable_and_unreachable() {
+        let temp = TempDir::new().unwrap();
+        let socket = temp.path().join("x.sock");
+        drop(UnixListener::bind(&socket).unwrap());
+
+        let unreached = crate::server::Client::connect(&socket).await.err();
+
+        assert!(
+            matches!(unreached, Some(DaemonError::Connect { .. })),
+            "{unreached:?}"
+        );
+        check_replaceable(&socket, own_uid()).unwrap();
+        check_replaceable(&temp.path().join("missing.sock"), own_uid()).unwrap();
     }
 
     #[test]

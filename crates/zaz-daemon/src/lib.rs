@@ -55,8 +55,8 @@ pub use records::{
 };
 pub use run_record::{RunRecord, SpawnedGroup};
 pub use server::{
-    discover_config_upward, discover_workspace_root_upward, resolve_target,
-    resolve_workspace_socket, socket_path_for_config, Client, Server,
+    discover_config_upward, discover_workspace_root_upward, resolve_control_target, resolve_target,
+    resolve_workspace_socket, socket_path_for_config, Client, Replies, Server,
 };
 pub use state::{
     DaemonState, DaemonStatus, GroupState, GroupStatus, LoadError, MemberError, MemberState,

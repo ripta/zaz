@@ -33,9 +33,9 @@ use zaz_process::LaunchHandle;
 use crate::member_target::resolve_member_target;
 use crate::signals::ShutdownSignals;
 use crate::startup::{
-    busy_note, check_daemon_availability, find_daemon, lock_socket, reap_spawned, request_shutdown,
-    shut_down_spawned, wait_for_first_reply, wait_for_winner, DaemonAvailability, FirstReply,
-    DAEMON_READY_ATTEMPTS, DAEMON_READY_INTERVAL,
+    ask_spawned_to_stop, busy_note, check_daemon_availability, find_daemon, lock_socket,
+    reap_spawned, request_shutdown, shut_down_spawned, wait_for_first_reply, wait_for_winner,
+    DaemonAvailability, FirstReply, DAEMON_READY_ATTEMPTS, DAEMON_READY_INTERVAL,
 };
 
 /// How long the aggregate waits for one member's `Status`. Control verbs are not bounded.
@@ -461,7 +461,9 @@ impl Supervisor {
 
         let socket = member.socket_path.clone();
         match member.handle.take() {
-            Some(mut handle) => shut_down_spawned(&socket, &mut handle).await,
+            Some(mut handle) => {
+                shut_down_spawned(&socket, &mut handle).await;
+            }
             None => {
                 request_shutdown(&socket).await;
             }
@@ -475,8 +477,8 @@ impl Supervisor {
     /// running, honoring adopt's "don't kill" intent.
     ///
     /// Every member is asked to shut down before any is waited on, so the members stop side by
-    /// side. Each is then given the time it asked for. A member is killed only once that time has
-    /// run out, since an un-reaped child reparents to init when this supervisor exits.
+    /// side. Each is then given the time it asked for, and is killed only once that has run out.
+    /// A member that named no time is never killed. It finishes stopping after this supervisor exits.
     async fn detach_all(&mut self) {
         let members = std::mem::take(&mut self.members);
         let mut stopping = Vec::new();
@@ -486,14 +488,19 @@ impl Supervisor {
                 continue;
             }
 
-            let deadline = request_shutdown(&member.socket_path).await;
-            stopping.push((member, deadline));
+            match member.handle {
+                Some(mut handle) => {
+                    let stop = ask_spawned_to_stop(&member.socket_path, &mut handle).await;
+                    stopping.push((member.socket_path, handle, stop));
+                }
+                None => {
+                    request_shutdown(&member.socket_path).await;
+                }
+            }
         }
 
-        for (mut member, deadline) in stopping {
-            if let Some(mut handle) = member.handle.take() {
-                reap_spawned(&member.socket_path, &mut handle, deadline).await;
-            }
+        for (socket_path, mut handle, stop) in stopping {
+            reap_spawned(&socket_path, &mut handle, stop).await;
         }
     }
 
@@ -617,8 +624,18 @@ impl Supervisor {
             }
 
             let config_path = self.members[index].config_path.clone();
-            if let Some(mut handle) = self.members[index].handle.take() {
-                let _ = handle.kill();
+            let member = &mut self.members[index];
+            if let Some(handle) = member.handle.as_mut() {
+                // Its services must stop before another daemon starts them again.
+                if !shut_down_spawned(&member.socket_path, handle).await {
+                    let error = format!(
+                        "its daemon (pid {}) does not answer, and is still running after SIGTERM",
+                        handle.id()
+                    );
+                    tried.push((config_path, Err(error)));
+                    continue;
+                }
+                member.handle = None;
             }
 
             match self.attach(&config_path).await {
@@ -1191,10 +1208,14 @@ impl Supervisor {
                 }
             }
 
-            let _ = done.send(ReloadDone {
+            let reload = ReloadDone {
                 response_tx,
                 outcomes,
-            });
+            };
+            if let Err(stopped) = done.send(reload) {
+                let refusal = ApiResponse::refused_shutting_down();
+                let _ = stopped.0.response_tx.send(refusal);
+            }
         });
     }
 
@@ -1411,6 +1432,22 @@ async fn answer_queued_requests(
     false
 }
 
+/// Answer every request that is still queued once the supervisor has stopped taking them, and take no
+/// more.
+async fn refuse_queued(supervisor: &Supervisor, command_rx: &mut mpsc::Receiver<EngineCommand>) {
+    command_rx.close();
+
+    while let Ok(command) = command_rx.try_recv() {
+        if matches!(command.request, ApiRequest::Shutdown) {
+            supervisor.answer_command(command).await;
+            continue;
+        }
+
+        let refusal = ApiResponse::refused_shutting_down();
+        let _ = command.response_tx.send(refusal);
+    }
+}
+
 /// Run a workspace supervisor in the foreground. Mirrors `run_daemon`: refuse a
 /// live workspace socket, bind, attach the members, then serve a control surface
 /// (`Status` for readiness, reloads, restarts, and `Shutdown` to tear the set down).
@@ -1469,6 +1506,7 @@ pub(crate) async fn run_supervisor(
     let (command_tx, mut command_rx) = mpsc::channel::<EngineCommand>(32);
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
     let server = Server::bind(socket_path, &lock, command_tx, shutdown_tx).await?;
+    let replies = server.replies();
     let server_handle = tokio::spawn(async move {
         if let Err(e) = server.run().await {
             tracing::error!(error = %e, "server error");
@@ -1496,7 +1534,9 @@ pub(crate) async fn run_supervisor(
     if !shutdown_requested {
         if let Err(e) = supervisor.check_token_uniqueness() {
             server_handle.abort();
+            refuse_queued(&supervisor, &mut command_rx).await;
             supervisor.detach_all().await;
+            replies.finish().await;
             return Err(e);
         }
 
@@ -1543,7 +1583,15 @@ pub(crate) async fn run_supervisor(
     }
 
     server_handle.abort();
+    refuse_queued(&supervisor, &mut command_rx).await;
+    reload_rx.close();
+    while let Ok(done) = reload_rx.try_recv() {
+        let refusal = ApiResponse::refused_shutting_down();
+        let _ = done.response_tx.send(refusal);
+    }
+
     supervisor.detach_all().await;
+    replies.finish().await;
 
     tracing::info!("workspace shutdown complete");
 

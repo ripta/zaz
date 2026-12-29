@@ -1,9 +1,9 @@
 //! The daemon a command is addressing, carrying the provenance of every path in it.
 
-use crate::server::socket_path_for_config;
+use crate::server::{socket_path_for_config, workspace_socket};
 use std::path::{Path, PathBuf};
 
-/// How a config path reached the resolver.
+/// How a config path, or a workspace root, reached the resolver.
 ///
 /// Operator-facing messages annotate the values zaz derived and echo the ones the
 /// operator typed, so the origin decides whether a message explains where the
@@ -22,11 +22,12 @@ pub enum ConfigOrigin {
 
 /// The daemon a command is addressing.
 ///
-/// The two variants are the two ways a socket is arrived at, and they differ in
+/// The variants are the ways a socket is arrived at, and they differ in
 /// what a message about the daemon can say. An operator who passes `--socket`
 /// named the address outright, so there is nothing to explain and no config in
 /// play. Every other route derives the socket from a config file, which is the
-/// artifact the operator wrote and can open.
+/// artifact the operator wrote and can open, or from a workspace root, which has
+/// no config of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonTarget {
     /// The operator named the socket with `--socket`. Nothing was derived.
@@ -36,6 +37,13 @@ pub enum DaemonTarget {
     ForConfig {
         socket: PathBuf,
         config: PathBuf,
+        origin: ConfigOrigin,
+    },
+
+    /// The socket of the supervisor of the workspace at `root`.
+    Workspace {
+        socket: PathBuf,
+        root: PathBuf,
         origin: ConfigOrigin,
     },
 }
@@ -59,26 +67,36 @@ impl DaemonTarget {
         }
     }
 
+    /// Target for the supervisor of the workspace at `root`.
+    pub fn workspace(root: PathBuf, origin: ConfigOrigin) -> Self {
+        Self::Workspace {
+            socket: workspace_socket(&root),
+            root,
+            origin,
+        }
+    }
+
     /// The socket to connect to.
     pub fn socket(&self) -> &Path {
         match self {
             Self::Explicit { socket } => socket,
             Self::ForConfig { socket, .. } => socket,
+            Self::Workspace { socket, .. } => socket,
         }
     }
 
-    /// The config the socket was derived from, or `None` for an explicit socket.
+    /// The config the socket was derived from, or `None` for an explicit socket or a workspace.
     pub fn config(&self) -> Option<&Path> {
         match self {
-            Self::Explicit { .. } => None,
+            Self::Explicit { .. } | Self::Workspace { .. } => None,
             Self::ForConfig { config, .. } => Some(config),
         }
     }
 
-    /// How the config was obtained, or `None` for an explicit socket.
+    /// How the config was obtained, or `None` for an explicit socket or a workspace.
     pub fn config_origin(&self) -> Option<ConfigOrigin> {
         match self {
-            Self::Explicit { .. } => None,
+            Self::Explicit { .. } | Self::Workspace { .. } => None,
             Self::ForConfig { origin, .. } => Some(*origin),
         }
     }

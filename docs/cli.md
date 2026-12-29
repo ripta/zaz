@@ -180,8 +180,8 @@ under [zaz (default, TUI mode)](#zaz-default-tui-mode). A subcommand ignores the
 
 ## Socket and config resolution
 
-Every subcommand resolves the same way, whether it loads the config or only
-addresses a daemon:
+Every subcommand resolves a project the same way, whether it loads the config or
+only addresses a daemon:
 
 1. If `--config <PATH>` is passed, that file is the config. If
    `--socket <PATH>` is passed, that path is the socket verbatim. Explicit
@@ -209,6 +209,19 @@ A workspace supervisor follows the same `.zaz/` convention one level up: it
 binds `<workspace-root>/.zaz/daemon.sock`, where the workspace root is the
 nearest ancestor directory that holds a `.zaz/` directory but no `zaz.toml`
 or `zaz.json` of its own.
+
+`zaz status`, `zaz stop`, `zaz reload`, `zaz show-env`, `zaz restart-group`, and
+`zaz restart-process` look for a workspace root in the same walk as the config.
+The nearest match wins:
+
+- A directory with a config is a project, and the command addresses its daemon.
+  A command run inside a member's directory reaches that member.
+- A directory with a `.zaz/` directory and no config is a workspace root, and
+  the command addresses its supervisor. When none is running, the command says
+  so. It never goes on to a project above the workspace.
+
+Every other command looks only for a config, and passes over a workspace root.
+`zaz mcp` reaches a supervisor only through `--socket`.
 
 `docs/mcp.md` defers to this section; the `--socket` and `--config` flags
 behave the same way for `zaz mcp`.
@@ -243,10 +256,12 @@ A connect that the system denies is refused in the same way. The error names the
 socket file's owner when it can, or says that a directory above it cannot be
 searched. So is a socket whose server the system will not name.
 
-On Linux, a server whose queue of pending connections is full is refused too.
-zaz leaves the socket alone and says to run the command again. macOS refuses
-such a connect the same way it does when nothing listens, so zaz cannot tell the
-two apart there.
+A server whose queue of pending connections is full is refused too. zaz leaves
+the socket alone and says to run the command again.
+
+A daemon that starts replaces only a socket that no process has open. It refuses
+a socket whose server does not answer, and a path that is not a socket. Stop the
+process that has the socket open, or pass another path.
 
 A command that is waiting for a daemon to start is the exception. A busy server
 is alive, so the command counts it as no answer yet and keeps waiting within its
@@ -414,6 +429,7 @@ daemon's life:
 | `service outlived its stop timeout; killing it` | A service was force killed. |
 | `every process group this daemon spawned is gone` | The shutdown left nothing running. |
 | `a process group outlived the shutdown and is left running` | Names a group that was still alive when the daemon exited. |
+| `waiting for clients to read their replies` | A client had not read its whole reply. The daemon waits up to 2 s for it, then exits. |
 | `shutdown complete` | The last line of a shutdown. A daemon with no such line was killed or crashed. |
 | `panicked` | The daemon crashed, with the location and message. |
 
@@ -749,6 +765,11 @@ the same for the member daemons it spawned. A member daemon that was already
 running when the supervisor adopted it keeps running, with its services and
 tasks.
 
+A supervisor sends SIGTERM to a member that it cannot reach on its socket, or
+that does not answer. The member then stops its services as usual. When it is
+still running 30 s later, the supervisor logs its process ID and exits without
+it.
+
 `stop` returns once the daemon has stopped its services and released its
 socket, so a `zaz start` right after it finds the socket free. A daemon from
 v2026.7.1 or earlier is the exception: `stop` returns once it agrees to stop.
@@ -966,6 +987,9 @@ gone by then.
 - It waits for a daemon from v2026.7.1 or earlier to exit too.
 - With two or more `--config` flags, it stops the workspace supervisor.
   `zaz stop` takes one `--config` at most.
+- It refuses to run without `--config` when the nearest match is a
+  [workspace root](#socket-and-config-resolution). It does not know which
+  projects to start again.
 
 The new daemon, and each service it runs, takes the environment of the shell
 that ran `zaz restart`, as it does after `zaz start`. That shell can be an

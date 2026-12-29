@@ -388,6 +388,9 @@ registration reaches the whole set:
 }
 ```
 
+From the workspace root, `zaz status`, `zaz stop`, and the other control commands reach the supervisor
+without `--socket`. See [Socket and config resolution](cli.md#socket-and-config-resolution).
+
 `zaz_status` against the supervisor merges every member's groups under
 `project/group` keys. Each process keeps the times its member recorded. The supervisor has no
 daemon start of its own, so the top-level `daemon_started_at` is `null`. The top-level
