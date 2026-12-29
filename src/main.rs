@@ -458,8 +458,15 @@ fn prepare_log_files(paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+fn main() {
+    // First, since zaz may have started this process only to become the command of a service.
+    zaz_process::serve_pty_helper();
+
+    run();
+}
+
 #[tokio::main]
-async fn main() {
+async fn run() {
     let mut exit_code = match try_main().await {
         Ok(()) => 0,
         Err(err) if err.downcast_ref::<StatusNotRunning>().is_some() => 3,

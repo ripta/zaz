@@ -9,10 +9,14 @@ mod executor;
 mod groups;
 mod launcher;
 mod pty;
+mod pty_command;
+mod pty_helper;
 mod reaper;
 mod service;
 mod shell;
 mod signal;
+#[cfg(target_os = "macos")]
+mod spawn;
 mod task;
 
 pub use ansi::strip_ansi;
@@ -27,6 +31,7 @@ pub use executor::{
 pub use groups::{GroupGuard, GroupRegistry, Reservation, RunStop};
 pub use launcher::{DaemonLauncher, LaunchHandle};
 pub use pty::{ManagedChild, OutputPipes};
+pub use pty_helper::{serve_pty_helper, use_pty_helper};
 pub use reaper::{reap_abandoned, Usage};
 pub use service::{
     CleanupDoneGuard, CleanupRun, ExpiredDeadline, HookOutputGuard, HookRun, KillAction,

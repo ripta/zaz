@@ -1,13 +1,16 @@
 //! PTY (pseudo-terminal) support for interactive processes.
 
+use crate::pty_command::PtyCommand;
 use crate::reaper::{Ended, Leader};
 use crate::shell;
 use crate::{ProcessError, SignalHandler};
 use nix::sys::signal::Signal;
-use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use portable_pty::{native_pty_system, MasterPty, PtyPair, PtySize};
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
@@ -29,7 +32,7 @@ pub struct ManagedChild {
 /// How zaz talks to a child.
 enum ChildIo {
     /// The master side of its PTY.
-    Pty(Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>),
+    Pty(Arc<Mutex<Box<dyn MasterPty + Send>>>),
 
     /// Its output pipes, until a reader takes them.
     Pipes(OutputPipes),
@@ -56,58 +59,30 @@ impl ManagedChild {
         working_dir: Option<&str>,
         env: &HashMap<OsString, OsString>,
     ) -> Result<Self, ProcessError> {
-        let pty_system = native_pty_system();
+        let command = PtyCommand::new(shell, command, working_dir, env)?;
 
-        // Create PTY with reasonable default size
-        let pair = pty_system
-            .openpty(PtySize {
-                rows: 24,
-                cols: 80,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| ProcessError::Pty(e.to_string()))?;
-
-        // Build the command
-        let mut cmd = CommandBuilder::new(shell);
-        cmd.arg("-c");
-        cmd.arg(command);
-
-        if let Some(dir) = working_dir {
-            // The library runs the command in the home directory when `dir` is missing.
-            if !std::path::Path::new(dir).is_dir() {
-                return Err(ProcessError::Spawn(shell::bad_working_dir(
-                    std::path::Path::new(dir),
-                )));
+        #[cfg(target_os = "macos")]
+        if let Some(helper) = crate::pty_helper::Helper::find() {
+            let (master, tty) = open_pty()?;
+            if let Some(started) = helper.start(&command, &tty) {
+                return Ok(Self::in_pty(started?, master));
             }
 
-            cmd.cwd(dir);
+            // What answered in place of the helper may have written to that terminal. So the
+            // command gets another one.
         }
 
-        // CommandBuilder starts from the daemon's environment, so clear it to make `env` complete.
-        cmd.env_clear();
-        for (key, value) in env {
-            cmd.env(key, value);
-        }
+        let (master, tty) = open_pty()?;
+        let pid = command.fork(&tty).map_err(ProcessError::Spawn)?;
 
-        // Spawn in the PTY
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|e| ProcessError::Pty(e.to_string()))?;
+        Ok(Self::in_pty(pid, master))
+    }
 
-        let pid = child
-            .process_id()
-            .ok_or_else(|| ProcessError::Pty("failed to get process ID".to_string()))?;
-
-        // The library's handle reports only success or failure. Dropping it neither kills nor
-        // reaps, and leaves the pid to the leader.
-        drop(child);
-
-        Ok(Self {
+    fn in_pty(pid: u32, master: Box<dyn MasterPty + Send>) -> Self {
+        Self {
             leader: Leader::new(pid),
-            io: ChildIo::Pty(Arc::new(Mutex::new(pair.master))),
-        })
+            io: ChildIo::Pty(Arc::new(Mutex::new(master))),
+        }
     }
 
     /// Spawn `shell`, as `configure` sets it up, with its output on pipes, no stdin, and a process
@@ -215,6 +190,40 @@ impl ManagedChild {
     }
 }
 
+/// Open a PTY of the default size, as its master side and the terminal a command runs on.
+fn open_pty() -> Result<(Box<dyn MasterPty + Send>, File), ProcessError> {
+    let open = || {
+        native_pty_system().openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+    };
+    #[cfg(target_os = "macos")]
+    let pair = crate::spawn::uninherited(open);
+    #[cfg(not(target_os = "macos"))]
+    let pair = open();
+
+    let PtyPair { slave, master } = pair.map_err(|e| ProcessError::Pty(e.to_string()))?;
+
+    // The library does not give out its descriptor of the terminal, so it is opened by name.
+    let name = master
+        .tty_name()
+        .ok_or_else(|| ProcessError::Pty("the terminal has no name".to_string()))?;
+    let tty = File::options()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(&name)
+        .map_err(|e| ProcessError::Pty(format!("opening {}: {e}", name.display())))?;
+
+    // A terminal that nothing holds open hangs up, so the library's descriptor goes last.
+    drop(slave);
+
+    Ok((master, tty))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,5 +296,42 @@ mod tests {
             error.to_string().contains("/nonexistent-zaz-dir"),
             "{error}"
         );
+    }
+
+    /// Catches a command that is not told of a new size, which a background process or one with
+    /// another controlling terminal would not be.
+    #[test]
+    fn a_resize_reaches_the_command() {
+        let env = std::env::vars_os().collect();
+        let command = r#"exec perl -e '
+            $| = 1;
+            $SIG{WINCH} = sub { system("stty size"); exit 0 };
+            print "ready\n";
+            sleep 30;
+        '"#;
+        let child = ManagedChild::spawn_pty_with_env("/bin/sh", command, Some("/"), &env)
+            .expect("this test needs a PTY");
+        let mut lines = std::io::BufReader::new(child.try_clone_reader().unwrap());
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut lines, &mut line).unwrap();
+        assert_eq!(line.trim_end(), "ready");
+
+        let ChildIo::Pty(master) = &child.io else {
+            panic!("it is not in a PTY");
+        };
+        master
+            .lock()
+            .unwrap()
+            .resize(PtySize {
+                rows: 31,
+                cols: 97,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+
+        line.clear();
+        std::io::BufRead::read_line(&mut lines, &mut line).unwrap();
+        assert_eq!(line.trim_end(), "31 97");
     }
 }

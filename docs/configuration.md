@@ -76,7 +76,7 @@ Global settings that apply to the whole config.
 
 | Field | Type | Default | Notes |
 |-------|------|---------|-------|
-| `shell` | string | unset | Shell used to run task/service commands. Falls back to `$SHELL` when unset. `env_command` falls back to `/bin/sh` instead. |
+| `shell` | string | unset | Shell used to run task/service commands. Falls back to `$SHELL` when unset. `env_command` falls back to `/bin/sh` instead. On macOS a shell found by a relative path, such as `./sh`, is started by its full path, so a script used as the shell sees that full path as `$0`, and the log says so once. |
 | `debounce` | duration | `100ms` | File-change batching window. Alias: `debounce_ms`. |
 | `log_format` | enum | `pretty` | Log output format. See [`log_format`](#log_format) below. |
 | `name` | string | the config directory's name | The project's name in a [workspace](mcp.md#workspace-supervisor), as in `project/group` or [`--project`](cli.md#workspace-projects). Must be non-empty, hold no `/`, and be unique in the workspace. Only a workspace uses it. |

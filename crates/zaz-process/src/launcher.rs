@@ -1,18 +1,28 @@
 //! Daemon launcher for detached background process startup.
 //!
-//! Encapsulates fork+setsid detachment and output log redirection behind a
-//! safe public API. Both the TUI auto-start path and `zaz start` use this
+//! Encapsulates the new session and output log redirection behind a safe
+//! public API. Both the TUI auto-start path and `zaz start` use this
 //! interface.
+//!
+//! On macOS the daemon starts through `posix_spawn`, which forks nothing. macOS
+//! can kill a child between `fork` and `exec`. Elsewhere it starts through the
+//! standard library, with a `pre_exec` closure that calls `setsid`.
 
 use crate::ProcessError;
 use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
 use std::ffi::OsString;
 use std::fs::File;
+use std::io;
 use std::os::fd::OwnedFd;
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::ExitStatus;
+
+/// The daemon as its launcher waits on it. Both kinds have the same methods.
+#[cfg(target_os = "macos")]
+type Child = crate::spawn::Process;
+#[cfg(not(target_os = "macos"))]
+type Child = std::process::Child;
 
 /// Builds and launches a daemon process detached from the controlling terminal.
 ///
@@ -90,32 +100,14 @@ impl DaemonLauncher {
             .try_clone()
             .map_err(|e| ProcessError::LaunchDaemon(format!("cloning log fd: {}", e)))?;
 
-        let mut command = Command::new(&self.exe);
-        command
-            .args(&self.args)
-            .envs(self.envs.iter().map(|(key, value)| (key, value)))
-            .stdout(stdout_file)
-            .stderr(log_file);
-
-        let lifeline = if self.lifeline {
+        let (stdin, lifeline) = if self.lifeline {
             let (read_end, write_end) = lifeline_pipe()?;
-            command.stdin(Stdio::from(read_end));
-            Some(write_end)
+            (Some(read_end), Some(write_end))
         } else {
-            command.stdin(Stdio::null());
-            None
+            (None, None)
         };
 
-        // Safety: setsid() is async-signal-safe and has no preconditions
-        // beyond being called in the child process after fork.
-        unsafe {
-            command.pre_exec(|| {
-                nix::unistd::setsid().map_err(std::io::Error::other)?;
-                Ok(())
-            });
-        }
-
-        let child = command.spawn().map_err(|e| {
+        let child = self.spawn(stdin, stdout_file, log_file).map_err(|e| {
             ProcessError::LaunchDaemon(format!("spawning {}: {}", self.exe.display(), e))
         })?;
 
@@ -123,6 +115,64 @@ impl DaemonLauncher {
             child,
             _lifeline: lifeline,
         })
+    }
+
+    /// Start the daemon in a new session. Its stdin is `/dev/null` when `stdin` is None.
+    #[cfg(target_os = "macos")]
+    fn spawn(&self, stdin: Option<OwnedFd>, stdout: File, stderr: File) -> io::Result<Child> {
+        use crate::spawn::{Process, SessionSpawn};
+        use std::collections::HashMap;
+        use std::ffi::OsStr;
+        use std::os::fd::AsFd;
+
+        let stdin = match stdin {
+            Some(stdin) => stdin,
+            None => File::open("/dev/null")?.into(),
+        };
+
+        let args: Vec<&OsStr> = std::iter::once(self.exe.as_os_str())
+            .chain(self.args.iter().map(OsString::as_os_str))
+            .collect();
+
+        let mut env: HashMap<OsString, OsString> = std::env::vars_os().collect();
+        env.extend(self.envs.iter().cloned());
+        let env: Vec<_> = env.into_iter().collect();
+
+        let pid = SessionSpawn {
+            program: &self.exe,
+            args: &args,
+            env: &env,
+            stdio: [stdin.as_fd(), stdout.as_fd(), stderr.as_fd()],
+        }
+        .spawn()?;
+
+        Ok(Process::new(pid))
+    }
+
+    /// Start the daemon in a new session. Its stdin is `/dev/null` when `stdin` is None.
+    #[cfg(not(target_os = "macos"))]
+    fn spawn(&self, stdin: Option<OwnedFd>, stdout: File, stderr: File) -> io::Result<Child> {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let mut command = Command::new(&self.exe);
+        command
+            .args(&self.args)
+            .envs(self.envs.iter().map(|(key, value)| (key, value)))
+            .stdin(stdin.map_or_else(Stdio::null, Stdio::from))
+            .stdout(stdout)
+            .stderr(stderr);
+
+        // SAFETY: setsid() is async-signal-safe and has no preconditions
+        // beyond being called in the child process after fork.
+        unsafe {
+            command.pre_exec(|| {
+                nix::unistd::setsid().map_err(io::Error::other)?;
+                Ok(())
+            });
+        }
+
+        command.spawn()
     }
 }
 
@@ -132,7 +182,7 @@ impl DaemonLauncher {
 /// write end that leaked into another child would keep the pipe open after the launcher died,
 /// and the daemon would never read end-of-file.
 ///
-/// The flags are set after the pipe exists, since macOS has no `pipe2`. A child forked from
+/// The flags are set after the pipe exists, since macOS has no `pipe2`. A child started from
 /// another thread in that gap would inherit both ends, so a launcher must not spawn anything
 /// else while it launches a daemon.
 fn lifeline_pipe() -> Result<(OwnedFd, OwnedFd), ProcessError> {
@@ -167,7 +217,8 @@ impl LaunchHandle {
     }
 
     /// Non-blocking check: returns `Some(status)` if the process has already
-    /// exited, `None` if still running.
+    /// exited, `None` if still running. An error means that something else
+    /// took its status, so it is gone.
     pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, ProcessError> {
         self.child.try_wait().map_err(ProcessError::Spawn)
     }
@@ -309,6 +360,74 @@ mod tests {
                 }
                 None => std::thread::sleep(std::time::Duration::from_millis(10)),
             }
+        }
+    }
+
+    /// Catches a daemon left in the session of its launcher, where a closed terminal ends it, and
+    /// one that ignores SIGPIPE because its launcher does.
+    #[test]
+    fn a_launched_daemon_leads_a_session_and_has_the_default_action_for_sigpipe() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // It waits for the end of its lifeline, so it is alive while its session is read.
+        let mut launcher = DaemonLauncher::new("/bin/sh", dir.path().join("test-output.log"));
+        launcher.lifeline().args(["-c", "read line; kill -PIPE $$"]);
+        let mut handle = launcher.launch().unwrap();
+        let pid = Pid::from_raw(handle.id() as i32);
+
+        assert_eq!(nix::unistd::getsid(Some(pid)), Ok(pid));
+        assert_eq!(nix::unistd::getpgid(Some(pid)), Ok(pid));
+
+        handle._lifeline = None;
+        let status = handle.child.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGPIPE), "{status}");
+    }
+
+    /// The daemon runs with the environment of its launcher, and what was set over it.
+    #[test]
+    fn a_launched_daemon_inherits_the_environment_under_its_own_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("test-output.log");
+        let inherited = std::env::var("PATH").unwrap();
+
+        let mut launcher = DaemonLauncher::new("/bin/sh", &log_path);
+        launcher
+            .env("HOME", "/the/daemons/own")
+            .args(["-c", "echo \"$PATH|$HOME|$0\""]);
+        assert!(launcher.launch().unwrap().child.wait().unwrap().success());
+
+        let said = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(
+            said.trim_end(),
+            format!("{inherited}|/the/daemons/own|/bin/sh")
+        );
+    }
+
+    #[test]
+    fn a_launch_that_fails_names_the_file_and_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = dir.path().join("refused");
+        std::fs::write(&refused, "").unwrap();
+        let refused = refused.to_str().unwrap();
+        let long = "x".repeat(4 * 1024 * 1024);
+
+        for (exe, arg, reason) in [
+            ("/no/such/zaz", "", "No such file or directory (os error 2)"),
+            (refused, "", "Permission denied (os error 13)"),
+            ("/bin/sh", "a\0b", "nul byte found in provided data"),
+            ("/bin/sh", &long, "Argument list too long (os error 7)"),
+        ] {
+            let error = DaemonLauncher::new(exe, dir.path().join("test-output.log"))
+                .arg(arg)
+                .launch()
+                .unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                format!("failed to launch daemon: spawning {exe}: {reason}")
+            );
         }
     }
 

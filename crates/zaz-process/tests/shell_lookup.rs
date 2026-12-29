@@ -192,3 +192,147 @@ async fn a_name_found_nowhere_is_not_found() {
 
     assert_eq!(said, Err(ErrorKind::NotFound));
 }
+
+/// The kernel names a script by the path it was started with. On macOS that is the full path, since
+/// a relative one cannot be combined with a working directory there without a fork.
+#[tokio::test]
+async fn a_script_used_as_the_shell_by_a_relative_path_sees_its_full_path_on_macos() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    script(&dir.join("sh"), "#!/bin/sh\necho \"$0\"");
+    script(&dir.join("rel/plain"), "echo \"$0\"");
+    let seen = |relative: &str, full: &str| {
+        Ok(if cfg!(target_os = "macos") {
+            dir.join(full).display().to_string()
+        } else {
+            relative.to_string()
+        })
+    };
+
+    let by_path = run("./sh", &dir, "/bin", "true").await;
+    assert_eq!(by_path, seen("./sh", "sh"));
+
+    let by_name = run("plain", &dir, "rel", "true").await;
+    assert_eq!(by_name, seen("rel/plain", "rel/plain"));
+}
+
+/// A binary is told the name as configured, however it was found.
+#[tokio::test]
+async fn a_binary_used_as_the_shell_by_a_relative_path_is_called_as_configured() {
+    let dir = TempDir::new().unwrap();
+    std::os::unix::fs::symlink("/bin/sh", dir.path().join("mysh")).unwrap();
+
+    for shell in ["./mysh", ".//mysh", ".././mysh"] {
+        let working_dir = match shell {
+            ".././mysh" => dir.path().join("sub"),
+            _ => dir.path().to_path_buf(),
+        };
+        std::fs::create_dir_all(&working_dir).unwrap();
+
+        let said = run(shell, &working_dir, "/bin", "echo \"$0\"").await;
+
+        assert_eq!(said, Ok(shell.to_string()));
+    }
+}
+
+/// An empty entry of `PATH` is the command's directory.
+#[tokio::test]
+async fn an_empty_entry_of_the_path_is_the_working_directory() {
+    let dir = TempDir::new().unwrap();
+    script(&dir.path().join("myshell"), "#!/bin/sh\necho here");
+
+    for path in ["", ":/bin", "/nonexistent::/bin", "/nonexistent:"] {
+        let said = run("myshell", dir.path(), path, "true").await;
+
+        assert_eq!(said, Ok("here".to_string()), "{path:?}");
+    }
+}
+
+/// Catches a search that reports the last thing it met in place of the file it was refused.
+#[tokio::test]
+async fn a_refused_file_outranks_a_name_not_found_later() {
+    let dir = TempDir::new().unwrap();
+    let at = |name: &str| dir.path().join(name).display().to_string();
+    std::fs::create_dir_all(at("plain")).unwrap();
+    std::fs::write(at("plain/myshell"), "").unwrap();
+    script(
+        &dir.path().join("broken/myshell"),
+        "#!/nonexistent/interpreter",
+    );
+
+    let both = format!("{}:{}:/nonexistent", at("plain"), at("broken"));
+    assert_eq!(
+        run("myshell", dir.path(), &both, "true").await,
+        Err(ErrorKind::PermissionDenied)
+    );
+    assert_eq!(
+        run("myshell", dir.path(), &at("broken"), "true").await,
+        Err(ErrorKind::NotFound)
+    );
+}
+
+/// What a failed start says, on pipes and in a PTY. The PTY needs a terminal, so that half fails
+/// where none can be opened.
+#[tokio::test]
+async fn a_start_that_fails_says_why() {
+    let dir = TempDir::new().unwrap();
+    let at = |name: &str| dir.path().join(name).display().to_string();
+    std::fs::write(at("refused"), "").unwrap();
+    let long = "x".repeat(4 * 1024 * 1024);
+    let message = |shell: &str, working_dir: &str, command: &str, use_pty: bool| {
+        Executor::new(Some(shell.to_string()))
+            .with_working_dir(working_dir.to_string())
+            .with_env(env("/usr/bin:/bin"))
+            .spawn(command, use_pty)
+            .map_or_else(|e| e.to_string(), |_| "it started".to_string())
+    };
+    let here = dir.path().to_str().unwrap();
+
+    let missing = "failed to spawn process: No such file or directory (os error 2)";
+    let refused = "failed to spawn process: Permission denied (os error 13)";
+    let no_dir = format!(
+        "failed to spawn process: working directory {} is not a directory",
+        at("gone")
+    );
+    let nul = "failed to spawn process: nul byte found in provided data";
+    let too_long = "failed to spawn process: Argument list too long (os error 7)";
+    for (shell, working_dir, command, said) in [
+        ("no-such-shell", here, "true", missing),
+        ("./no-such-shell", here, "true", missing),
+        (&at("no-such-shell"), here, "true", missing),
+        ("./refused", here, "true", refused),
+        (&at("refused"), here, "true", refused),
+        ("sh", &at("gone"), "true", &no_dir),
+        ("./refused", &at("gone"), "true", &no_dir),
+        ("sh", here, "a\0b", nul),
+        ("s\0h", here, "true", nul),
+        ("sh", here, &long, too_long),
+    ] {
+        assert_eq!(message(shell, working_dir, command, false), said, "{shell}");
+    }
+
+    let nul = "failed to allocate PTY: nul byte found in provided data";
+    for (shell, working_dir, command, said) in [
+        ("sh", at("gone").as_str(), "true", no_dir.as_str()),
+        ("/bin/sh", here, "a\0b", nul),
+    ] {
+        assert_eq!(message(shell, working_dir, command, true), said, "{shell}");
+    }
+    for (shell, reason) in [
+        ("no-such-shell", "No viable candidates found in PATH"),
+        ("./no-such-shell", "because it does not exist"),
+        (
+            &at("no-such-shell"),
+            "because it doesn't exist on the filesystem",
+        ),
+        ("./refused", "because it is not executable"),
+        (&at("refused"), "because it is not executable"),
+        (here, "because it is a directory"),
+    ] {
+        let said = message(shell, here, "true", true);
+        assert!(
+            said.starts_with("failed to allocate PTY: Unable to spawn ") && said.contains(reason),
+            "{shell}: {said}"
+        );
+    }
+}
