@@ -220,7 +220,16 @@ fn a_burst_larger_than_the_poll_leaves_a_scrollable_view_whose_positions_match_t
 // === A scripted daemon ===
 
 type Handler = Box<dyn FnMut(&ApiRequest) -> ApiResponse + Send>;
-type Seen = Arc<Mutex<Vec<(Instant, ApiRequest)>>>;
+type Seen = Arc<Mutex<Vec<Received>>>;
+
+/// One request the scripted daemon read.
+struct Received {
+    at: Instant,
+    /// The cut count when its connection was opened. It tells the connections before a cut from
+    /// the ones after it.
+    connection: u64,
+    request: ApiRequest,
+}
 
 /// How many times the scripted daemon has dropped every connection it serves.
 type Cut = Arc<AtomicU64>;
@@ -264,7 +273,11 @@ fn serve(stream: UnixStream, seen: &Seen, handler: &Mutex<Handler>, cut: &Cut) {
         let Ok(request) = serde_json::from_str::<ApiRequest>(&line) else {
             return;
         };
-        seen.lock().unwrap().push((Instant::now(), request.clone()));
+        seen.lock().unwrap().push(Received {
+            at: Instant::now(),
+            connection: generation,
+            request: request.clone(),
+        });
         let response = (handler.lock().unwrap())(&request);
         let mut bytes = serde_json::to_vec(&response).expect("serialize response");
         bytes.push(b'\n');
@@ -358,7 +371,7 @@ fn follow_cursors(seen: &Seen) -> Vec<Option<u64>> {
     seen.lock()
         .unwrap()
         .iter()
-        .filter_map(|(_, r)| match r {
+        .filter_map(|r| match &r.request {
             ApiRequest::GetLogsByNumber {
                 form: NumberedForm::Follow,
                 after,
@@ -446,7 +459,7 @@ async fn a_burst_past_the_limit_restarts_the_tail_and_quiet_panes_keep_their_lin
         .lock()
         .unwrap()
         .iter()
-        .filter_map(|(_, r)| match r {
+        .filter_map(|r| match &r.request {
             ApiRequest::GetLogsByNumber {
                 form: NumberedForm::Follow,
                 after,
@@ -590,7 +603,7 @@ async fn a_scrolled_view_fetches_pages_by_number_and_shows_a_failed_page() {
         .lock()
         .unwrap()
         .iter()
-        .find_map(|(_, r)| match r {
+        .find_map(|r| match &r.request {
             ApiRequest::GetLogsByNumber {
                 form: NumberedForm::Page,
                 name,
@@ -700,9 +713,9 @@ async fn a_pane_fetches_the_hole_a_skip_left_by_number() {
     let view = app.logs.log_view("quiet", app.pane_view_anchor(0), 10);
     assert_eq!(view.first_position, 0);
     assert_eq!(view.total, 253);
-    let asked = seen.lock().unwrap().iter().any(|(_, r)| {
+    let asked = seen.lock().unwrap().iter().any(|r| {
         matches!(
-            r,
+            &r.request,
             ApiRequest::GetLogsByNumber {
                 form: NumberedForm::Page,
                 name,
@@ -768,20 +781,20 @@ async fn a_flooded_tui_sends_one_log_read_a_tick_and_runs_a_queued_command_withi
     let seen = seen.lock().unwrap();
     let follow_times: Vec<Instant> = seen
         .iter()
-        .filter(|(_, r)| {
+        .filter(|r| {
             matches!(
-                r,
+                r.request,
                 ApiRequest::GetLogsByNumber {
                     form: NumberedForm::Follow,
                     ..
                 }
             )
         })
-        .map(|(t, _)| *t)
+        .map(|r| r.at)
         .collect();
     let statuses = seen
         .iter()
-        .filter(|(_, r)| matches!(r, ApiRequest::Status))
+        .filter(|r| matches!(r.request, ApiRequest::Status))
         .count();
 
     // At most one log read per tick. The task starts a tick at least one interval after the
@@ -822,8 +835,8 @@ async fn a_flooded_tui_sends_one_log_read_a_tick_and_runs_a_queued_command_withi
     let sent = command_sent.expect("the command was sent");
     let ran = seen
         .iter()
-        .find(|(_, r)| matches!(r, ApiRequest::RestartAll))
-        .map(|(t, _)| *t)
+        .find(|r| matches!(r.request, ApiRequest::RestartAll))
+        .map(|r| r.at)
         .expect("the command reached the daemon");
     assert!(
         ran.duration_since(sent) < tick * 2 + Duration::from_millis(100),
@@ -900,7 +913,7 @@ fn offset_reads(seen: &Seen) -> Vec<(String, Option<usize>, Option<usize>)> {
     seen.lock()
         .unwrap()
         .iter()
-        .filter_map(|(_, r)| match r {
+        .filter_map(|r| match &r.request {
             ApiRequest::GetLogs {
                 name,
                 offset,
@@ -916,7 +929,17 @@ fn numbered_requests(seen: &Seen) -> usize {
     seen.lock()
         .unwrap()
         .iter()
-        .filter(|(_, r)| matches!(r, ApiRequest::GetLogsByNumber { .. }))
+        .filter(|r| matches!(r.request, ApiRequest::GetLogsByNumber { .. }))
+        .count()
+}
+
+/// The numbered requests that came in on `connection`.
+fn numbered_requests_on(seen: &Seen, connection: u64) -> usize {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.connection == connection)
+        .filter(|r| matches!(r.request, ApiRequest::GetLogsByNumber { .. }))
         .count()
 }
 
@@ -925,7 +948,7 @@ fn numbered_requests(seen: &Seen) -> usize {
 fn assert_every_log_read_excludes_silenced(seen: &Seen) -> usize {
     let seen = seen.lock().unwrap();
     let mut checked = 0;
-    for (_, request) in seen.iter() {
+    for Received { request, .. } in seen.iter() {
         match request {
             ApiRequest::GetLogs {
                 exclude_silenced, ..
@@ -1302,6 +1325,12 @@ async fn a_reconnect_to_an_older_daemon_resets_everything_read_by_number() {
         app.logs.last_number() == 3
     })
     .await;
+    // A newer daemon is rightly read by number on every tick. Wait for a second read, so the first
+    // connection has made more than one before it goes.
+    until(&mut app, Duration::from_secs(10), "the cursor", |_| {
+        follow_cursors(&seen).contains(&Some(3))
+    })
+    .await;
     app.log_anchor = 2;
     app.pane_anchor.insert(0, 1);
     app.logs.clear_log_view("web");
@@ -1321,5 +1350,12 @@ async fn a_reconnect_to_an_older_daemon_resets_everything_read_by_number() {
     assert_eq!(app.log_anchor, 0);
     assert!(app.pane_anchor.is_empty());
     assert_eq!(app.logs.last_number(), 0);
-    assert_eq!(numbered_requests(&seen), 2, "one on each connection");
+
+    // Many polls on the connection after the cut ask by number only once.
+    let more_polls = offset_reads(&seen).len() + 8;
+    until(&mut app, Duration::from_secs(10), "more polls", |_| {
+        offset_reads(&seen).len() >= more_polls
+    })
+    .await;
+    assert_eq!(numbered_requests_on(&seen, 1), 1);
 }
