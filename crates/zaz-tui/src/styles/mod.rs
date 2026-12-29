@@ -202,6 +202,7 @@ mod testing {
 mod tests {
     use super::*;
     use crate::app::TuiStyle;
+    use crate::daemon::{NumberedLogLine, ReadMode};
     use ratatui::style::Color;
 
     #[test]
@@ -315,6 +316,321 @@ mod tests {
                 "{style:?}"
             );
             assert_eq!(color_of(style, no_ansi(), "ERROR"), Color::Red, "{style:?}");
+        }
+    }
+
+    /// One log line as a style draws it.
+    #[derive(Debug)]
+    struct Row {
+        text: String,
+        color: Color,
+        highlighted: bool,
+    }
+
+    fn json_colors(level: &str, message: &str) -> zaz_config::LogColorConfig {
+        zaz_config::LogColorConfig {
+            parse_json: true,
+            json_level_field: Some(level.to_string()),
+            json_message_field: Some(message.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// An app with one process `p`, holding `lines` as they come from the daemon in `mode`.
+    fn app_with(
+        style: TuiStyle,
+        log_colors: zaz_config::LogColorConfig,
+        mode: ReadMode,
+        lines: &[&str],
+    ) -> App {
+        let user_config = zaz_config::UserConfig {
+            log_colors,
+            ..Default::default()
+        };
+        let mut app = App::new(style, user_config, "zaz.toml".to_string());
+        app.state.groups.insert(
+            "g".to_string(),
+            zaz_daemon::GroupState {
+                name: "g".to_string(),
+                services: vec![zaz_daemon::ProcessState {
+                    name: "p".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        app.logs.set_mode(mode);
+
+        let lines = lines.iter().map(|l| zaz_daemon::LogLine::stdout("p", *l));
+        match mode {
+            ReadMode::Numbered => {
+                let numbered = lines
+                    .zip(1..)
+                    .map(|(line, number)| NumberedLogLine {
+                        number,
+                        line: line.into(),
+                    })
+                    .collect();
+                app.logs.apply_follow(numbered, 0);
+            }
+            ReadMode::Legacy => lines.for_each(|line| app.logs.push(line.into())),
+        }
+
+        app
+    }
+
+    /// The log lines on the screen, without their timestamp and process name.
+    fn rows(app: &mut App) -> Vec<Row> {
+        let style = app.style;
+        let backend = ratatui::backend::TestBackend::new(200, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| get_renderer(style).draw(frame, app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let timestamp = regex::Regex::new(r"\d\d:\d\d:\d\d (\[p\] )?").unwrap();
+
+        (0..buffer.area.height)
+            .filter_map(|y| {
+                let row: String = (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect();
+                let start = timestamp.find(&row)?.end();
+                let text = row[start..].split('│').next().unwrap().trim_end();
+                // Every cell before the text holds one character.
+                let cell = &buffer[(row[..start].chars().count() as u16, y)];
+
+                Some(Row {
+                    text: text.to_string(),
+                    color: cell.fg,
+                    highlighted: cell.modifier.contains(ratatui::style::Modifier::REVERSED),
+                })
+            })
+            .collect()
+    }
+
+    fn texts(app: &mut App) -> Vec<String> {
+        rows(app).into_iter().map(|row| row.text).collect()
+    }
+
+    const STYLES: [TuiStyle; 2] = [TuiStyle::Full, TuiStyle::MultiPane];
+    const MODES: [ReadMode; 2] = [ReadMode::Numbered, ReadMode::Legacy];
+
+    const DISK_FULL: &str = r#"{"level":"error","message":"disk full","path":"/var"}"#;
+
+    /// Catches a style or a read mode that draws the line as written while JSON parsing is on.
+    #[test]
+    fn a_json_line_is_drawn_tidied() {
+        for style in STYLES {
+            for mode in MODES {
+                let colors = json_colors("level", "message");
+                let mut app = app_with(style, colors, mode, &[DISK_FULL]);
+
+                assert_eq!(
+                    texts(&mut app),
+                    ["error disk full path=/var"],
+                    "{style:?} {mode:?}"
+                );
+            }
+        }
+    }
+
+    /// Catches a page read, which stores its lines apart from the follow read, skipping the
+    /// parsing.
+    #[test]
+    fn a_json_line_from_an_offset_page_is_drawn_tidied() {
+        let colors = json_colors("level", "message");
+        let mut app = app_with(TuiStyle::Full, colors, ReadMode::Legacy, &[]);
+        let line = zaz_daemon::LogLine::stdout("p", DISK_FULL);
+        app.logs.insert_page("*", 0, vec![line.into()], 1);
+
+        assert_eq!(texts(&mut app), ["error disk full path=/var"]);
+    }
+
+    #[test]
+    fn the_level_and_message_come_from_the_configured_fields() {
+        let line = r#"{"text":"boot","msg":"other","severity":"info"}"#;
+        let colors = json_colors("severity", "text");
+        let mut app = app_with(TuiStyle::Full, colors, ReadMode::Numbered, &[line]);
+
+        assert_eq!(texts(&mut app), ["info boot msg=other"]);
+    }
+
+    /// Catches a line that loses text because it only looks like a JSON log.
+    #[test]
+    fn a_line_without_an_object_or_a_message_shows_as_it_is() {
+        let lines = [
+            "plain text",
+            r#"["msg","an array"]"#,
+            r#"{"level":"info","other":1}"#,
+            r#"{"msg":"x"} trailing"#,
+            r#"{"msg":"cut off""#,
+            r#"{"msg":"a","k":01}"#,
+            r#"{"msg":"no level","a":1}"#,
+        ];
+        let colors = json_colors("level", "msg");
+        let mut app = app_with(TuiStyle::Full, colors, ReadMode::Numbered, &lines);
+
+        let mut expected = lines.map(str::to_string);
+        expected[6] = "no level a=1".to_string();
+        assert_eq!(texts(&mut app), expected);
+    }
+
+    #[test]
+    fn a_json_line_is_drawn_as_written_while_parsing_is_off() {
+        let mut app = app_with(
+            TuiStyle::Full,
+            zaz_config::LogColorConfig::default(),
+            ReadMode::Numbered,
+            &[DISK_FULL],
+        );
+
+        assert_eq!(texts(&mut app), [DISK_FULL]);
+    }
+
+    /// Catches a value that reads as two fields, or as none.
+    #[test]
+    fn an_ambiguous_key_or_value_is_quoted() {
+        let line = r#"{"msg":"","sp":"a b","q":"say\"hi","eq":"k=v","empty":"","n":null,"t":true,"s":"plain","my key":1}"#;
+        let colors = json_colors("level", "msg");
+        let mut app = app_with(TuiStyle::Full, colors, ReadMode::Numbered, &[line]);
+
+        assert_eq!(
+            texts(&mut app),
+            [r#""" sp="a b" q="say\"hi" eq="k=v" empty="" n=null t=true s=plain "my key"=1"#]
+        );
+    }
+
+    /// Catches fields that are sorted, merged by key, or rounded through a float.
+    #[test]
+    fn fields_keep_their_order_their_duplicates_and_their_numbers() {
+        let line = r#"{"z":12345678901234567890123,"msg":"m","obj": {"b": [1, 2.50, "x \" y"], "a": {}},"a":1e400,"a":-0.0}"#;
+        let colors = json_colors("level", "msg");
+        let mut app = app_with(TuiStyle::Full, colors, ReadMode::Numbered, &[line]);
+
+        assert_eq!(
+            texts(&mut app),
+            [r#"m z=12345678901234567890123 obj={"b":[1,2.50,"x \" y"],"a":{}} a=1e400 a=-0.0"#]
+        );
+    }
+
+    /// Catches a decoded string that moves the cursor, recolors the screen, or breaks the row.
+    #[test]
+    fn control_characters_in_a_json_string_stay_off_the_terminal() {
+        let line = r#"{"msg":"one\ntwo\u001b[2J\u001b[31mred\u001b","k":"a\nb","bell":"x\u0007","bidi":"a\u202eb"}"#;
+        let colors = json_colors("level", "msg");
+        let mut app = app_with(TuiStyle::Full, colors, ReadMode::Numbered, &[line]);
+
+        let rows = rows(&mut app);
+        assert_eq!(
+            rows[0].text,
+            r#"one\ntwored k="a\nb" bell="x\u0007" bidi=ab"#
+        );
+        assert_eq!(rows[0].color, Color::Reset);
+    }
+
+    #[test]
+    fn a_rule_colors_the_tidied_text() {
+        let colors = zaz_config::LogColorConfig {
+            rules: vec![zaz_config::ColorRule {
+                pattern: "^error disk".to_string(),
+                color: "blue".to_string(),
+            }],
+            ..json_colors("level", "message")
+        };
+
+        for style in STYLES {
+            let mut app = app_with(style, colors.clone(), ReadMode::Numbered, &[DISK_FULL]);
+
+            assert_eq!(rows(&mut app)[0].color, Color::Blue, "{style:?}");
+        }
+    }
+
+    const MIXED: [&str; 3] = [DISK_FULL, "\x1b[31merror\x1b[0m: net down", "plain ok"];
+
+    /// Catches a filter that looks at the line as written and not at the text on the screen.
+    #[test]
+    fn a_filter_matches_the_text_on_the_screen() {
+        let cases: [(&str, &[&str]); 5] = [
+            ("^error disk", &["error disk full path=/var"]),
+            ("error: net", &["error: net down"]),
+            ("^error", &["error disk full path=/var", "error: net down"]),
+            (r#"\{""#, &[]),
+            ("31", &[]),
+        ];
+
+        for style in STYLES {
+            for mode in MODES {
+                let colors = json_colors("level", "message");
+                let mut app = app_with(style, colors, mode, &MIXED);
+
+                for (pattern, expected) in cases {
+                    app.logs.set_filter(pattern).unwrap();
+
+                    assert_eq!(texts(&mut app), expected, "{style:?} {mode:?} {pattern}");
+
+                    let name = if style == TuiStyle::Full { "*" } else { "p" };
+                    assert_eq!(app.logs.log_total(name), expected.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_search_highlights_the_text_on_the_screen() {
+        let cases: [(&str, [bool; 3]); 4] = [
+            ("^error", [true, true, false]),
+            ("error: net", [false, true, false]),
+            (r#"\{""#, [false; 3]),
+            ("31", [false; 3]),
+        ];
+
+        for style in STYLES {
+            for mode in MODES {
+                let colors = json_colors("level", "message");
+                let mut app = app_with(style, colors, mode, &MIXED);
+
+                for (pattern, expected) in cases {
+                    app.logs.start_search(pattern).unwrap();
+
+                    let highlighted: Vec<bool> =
+                        rows(&mut app).iter().map(|row| row.highlighted).collect();
+                    assert_eq!(highlighted, expected, "{style:?} {mode:?} {pattern}");
+                }
+            }
+        }
+    }
+
+    /// Catches a filter or a search that sees the color codes the screen hides, with every
+    /// setting at its default.
+    #[test]
+    fn color_codes_are_hidden_from_filter_and_search() {
+        let line = "\x1b[31merror\x1b[0m: disk full";
+        let cases = [("error: disk", true), ("^error", true), ("31", false)];
+
+        for style in STYLES {
+            for mode in MODES {
+                let defaults = zaz_config::LogColorConfig::default();
+                let mut app = app_with(style, defaults, mode, &[line]);
+
+                for (pattern, matches) in cases {
+                    app.logs.start_search(pattern).unwrap();
+                    assert_eq!(
+                        rows(&mut app)[0].highlighted,
+                        matches,
+                        "search {style:?} {mode:?} {pattern}"
+                    );
+                    app.logs.clear_search();
+
+                    app.logs.set_filter(pattern).unwrap();
+                    assert_eq!(
+                        !texts(&mut app).is_empty(),
+                        matches,
+                        "filter {style:?} {mode:?} {pattern}"
+                    );
+                    app.logs.clear_filter();
+                }
+            }
         }
     }
 }

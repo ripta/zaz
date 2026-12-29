@@ -241,7 +241,7 @@ impl App {
             style,
             state: DaemonState::default(),
             daemon: None,
-            logs: LogBuffer::new(),
+            logs: LogBuffer::new().with_log_colors(&user_config.log_colors),
             focus: Focus::Groups,
             selected_item: 0,
             selected_pane: 0,

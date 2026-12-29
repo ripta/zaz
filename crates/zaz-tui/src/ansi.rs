@@ -6,6 +6,7 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use regex::Regex;
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 /// Regex to match ANSI color/style codes (SGR sequences).
@@ -61,12 +62,17 @@ pub fn parse_ansi(input: &str) -> Line<'static> {
         }
     }
 
-    // If no ANSI codes found, return the input as-is
+    // An empty input, or one that holds nothing but codes
     if spans.is_empty() {
-        Line::from(input.to_string())
+        Line::from(strip_sgr(input).into_owned())
     } else {
         Line::from(spans)
     }
+}
+
+/// `input` without the color codes that [`parse_ansi`] turns into styles.
+pub(crate) fn strip_sgr(input: &str) -> Cow<'_, str> {
+    ANSI_SGR_REGEX.replace_all(input, "")
 }
 
 /// Apply ANSI SGR codes to a style.
@@ -241,6 +247,12 @@ mod tests {
             .style
             .add_modifier
             .contains(Modifier::UNDERLINED));
+    }
+
+    /// Catches codes that show as text, such as `[31m`, on a line that holds nothing else.
+    #[test]
+    fn a_line_of_codes_alone_is_empty() {
+        assert_eq!(parse_ansi("\x1b[31m\x1b[0m").to_string(), "");
     }
 
     #[test]

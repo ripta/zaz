@@ -494,7 +494,7 @@ impl FullStyle {
             .iter()
             .map(|entry| match entry {
                 Some(paged) => {
-                    let is_match = app.logs.is_search_match(&paged.log.content);
+                    let is_match = app.logs.is_search_match(paged.log.shown_text());
 
                     let timestamp = paged.log.format_timestamp(
                         reference_day,

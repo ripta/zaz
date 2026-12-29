@@ -235,8 +235,11 @@ restarts the view, and it shows every line that arrives after the clear.
 
 ### Search and filter
 
-Filter and search both accept Rust regular expressions over rendered log
-content. Patterns are case-sensitive by default; prefix with `(?i)` for
+Filter and search both accept Rust regular expressions. They match the text of a
+line as it is on the screen, without its timestamp, process name, or `[zaz]`
+mark. Color codes are not part of that text. With
+[`parse_json`](user-configuration.md#json-lines) on, a JSON line is matched in
+its tidied form. Patterns are case-sensitive by default; prefix with `(?i)` for
 case-insensitive matching. Invalid regexes do not enter filter / search
 state; the TUI sets a status-bar error instead.
 
