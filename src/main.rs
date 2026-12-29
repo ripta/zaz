@@ -1,13 +1,15 @@
 //! zaz - A modern file-watching task runner and process manager.
 
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
 use anyhow::{bail, Result};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
-use zaz::cli::{Cli, Commands};
+use zaz::cli::{target_flags, Cli, Commands};
 use zaz_config::{
     load_user_config, read_log_format, ConfigError, LogColorConfig, LogFormat, TuiStylePreference,
     UserConfig,
@@ -20,6 +22,10 @@ use zaz_daemon::{
 };
 use zaz_mcp::{probe_kind, DaemonKind, McpError};
 use zaz_process::{CancelHandle, DaemonLauncher, LaunchHandle, KILL_GRACE, TERMINATE_GRACE};
+
+// First, so that its macros are in scope for the modules below.
+#[macro_use]
+mod output;
 
 mod env_view;
 mod lifeline;
@@ -105,8 +111,7 @@ fn init_tracing(
     // A console that is not a terminal is a log file, usually the one every daemon shares. Lines
     // there carry the pid and no color codes.
     let console_is_terminal = std::io::stdout().is_terminal();
-    let console_color =
-        console_is_terminal && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
+    let console_color = color_allowed(console_is_terminal, std::env::var_os("NO_COLOR").as_deref());
     let console_format = || {
         let pretty = WithPid::when(
             !console_is_terminal,
@@ -154,7 +159,8 @@ fn init_tracing(
 
             let console_layer = tracing_subscriber::fmt::layer()
                 .event_format(console_format())
-                .with_ansi(console_color);
+                .with_ansi(console_color)
+                .log_internal_errors(false);
 
             tracing_subscriber::registry()
                 .with(env_filter)
@@ -167,6 +173,7 @@ fn init_tracing(
         (false, None) => {
             tracing_subscriber::fmt()
                 .with_ansi(console_color)
+                .log_internal_errors(false)
                 .event_format(console_format())
                 .with_env_filter(env_filter)
                 .init();
@@ -206,7 +213,8 @@ fn init_tracing_stderr(
 
             let stderr_layer = tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
-                .with_target(false);
+                .with_target(false)
+                .log_internal_errors(false);
 
             tracing_subscriber::registry()
                 .with(env_filter)
@@ -220,6 +228,7 @@ fn init_tracing_stderr(
                 .with_env_filter(env_filter)
                 .with_writer(std::io::stderr)
                 .with_target(false)
+                .log_internal_errors(false)
                 .init();
             None
         }
@@ -451,7 +460,7 @@ fn prepare_log_files(paths: &[PathBuf]) -> Result<()> {
 
 #[tokio::main]
 async fn main() {
-    let exit_code = match try_main().await {
+    let mut exit_code = match try_main().await {
         Ok(()) => 0,
         Err(err) if err.downcast_ref::<StatusNotRunning>().is_some() => 3,
         Err(err) if is_already_running(&err) => {
@@ -460,7 +469,7 @@ async fn main() {
         }
         Err(err) => match err.downcast_ref::<Interrupted>() {
             Some(Interrupted(signal)) => {
-                eprintln!("{err}");
+                errln!("{err}");
                 signal.exit_code()
             }
             None => {
@@ -469,6 +478,11 @@ async fn main() {
             }
         },
     };
+
+    if let Some(failure) = output::failure() {
+        report_error(&anyhow::anyhow!(failure));
+        exit_code = output::exit_code_after_failure(exit_code);
+    }
 
     if exit_code != 0 {
         std::process::exit(exit_code);
@@ -491,7 +505,7 @@ fn error_hint(err: &anyhow::Error) -> Option<String> {
             }
         }
         if let Some(nd) = cause.downcast_ref::<NoDaemon>() {
-            return Some(nd.hint().to_string());
+            return Some(nd.hint());
         }
         if let Some(stuck) = cause.downcast_ref::<StuckDaemon>() {
             return Some(stuck.hint().to_string());
@@ -522,6 +536,20 @@ fn error_annotations(err: &anyhow::Error) -> Vec<(&'static str, String)> {
     Vec::new()
 }
 
+/// Whether output to `stream` carries color codes. Each stream is decided on its own, since stdout
+/// can be a pipe while stderr is a terminal.
+fn color_for(stream: impl std::io::IsTerminal) -> bool {
+    color_allowed(
+        stream.is_terminal(),
+        std::env::var_os("NO_COLOR").as_deref(),
+    )
+}
+
+/// The rule of [`color_for`]: a terminal gets color unless `NO_COLOR` is set and not empty.
+fn color_allowed(is_terminal: bool, no_color: Option<&OsStr>) -> bool {
+    is_terminal && no_color.is_none_or(|v| v.is_empty())
+}
+
 /// Width of the label column in an operator-facing error block.
 ///
 /// `hint` is the label ZAZ-009 established, and every later label right-aligns
@@ -547,25 +575,25 @@ fn labeled_line(label: &str, value: &str, colored: bool) -> String {
 /// `check_config`'s validation printer: an `Error: <message>` line, any labeled
 /// annotation lines the error carries, and a `       hint: <recovery>` line
 /// underneath when the underlying error type provides one. Labels are styled
-/// when stderr is a TTY and emitted as plain text otherwise so the output
-/// remains substring-searchable for scripted consumers.
+/// when stderr is a TTY and `NO_COLOR` is unset or empty, and emitted as plain
+/// text otherwise so the output remains substring-searchable for scripted
+/// consumers.
 fn report_error(err: &anyhow::Error) {
-    use std::io::IsTerminal;
     use yansi::Paint;
 
-    let colored = std::io::stderr().is_terminal();
+    let colored = color_for(std::io::stderr());
     if colored {
-        eprintln!("{}: {}", "Error".red().bold(), err);
+        errln!("{}: {}", "Error".red().bold(), err);
     } else {
-        eprintln!("Error: {err}");
+        errln!("Error: {err}");
     }
 
     for (label, value) in error_annotations(err) {
-        eprintln!("{}", labeled_line(label, &value, colored));
+        errln!("{}", labeled_line(label, &value, colored));
     }
 
     if let Some(hint) = error_hint(err) {
-        eprintln!("{}", labeled_line("hint", &hint, colored));
+        errln!("{}", labeled_line("hint", &hint, colored));
     }
 }
 
@@ -574,6 +602,10 @@ async fn try_main() -> Result<()> {
     let current_dir = std::env::current_dir()?;
     let _log_guard;
     let explicit_log_paths = cli.log_file.iter().cloned().collect::<Vec<PathBuf>>();
+    let given = GivenFlags {
+        socket: cli.socket.clone(),
+        configs: cli.config.clone(),
+    };
 
     match cli.command {
         Some(Commands::RunTasks) => {
@@ -638,7 +670,7 @@ async fn try_main() -> Result<()> {
             );
             let target =
                 resolve_control_command_target(&cli.config, cli.socket.clone(), &current_dir)?;
-            show_status(&target, timestamps).await
+            show_status(&target, &given, timestamps).await
         }
         Some(Commands::ShowEnv { group, project }) => {
             prepare_log_files(&explicit_log_paths)?;
@@ -650,7 +682,7 @@ async fn try_main() -> Result<()> {
             );
             let target =
                 resolve_control_command_target(&cli.config, cli.socket.clone(), &current_dir)?;
-            show_env(&target, group, project).await
+            show_env(&target, &given, group, project).await
         }
         Some(Commands::Restart { wait_timeout }) => {
             refuse_restart_without_configs(&cli, &current_dir)?;
@@ -672,7 +704,7 @@ async fn try_main() -> Result<()> {
             );
             let target =
                 resolve_control_command_target(&cli.config, cli.socket.clone(), &current_dir)?;
-            restart_group(&target, group, project).await
+            restart_group(&target, &given, group, project).await
         }
         Some(Commands::RestartProcess {
             group,
@@ -688,7 +720,7 @@ async fn try_main() -> Result<()> {
             );
             let target =
                 resolve_control_command_target(&cli.config, cli.socket.clone(), &current_dir)?;
-            restart_process(&target, group, process, project).await
+            restart_process(&target, &given, group, process, project).await
         }
         Some(Commands::Stop { wait_timeout }) => {
             prepare_log_files(&explicit_log_paths)?;
@@ -712,7 +744,7 @@ async fn try_main() -> Result<()> {
             );
             let target =
                 resolve_control_command_target(&cli.config, cli.socket.clone(), &current_dir)?;
-            reload_config(&target).await
+            reload_config(&target, &given).await
         }
         Some(Commands::Check { file, json }) => {
             prepare_log_files(&explicit_log_paths)?;
@@ -1012,18 +1044,28 @@ impl fmt::Display for StatusNotRunning {
 
 impl std::error::Error for StatusNotRunning {}
 
+/// The `--socket` and `--config` the user gave, which a suggested command has to repeat to reach the
+/// same daemon. It never holds a path that zaz resolved.
+#[derive(Debug, Clone, Default)]
+struct GivenFlags {
+    socket: Option<PathBuf>,
+    configs: Vec<PathBuf>,
+}
+
 /// Operator-facing error raised when a daemon-API verb cannot reach the daemon
 /// because no socket is listening. Carries the target that was tried and exposes
 /// a structured recovery hint for the top-level error printer.
 #[derive(Debug, Clone)]
 struct NoDaemon {
     target: DaemonTarget,
+    given: GivenFlags,
 }
 
 impl NoDaemon {
-    fn new(target: &DaemonTarget) -> Self {
+    fn new(target: &DaemonTarget, given: &GivenFlags) -> Self {
         Self {
             target: target.clone(),
+            given: given.clone(),
         }
     }
 
@@ -1060,12 +1102,27 @@ impl NoDaemon {
         lines
     }
 
-    fn hint(&self) -> &'static str {
-        match self.target {
-            DaemonTarget::Workspace { .. } => {
-                "start one with `zaz start`, with a `--config` for each of its projects"
+    /// The command that starts the daemon this one looked for.
+    fn hint(&self) -> String {
+        const EACH_PROJECT: &str = ", with a `--config` for each of its projects";
+        let GivenFlags { socket, configs } = &self.given;
+
+        match target_flags(socket.as_deref(), configs) {
+            None => "start one with `zaz start`, adding any `--socket` or `--config` that this \
+                     command was given"
+                .to_string(),
+            Some(flags) if flags.is_empty() => {
+                let projects = match self.target {
+                    DaemonTarget::Workspace { .. } => EACH_PROJECT,
+                    _ => "",
+                };
+                format!("start one with `zaz start`{projects}")
             }
-            _ => "start one with `zaz start`",
+            Some(flags) => {
+                // A socket does not say which projects its daemon serves.
+                let projects = if configs.is_empty() { EACH_PROJECT } else { "" };
+                format!("start one with `zaz start {flags}`{projects}")
+            }
         }
     }
 }
@@ -1105,29 +1162,27 @@ enum NoDaemonHint {
 /// shape. `stop` omits the hint: an operator who asked to stop a daemon has no
 /// use for a suggestion to start one.
 fn print_no_daemon(no_daemon: &NoDaemon, hint: NoDaemonHint) {
-    use std::io::IsTerminal;
-
-    let colored = std::io::stdout().is_terminal();
-    println!("{no_daemon}");
+    let colored = color_for(std::io::stdout());
+    outln!("{no_daemon}");
 
     for (label, value) in no_daemon.annotations() {
-        println!("{}", labeled_line(label, &value, colored));
+        outln!("{}", labeled_line(label, &value, colored));
     }
 
     if matches!(hint, NoDaemonHint::Show) {
-        println!("{}", labeled_line("hint", no_daemon.hint(), colored));
+        outln!("{}", labeled_line("hint", &no_daemon.hint(), colored));
     }
 }
 
 /// Connect to the daemon `target` addresses. On connection failure, returns a
 /// `NoDaemon` error wrapped via `anyhow::Error` so the top-level printer can
 /// surface its recovery hint. A refusal is returned as itself.
-async fn connect_or_no_daemon(target: &DaemonTarget) -> Result<Client> {
+async fn connect_or_no_daemon(target: &DaemonTarget, given: &GivenFlags) -> Result<Client> {
     Client::connect(target.socket()).await.map_err(|e| {
         if e.is_refusal() {
             anyhow::Error::from(e)
         } else {
-            anyhow::Error::from(NoDaemon::new(target))
+            anyhow::Error::from(NoDaemon::new(target, given))
         }
     })
 }
@@ -1139,7 +1194,7 @@ async fn connect_or_no_daemon(target: &DaemonTarget) -> Result<Client> {
 fn handle_daemon_response(response: ApiResponse, verb: &str, default_ok: &str) -> Result<()> {
     match response {
         ApiResponse::Ok { message, .. } => {
-            println!("{}", message.unwrap_or_else(|| default_ok.to_string()));
+            outln!("{}", message.unwrap_or_else(|| default_ok.to_string()));
             Ok(())
         }
         ApiResponse::Error { message } => {
@@ -1635,7 +1690,7 @@ async fn start_daemon_command(
 
     match outcome {
         StartupOutcome::Ready(_) => {
-            println!("daemon started (pid {})", handle.id());
+            outln!("daemon started (pid {})", handle.id());
             Ok(())
         }
         StartupOutcome::LoadFailed(error) => {
@@ -1676,7 +1731,7 @@ async fn report_existing_daemon(
 ) -> Result<()> {
     match wait_on_existing(socket_path, state, wait).await? {
         Existing::Settled(_) => {
-            println!("daemon already running (socket {})", socket_path.display());
+            outln!("daemon already running (socket {})", socket_path.display());
             Ok(())
         }
         Existing::LoadFailed(error) => {
@@ -1705,9 +1760,9 @@ fn report_member_errors(state: &DaemonState) -> Result<()> {
     }
 
     for member in &state.member_errors {
-        eprintln!("member {}: [{}]", member.member, member.error.code);
+        errln!("member {}: [{}]", member.member, member.error.code);
         for line in member.error.message.lines() {
-            eprintln!("  {line}");
+            errln!("  {line}");
         }
     }
 
@@ -1773,7 +1828,7 @@ async fn report_existing_supervisor(
 ) -> Result<()> {
     match wait_on_existing(socket_path, state, wait).await? {
         Existing::Settled(state) => {
-            println!(
+            outln!(
                 "workspace supervisor already running (socket {})",
                 socket_path.display()
             );
@@ -1839,7 +1894,7 @@ async fn start_supervisor_command(
 
     match outcome {
         StartupOutcome::Ready(state) => {
-            println!("workspace supervisor started (pid {})", handle.id());
+            outln!("workspace supervisor started (pid {})", handle.id());
             report_member_errors(&state)
         }
         StartupOutcome::LoadFailed(error) => {
@@ -1874,30 +1929,34 @@ async fn start_supervisor_command(
 
 /// Connect for a query command. A missing daemon prints on stdout and exits 3, since "not
 /// running" is an answer to a query and not a failure. `preamble` prints before that block.
-async fn connect_for_query(target: &DaemonTarget, preamble: &str) -> Result<Client> {
+async fn connect_for_query(
+    target: &DaemonTarget,
+    given: &GivenFlags,
+    preamble: &str,
+) -> Result<Client> {
     match Client::connect(target.socket()).await {
         Ok(client) => Ok(client),
         Err(e) if e.is_refusal() => Err(e.into()),
         Err(_) => {
             // The "no daemon" path lands on stdout per ZAZ-005 query-command semantics, and the
             // process exits 3 via `StatusNotRunning`.
-            print!("{preamble}");
-            print_no_daemon(&NoDaemon::new(target), NoDaemonHint::Show);
+            out!("{preamble}");
+            print_no_daemon(&NoDaemon::new(target, given), NoDaemonHint::Show);
             Err(StatusNotRunning.into())
         }
     }
 }
 
-async fn show_status(target: &DaemonTarget, timestamps: bool) -> Result<()> {
+async fn show_status(target: &DaemonTarget, given: &GivenFlags, timestamps: bool) -> Result<()> {
     let client_version = status_view::client_version_line(zaz_daemon::VERSION);
-    let mut client = connect_for_query(target, &client_version).await?;
+    let mut client = connect_for_query(target, given, &client_version).await?;
 
     let response = client.request(&ApiRequest::Status).await?;
     match response {
         ApiResponse::Status { state } => {
             // Stamped after the reply so a slow daemon does not age its own answer.
             let now = EpochMillis::now();
-            print!(
+            out!(
                 "{client_version}{}",
                 status_view::render_status(&state, now, &chrono::Local, timestamps)
             );
@@ -1910,12 +1969,13 @@ async fn show_status(target: &DaemonTarget, timestamps: bool) -> Result<()> {
 /// Print the key names the running config loaded, never values.
 async fn show_env(
     target: &DaemonTarget,
+    given: &GivenFlags,
     group: Option<String>,
     project: Option<String>,
 ) -> Result<()> {
     const VERB: &str = "show-env request";
 
-    let mut client = connect_for_query(target, "").await?;
+    let mut client = connect_for_query(target, given, "").await?;
 
     // Only these two forms read differently in a workspace. Any other is sent as typed, so a daemon
     // too old to say what it is still answers it.
@@ -1943,7 +2003,7 @@ async fn show_env(
 
     match client.request(&ApiRequest::GetEnv { project }).await? {
         ApiResponse::Env { report } => {
-            print!("{}", env_view::render(&report, group.as_deref())?);
+            out!("{}", env_view::render(&report, group.as_deref())?);
             Ok(())
         }
         ApiResponse::Error { message }
@@ -1962,16 +2022,18 @@ async fn show_env(
 /// `project` with `--all`.
 async fn restart_group(
     target: &DaemonTarget,
+    given: &GivenFlags,
     group: Option<String>,
     project: Option<String>,
 ) -> Result<()> {
     let scoped = project.is_some();
     let request = group_restart_request(group, project);
-    send_restart(target, request, scoped, "restart-group").await
+    send_restart(target, given, request, scoped, "restart-group").await
 }
 
 async fn restart_process(
     target: &DaemonTarget,
+    given: &GivenFlags,
     group: String,
     process: String,
     project: Option<String>,
@@ -1982,7 +2044,7 @@ async fn restart_process(
         process,
         project,
     };
-    send_restart(target, request, scoped, "restart-process").await
+    send_restart(target, given, request, scoped, "restart-process").await
 }
 
 /// The request that restarts `group`, or every group when there is none.
@@ -1997,11 +2059,12 @@ fn group_restart_request(group: Option<String>, project: Option<String>) -> ApiR
 /// and would restart its own group of the same name, so such a request is refused before it is sent.
 async fn send_restart(
     target: &DaemonTarget,
+    given: &GivenFlags,
     request: ApiRequest,
     scoped: bool,
     verb: &str,
 ) -> Result<()> {
-    let mut client = connect_or_no_daemon(target).await?;
+    let mut client = connect_or_no_daemon(target, given).await?;
     if scoped {
         if let DaemonKind::Single { config_path } = probe_kind(&mut client).await? {
             return Err(project_outside_workspace(target, &config_path, verb));
@@ -2051,7 +2114,8 @@ async fn stop_daemon(target: &DaemonTarget, wait_timeout: Option<Duration>) -> R
         StopOutcome::NotRunning
     ) {
         // Idempotent: a stop that finds no daemon exits 0.
-        print_no_daemon(&NoDaemon::new(target), NoDaemonHint::Omit);
+        let no_daemon = NoDaemon::new(target, &GivenFlags::default());
+        print_no_daemon(&no_daemon, NoDaemonHint::Omit);
     }
 
     Ok(())
@@ -2077,7 +2141,7 @@ async fn stop_running(
 
     match request_stop(&mut client, target.socket(), holder, &wait).await? {
         Some(response) => {
-            // A workspace supervisor reports no budget, and gets the plain wait.
+            // A daemon or supervisor from an older zaz may name no budget, and gets the plain wait.
             if let ApiResponse::Ok {
                 stop_budget_ms: Some(budget),
                 ..
@@ -2087,7 +2151,7 @@ async fn stop_running(
             }
             handle_daemon_response(response, "stop", "Shutdown initiated")?;
         }
-        None => println!("shutting down"),
+        None => outln!("shutting down"),
     }
 
     // The daemon holds its socket's lock until it exits, so a start right after a stop has to
@@ -2203,8 +2267,8 @@ async fn confirm_no_daemon(socket_path: &Path) -> bool {
     false
 }
 
-async fn reload_config(target: &DaemonTarget) -> Result<()> {
-    let mut client = connect_or_no_daemon(target).await?;
+async fn reload_config(target: &DaemonTarget, given: &GivenFlags) -> Result<()> {
+    let mut client = connect_or_no_daemon(target, given).await?;
     let response = client.request(&ApiRequest::ReloadConfig).await?;
     handle_daemon_response(response, "reload", "Configuration reloaded")
 }
@@ -2252,38 +2316,50 @@ impl ConfigCheck {
 
     /// Print the findings for a reader: `OK` or each error, then what was not evaluated.
     fn print_text(&self) {
-        use yansi::Paint;
+        use yansi::{Condition, Paint};
 
         let config_path = &self.path;
         let valid = self.is_valid();
 
+        // `OK` goes to stdout and every error to stderr, so each has its own condition.
+        let out = Condition::cached(color_for(std::io::stdout()));
+        let err = Condition::cached(color_for(std::io::stderr()));
+
         match &self.loaded {
             Ok(LoadedCheck { env_files, not_run }) => {
                 if valid {
-                    println!("{}: {}", config_path.display(), "OK".green().bold());
+                    outln!(
+                        "{}: {}",
+                        config_path.display(),
+                        "OK".green().bold().whenever(out)
+                    );
                 } else {
                     for error in &env_files.errors {
-                        eprintln!(
+                        errln!(
                             "{}: {}: {}",
-                            config_path.display().bold(),
-                            "error".red().bold(),
+                            config_path.display().bold().whenever(err),
+                            "error".red().bold().whenever(err),
                             error.message()
                         );
 
                         if let Some(hint) = error.hint() {
-                            eprintln!("               {}: {}", "hint".cyan().bold(), hint);
+                            errln!(
+                                "               {}: {}",
+                                "hint".cyan().bold().whenever(err),
+                                hint
+                            );
                         }
-                        eprintln!();
+                        errln!();
                     }
 
                     let count = env_files.errors.len();
                     let plural = if count == 1 { "error" } else { "errors" };
-                    eprintln!(
+                    errln!(
                         "{} {} {} in {}",
-                        "Found".red().bold(),
-                        count.red().bold(),
-                        plural.red().bold(),
-                        config_path.display().bold()
+                        "Found".red().bold().whenever(err),
+                        count.red().bold().whenever(err),
+                        plural.red().bold().whenever(err),
+                        config_path.display().bold().whenever(err)
                     );
                 }
 
@@ -2293,7 +2369,7 @@ impl ConfigCheck {
                         .iter()
                         .map(|e| format!("{} {}", e.field, e.path.display()))
                         .collect();
-                    eprintln!("note: not evaluated, file missing: {}", missing.join(", "));
+                    errln!("note: not evaluated, file missing: {}", missing.join(", "));
                 }
 
                 if !env_files.not_read.is_empty() {
@@ -2302,7 +2378,7 @@ impl ConfigCheck {
                         .iter()
                         .map(|n| format!("{} {} ({})", n.field, n.path.display(), n.reason))
                         .collect();
-                    eprintln!("note: not evaluated, not read: {}", not_read.join(", "));
+                    errln!("note: not evaluated, not read: {}", not_read.join(", "));
                 }
 
                 if !not_run.is_empty() {
@@ -2310,7 +2386,7 @@ impl ConfigCheck {
                         .iter()
                         .map(|source| format!("{} `{}`", source.field, source.command))
                         .collect();
-                    eprintln!("note: not evaluated, not run: {}", not_run.join(", "));
+                    errln!("note: not evaluated, not run: {}", not_run.join(", "));
                 }
             }
 
@@ -2321,45 +2397,49 @@ impl ConfigCheck {
                 for error in validation_errors.iter() {
                     // Format: "path:line:column: error: message" or "path: error: message"
                     if let Some(span) = &error.span {
-                        eprint!(
+                        err!(
                             "{}:{}:{}: ",
-                            config_path.display().bold(),
-                            span.line.cyan(),
-                            span.column.cyan()
+                            config_path.display().bold().whenever(err),
+                            span.line.cyan().whenever(err),
+                            span.column.cyan().whenever(err)
                         );
                     } else {
-                        eprint!("{}: ", config_path.display().bold());
+                        err!("{}: ", config_path.display().bold().whenever(err));
                     }
-                    eprintln!("{}: {}", "error".red().bold(), error.kind);
+                    errln!("{}: {}", "error".red().bold().whenever(err), error.kind);
 
                     if let Some(hint) = &error.hint {
-                        eprintln!("               {}: {}", "hint".cyan().bold(), hint);
+                        errln!(
+                            "               {}: {}",
+                            "hint".cyan().bold().whenever(err),
+                            hint
+                        );
                     }
-                    eprintln!();
+                    errln!();
                 }
 
                 let plural = if error_count == 1 { "error" } else { "errors" };
-                eprintln!(
+                errln!(
                     "{} {} {} in {}",
-                    "Found".red().bold(),
-                    error_count.red().bold(),
-                    plural.red().bold(),
-                    config_path.display().bold()
+                    "Found".red().bold().whenever(err),
+                    error_count.red().bold().whenever(err),
+                    plural.red().bold().whenever(err),
+                    config_path.display().bold().whenever(err)
                 );
             }
 
             Err(e) => {
                 // Non-validation errors (parse errors, IO errors, etc.)
-                eprintln!(
+                errln!(
                     "{}: {}: {}",
-                    config_path.display().bold(),
-                    "error".red().bold(),
+                    config_path.display().bold().whenever(err),
+                    "error".red().bold().whenever(err),
                     e
                 );
-                eprintln!(
+                errln!(
                     "\n{} in {}",
-                    "Found 1 error".red().bold(),
-                    config_path.display().bold()
+                    "Found 1 error".red().bold().whenever(err),
+                    config_path.display().bold().whenever(err)
                 );
             }
         }
@@ -2498,7 +2578,7 @@ impl ConfigCheck {
             },
         };
 
-        println!("{}", serde_json::to_string(&result)?);
+        outln!("{}", serde_json::to_string(&result)?);
         Ok(())
     }
 }
@@ -2555,9 +2635,9 @@ fn check_env_files(config: &zaz_config::Config, config_path: &Path) -> EnvFileCh
 }
 
 fn show_ignores() -> Result<()> {
-    println!("Default ignore patterns:");
+    outln!("Default ignore patterns:");
     for pattern in zaz_watch::default_ignores() {
-        println!("  {}", pattern);
+        outln!("  {}", pattern);
     }
 
     Ok(())
@@ -2568,7 +2648,10 @@ fn generate_completions(shell: clap_complete::Shell) -> Result<()> {
 
     let mut cmd = Cli::command();
     let bin_name = cmd.get_name().to_string();
-    clap_complete::generate(shell, &mut cmd, bin_name, &mut std::io::stdout());
+    // `generate` panics on a failed write, so it gets a buffer.
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut cmd, bin_name, &mut script);
+    output::stdout(&script);
     Ok(())
 }
 
@@ -2589,9 +2672,11 @@ fn generate_man(command: Option<&str>) -> Result<()> {
         }
     };
 
+    let mut page = Vec::new();
     clap_mangen::Man::new(cmd)
         .title(title.to_uppercase())
-        .render(&mut std::io::stdout())?;
+        .render(&mut page)?;
+    output::stdout(&page);
     Ok(())
 }
 
@@ -2907,6 +2992,26 @@ mod tests {
         Cli::parse_from(args)
     }
 
+    /// Catches a change to who gets color, such as an empty `NO_COLOR` turning it off.
+    #[test]
+    fn color_is_for_a_terminal_unless_no_color_has_a_value() {
+        for (is_terminal, no_color, expected) in [
+            (true, None, true),
+            (true, Some(""), true),
+            (true, Some("1"), false),
+            (true, Some("0"), false),
+            (false, None, false),
+            (false, Some(""), false),
+            (false, Some("1"), false),
+        ] {
+            assert_eq!(
+                color_allowed(is_terminal, no_color.map(OsStr::new)),
+                expected,
+                "is_terminal={is_terminal} NO_COLOR={no_color:?}"
+            );
+        }
+    }
+
     #[test]
     fn status_accepts_timestamps_and_the_root_and_other_commands_do_not() {
         let cli = parse_cli(&["zaz", "status"]);
@@ -2973,9 +3078,20 @@ mod tests {
         assert_eq!(cli.config.len(), 2);
     }
 
+    /// What `--socket /tmp/zaz.sock` and no daemon there produce.
+    fn explicit_socket_no_daemon() -> NoDaemon {
+        let socket = PathBuf::from("/tmp/zaz.sock");
+        let given = GivenFlags {
+            socket: Some(socket.clone()),
+            configs: Vec::new(),
+        };
+
+        NoDaemon::new(&DaemonTarget::explicit(socket), &given)
+    }
+
     #[test]
     fn no_daemon_display_echoes_an_explicit_socket() {
-        let nd = NoDaemon::new(&DaemonTarget::explicit(PathBuf::from("/tmp/zaz.sock")));
+        let nd = explicit_socket_no_daemon();
         assert_eq!(nd.to_string(), "no daemon running at /tmp/zaz.sock");
     }
 
@@ -2985,7 +3101,7 @@ mod tests {
             PathBuf::from("/tmp/project/zaz.toml"),
             ConfigOrigin::CurrentDir,
         );
-        let nd = NoDaemon::new(&target);
+        let nd = NoDaemon::new(&target, &GivenFlags::default());
         assert_eq!(
             nd.to_string(),
             "no daemon running for /tmp/project/zaz.toml"
@@ -2994,7 +3110,7 @@ mod tests {
 
     #[test]
     fn no_daemon_explains_nothing_for_an_explicit_socket() {
-        let nd = NoDaemon::new(&DaemonTarget::explicit(PathBuf::from("/tmp/zaz.sock")));
+        let nd = explicit_socket_no_daemon();
         assert!(nd.annotations().is_empty());
     }
 
@@ -3002,7 +3118,7 @@ mod tests {
     fn no_daemon_shows_the_socket_for_a_config_the_operator_named() {
         let config = PathBuf::from("/tmp/project/zaz.toml");
         let target = DaemonTarget::for_config(config.clone(), ConfigOrigin::Explicit);
-        let nd = NoDaemon::new(&target);
+        let nd = NoDaemon::new(&target, &GivenFlags::default());
 
         assert_eq!(
             nd.annotations(),
@@ -3017,7 +3133,7 @@ mod tests {
     fn no_daemon_shows_the_socket_for_a_config_in_the_current_directory() {
         let config = PathBuf::from("/tmp/project/zaz.toml");
         let target = DaemonTarget::for_config(config.clone(), ConfigOrigin::CurrentDir);
-        let nd = NoDaemon::new(&target);
+        let nd = NoDaemon::new(&target, &GivenFlags::default());
 
         assert_eq!(
             nd.annotations(),
@@ -3032,7 +3148,7 @@ mod tests {
     fn no_daemon_explains_a_config_found_by_the_upward_walk() {
         let config = PathBuf::from("/tmp/project/zaz.toml");
         let target = DaemonTarget::for_config(config.clone(), ConfigOrigin::Upward);
-        let nd = NoDaemon::new(&target);
+        let nd = NoDaemon::new(&target, &GivenFlags::default());
 
         assert_eq!(
             nd.annotations(),
@@ -3049,10 +3165,35 @@ mod tests {
         );
     }
 
+    /// Catches a socket hint that loses the flag, or that offers a start with no project named.
     #[test]
     fn no_daemon_hint_points_at_zaz_start() {
-        let nd = NoDaemon::new(&DaemonTarget::explicit(PathBuf::from("/tmp/zaz.sock")));
-        assert_eq!(nd.hint(), "start one with `zaz start`");
+        let nd = explicit_socket_no_daemon();
+        assert_eq!(
+            nd.hint(),
+            "start one with `zaz start --socket /tmp/zaz.sock`, with a `--config` for each of its \
+             projects"
+        );
+    }
+
+    /// Catches a lossy path printed as a command, which would name another file.
+    #[cfg(unix)]
+    #[test]
+    fn no_daemon_hint_names_the_flags_in_words_for_a_path_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let path = PathBuf::from(OsString::from_vec(b"/tmp/z\xff.sock".to_vec()));
+        let given = GivenFlags {
+            socket: Some(path.clone()),
+            configs: vec![PathBuf::from("zaz.toml")],
+        };
+        let nd = NoDaemon::new(&DaemonTarget::explicit(path), &given);
+
+        assert_eq!(
+            nd.hint(),
+            "start one with `zaz start`, adding any `--socket` or `--config` that this command was \
+             given"
+        );
     }
 
     #[test]
@@ -3082,11 +3223,13 @@ mod tests {
 
     #[test]
     fn error_hint_surfaces_no_daemon_recovery() {
-        let err: anyhow::Error =
-            NoDaemon::new(&DaemonTarget::explicit(PathBuf::from("/tmp/zaz.sock"))).into();
+        let err: anyhow::Error = explicit_socket_no_daemon().into();
         assert_eq!(
             error_hint(&err).as_deref(),
-            Some("start one with `zaz start`")
+            Some(
+                "start one with `zaz start --socket /tmp/zaz.sock`, with a `--config` for each of \
+                 its projects"
+            )
         );
     }
 
@@ -3094,7 +3237,7 @@ mod tests {
     fn error_annotations_surface_no_daemon_provenance() {
         let target =
             DaemonTarget::for_config(PathBuf::from("/tmp/project/zaz.toml"), ConfigOrigin::Upward);
-        let err: anyhow::Error = NoDaemon::new(&target).into();
+        let err: anyhow::Error = NoDaemon::new(&target, &GivenFlags::default()).into();
         let labels: Vec<&str> = error_annotations(&err)
             .iter()
             .map(|(label, _)| *label)

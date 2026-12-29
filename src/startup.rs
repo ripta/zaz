@@ -342,7 +342,7 @@ async fn startup_outcome<P: Future<Output = DaemonAvailability>>(
 
                 if last_progress.elapsed() >= wait.progress_every {
                     last_progress = Instant::now();
-                    eprintln!(
+                    errln!(
                         "waiting for the daemon to finish loading its configuration ({}s)",
                         begun.elapsed().as_secs()
                     );
@@ -442,12 +442,12 @@ async fn winner_reply<P: Future<Output = DaemonAvailability>>(
 
 /// Print a daemon's coded load error to stderr.
 pub(crate) fn print_load_error(error: &LoadError) {
-    eprintln!("Error: the daemon failed to load its configuration:");
+    errln!("Error: the daemon failed to load its configuration:");
     for line in error.message.lines() {
-        eprintln!("  {line}");
+        errln!("  {line}");
     }
     if let Some(hint) = &error.hint {
-        eprintln!("       hint: {hint}");
+        errln!("       hint: {hint}");
     }
 }
 
@@ -499,6 +499,13 @@ pub(crate) struct SpawnedStop {
     /// Without that, it may only be waiting for a service with a long stop timeout. Killing it
     /// would cut off the escalation that stops the service, and leave the service with no owner.
     budgeted: bool,
+}
+
+impl SpawnedStop {
+    /// When the launcher stops waiting for the daemon.
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
 }
 
 /// Ask a daemon this launcher spawned to shut down. One that does not answer on its socket gets
@@ -659,7 +666,7 @@ pub(crate) async fn request_stop(
 
     let signalled = holder.is_some_and(|holder| holder.terminate(socket_path, pid));
     if signalled {
-        eprintln!(
+        errln!(
             "{} did not answer within {}; sent it SIGTERM",
             named(socket_path, pid),
             seconds(wait.limit / 2)

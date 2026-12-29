@@ -2,6 +2,8 @@
 //!
 //! This crate re-exports the main components from the zaz workspace.
 
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
 pub mod cli;
 
 pub use zaz_config as config;
