@@ -9,7 +9,8 @@ use std::sync::Arc;
 /// One recursively watched directory, in both of the forms it is compared in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Root {
-    /// The form the platform's events carry. Patterns are matched against it.
+    /// The form that is passed to notify, which reports every event under the path it was given.
+    /// Patterns are matched against it.
     pub(crate) reported: PathBuf,
 
     /// The directory with every link resolved.
@@ -20,8 +21,8 @@ impl Root {
     pub(crate) fn new(path: &Path) -> Self {
         let real = crate::paths::resolve_dir(path);
 
-        // FSEvents reports real paths. inotify reports the path that was passed to the watch,
-        // which notify makes absolute without resolving it.
+        // macOS watches the real path. Other platforms watch the absolute path with its links kept.
+        // An absolute pattern fires only when it is spelled in the watched form.
         #[cfg(target_os = "macos")]
         let reported = real.clone();
         #[cfg(not(target_os = "macos"))]

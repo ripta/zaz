@@ -7,7 +7,7 @@ use crate::error::Span;
 use crate::unknown_keys::PathSeg;
 use std::collections::HashMap;
 use std::ops::Range;
-use toml_edit::{ImDocument, Item, TableLike, Value};
+use toml_edit::{Document, Item, TableLike, Value};
 
 /// Span information extracted from TOML parsing.
 #[derive(Debug, Clone, Default)]
@@ -20,7 +20,7 @@ pub struct SpanInfo {
 
 impl SpanInfo {
     /// Collect the group name and dependency spans from a parsed document.
-    pub(crate) fn from_document(doc: &ImDocument<&str>) -> Self {
+    pub(crate) fn from_document(doc: &Document<&str>) -> Self {
         let mut info = Self::default();
         let root = Node::Item(doc.as_item());
 
@@ -73,7 +73,7 @@ impl SpanInfo {
 /// Find the byte range of the key at the end of a path.
 ///
 /// Every earlier segment is followed through tables, arrays of tables, and inline arrays.
-pub(crate) fn key_span(doc: &ImDocument<&str>, path: &[PathSeg]) -> Option<Range<usize>> {
+pub(crate) fn key_span(doc: &Document<&str>, path: &[PathSeg]) -> Option<Range<usize>> {
     let (last, parents) = path.split_last()?;
     let PathSeg::Key(key) = last else {
         return None;
@@ -141,7 +141,7 @@ mod tests {
     use super::*;
 
     fn spans_of(source: &str) -> SpanInfo {
-        SpanInfo::from_document(&ImDocument::parse(source).unwrap())
+        SpanInfo::from_document(&Document::parse(source).unwrap())
     }
 
     #[test]
@@ -190,7 +190,7 @@ patterns = ["*.ts"]
     #[test]
     fn test_key_span_follows_nested_tables() {
         let toml = "[[group]]\nname = \"a\"\n\n[[group.task]]\nname = \"t\"\ncomand = \"x\"\n";
-        let doc = ImDocument::parse(toml).unwrap();
+        let doc = Document::parse(toml).unwrap();
         let path = [
             PathSeg::Key("group".into()),
             PathSeg::Index(0),

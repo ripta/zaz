@@ -17,7 +17,7 @@ runs the tasks once without a daemon.
 From a clone of this repo:
 
 ```bash
-cargo install --path .   # or: make install
+cargo install --locked --path .   # or: make install
 ```
 
 Build without installing:

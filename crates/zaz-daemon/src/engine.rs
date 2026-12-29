@@ -3969,7 +3969,7 @@ impl Engine {
                 // A service waiting for its start has no process to check.
                 let has_process = group.pending_starts[idx]
                     .as_ref()
-                    .map_or(true, |start| start.phase == StartPhase::Exiting);
+                    .is_none_or(|start| start.phase == StartPhase::Exiting);
 
                 if !has_process {
                     continue;

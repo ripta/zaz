@@ -13,7 +13,7 @@ use nix::sys::signal::Signal;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, Read};
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -426,9 +426,9 @@ pub(crate) fn leader_has_exited(pid: u32) -> io::Result<bool> {
 
 impl Pipe {
     fn new<T: Read + AsFd + 'static>(reader: T) -> Self {
-        let flags = fcntl(reader.as_fd().as_raw_fd(), FcntlArg::F_GETFL).unwrap_or(0);
+        let flags = fcntl(reader.as_fd(), FcntlArg::F_GETFL).unwrap_or(0);
         let _ = fcntl(
-            reader.as_fd().as_raw_fd(),
+            reader.as_fd(),
             FcntlArg::F_SETFL(OFlag::from_bits_retain(flags) | OFlag::O_NONBLOCK),
         );
 

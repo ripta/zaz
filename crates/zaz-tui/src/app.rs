@@ -953,7 +953,7 @@ impl App {
             true // Always show when animations disabled
         } else {
             // Blink every ~500ms (5 ticks at 100ms rate)
-            (self.animation_tick / 5) % 2 == 0
+            (self.animation_tick / 5).is_multiple_of(2)
         }
     }
 

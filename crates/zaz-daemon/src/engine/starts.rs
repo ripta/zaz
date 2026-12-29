@@ -1539,7 +1539,7 @@ impl Engine {
     pub(super) fn cleanups_running(&self, only: Option<&[String]>) -> bool {
         self.groups
             .iter()
-            .filter(|(name, _)| only.map_or(true, |names| names.contains(name)))
+            .filter(|(name, _)| only.is_none_or(|names| names.contains(name)))
             .any(|(_, group)| group.services.iter().any(Service::cleanup_running))
     }
 

@@ -9,7 +9,7 @@ use crate::schema::{Config, Group, ServiceCommand, Settings, TaskCommand};
 use crate::toml_spanned::key_span;
 use crate::validate::suggest_similar;
 use serde::de::{self, DeserializeOwned, Deserializer, Visitor};
-use toml_edit::ImDocument;
+use toml_edit::Document;
 
 /// One step in the path to an ignored key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,13 +27,16 @@ pub(crate) struct Collected {
 pub(crate) fn collect_toml(contents: &str) -> Result<Collected, ConfigError> {
     let mut ignored = Vec::new();
 
-    let config = serde_ignored::deserialize(toml::Deserializer::new(contents), |path| {
-        ignored.push(segments(&path));
-    })
-    .map_err(|e: toml::de::Error| ConfigError::Toml {
-        message: e.message().to_string(),
-        span: e.span(),
-    })?;
+    let config = toml::Deserializer::parse(contents)
+        .and_then(|deserializer| {
+            serde_ignored::deserialize(deserializer, |path| {
+                ignored.push(segments(&path));
+            })
+        })
+        .map_err(|e: toml::de::Error| ConfigError::Toml {
+            message: e.message().to_string(),
+            span: e.span(),
+        })?;
 
     Ok(Collected { config, ignored })
 }
@@ -56,7 +59,7 @@ pub(crate) fn collect_json(contents: &str) -> Result<Collected, ConfigError> {
 /// Locations come from `doc` when it is available. JSON configs pass `None`.
 pub(crate) fn unknown_key_errors(
     ignored: &[Vec<PathSeg>],
-    doc: Option<&ImDocument<&str>>,
+    doc: Option<&Document<&str>>,
     source: &str,
 ) -> ValidationErrors {
     let mut errors = ValidationErrors::new();

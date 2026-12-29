@@ -14,7 +14,7 @@ members = [
 [workspace.package]
 version = "2026.12.1"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.91"
 license = "MIT"
 repository = "https://github.com/ripta/zaz"
 
@@ -23,37 +23,38 @@ repository = "https://github.com/ripta/zaz"
 tokio = { version = "1", features = ["full"] }
 
 # Config parsing
-toml = "0.8"
-toml_edit = { version = "0.22", features = ["parse"] }
+# Without preserve_order, unknown keys are reported alphabetically and not in file order.
+toml = { version = "1", features = ["preserve_order"] }
+toml_edit = { version = "0.25", features = ["parse"] }
 serde_ignored = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 indexmap = { version = "2", features = ["serde"] }
 
 # File watching
-notify = "7"
+notify = "9"
 globset = "0.4"
-walkdir = "2"
+walkdir = "3"
 
 # Content hashing
-sha2 = "0.10"
+sha2 = "0.11"
 
 # Random bytes
-getrandom = "0.3"
+getrandom = "0.4"
 
 # Process management
-nix = { version = "0.29", features = ["fs", "poll", "signal", "process", "term", "user"] }
-portable-pty = "0.8"
+nix = { version = "0.32", features = ["fs", "poll", "signal", "process", "term", "user"] }
+portable-pty = "0.9"
 libc = "0.2"
 
 # TUI
-ratatui = "0.29"
-crossterm = "0.28"
+ratatui = "0.30"
+crossterm = "0.29"
 
 # CLI
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
-clap_mangen = "0.2"
+clap_mangen = "0.3"
 
 # Error handling
 thiserror = "2"
@@ -91,10 +92,10 @@ humantime = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # SQLite (bundled libsqlite3 so workspace builds do not depend on a system library)
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 
 # MCP tool server
-rmcp = { version = "1.6", default-features = false, features = ["server", "macros", "transport-io"] }
+rmcp = { version = "3", default-features = false, features = ["server", "macros", "transport-io"] }
 schemars = "1"
 
 # Internal crates

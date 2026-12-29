@@ -1279,7 +1279,7 @@ impl LogBuffer {
         let through = self.evicted_through.values().copied().max();
         self.all_logs_combined_raw()
             .into_iter()
-            .filter(|(_, _, log)| through.map_or(true, |t| log.timestamp > t))
+            .filter(|(_, _, log)| through.is_none_or(|t| log.timestamp > t))
             .map(|(process, _, log)| (process, log))
             .collect()
     }

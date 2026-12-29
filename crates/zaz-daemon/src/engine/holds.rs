@@ -98,7 +98,7 @@ pub(super) fn holds_restart(group: &mut ManagedGroup, idx: usize, now: Instant) 
         RestartHold::UntilReady => true,
         RestartHold::AtMost(limit) => group.holds[idx]
             .since
-            .map_or(true, |since| now.saturating_duration_since(since) < *limit),
+            .is_none_or(|since| now.saturating_duration_since(since) < *limit),
         RestartHold::Off | RestartHold::Invalid(_) => false,
     }
 }
