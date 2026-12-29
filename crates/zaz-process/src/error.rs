@@ -10,6 +10,10 @@ pub enum ProcessError {
     #[error("failed to spawn process: {0}")]
     Spawn(#[from] io::Error),
 
+    /// The command never started. The text is the whole reason.
+    #[error("{0}")]
+    NotStarted(String),
+
     /// Failed to allocate PTY.
     #[error("failed to allocate PTY: {0}")]
     Pty(String),

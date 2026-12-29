@@ -189,9 +189,12 @@ patterns = ["**/*.go"]
   on_change_only = true
 
   [[group.task]]
-  command = "go fmt ${zaz:files}"
+  command = "go fmt ./..."
   silence = "all"
 ```
+
+`go fmt ./...` replaces `@mods` here, because `go fmt` takes files from only one
+directory at a time.
 
 `silence` accepts a finer split than modd's binary `+silent`: `"stdout"`
 and `"stderr"` hide one stream and show the other. Silenced output is hidden
@@ -295,6 +298,11 @@ Built-in variable mapping:
 | `@mods` | `${zaz:files}` |
 | `@dirmods` | `${zaz:dirs}` |
 | `@confdir` | `${zaz:root}` |
+
+On its first run, modd fills `@mods` with every matching file, and `@dirmods`
+with every directory that holds one. zaz does the same on every run that no file
+change started, a restart included. That needs a zaz newer than v2026.12.1. The
+paths are absolute, where modd's are relative.
 
 `${zaz:files}` and `${zaz:dirs}` shell-quote their values, so paths with
 spaces or shell metacharacters survive interpolation. modd's `@mods`
@@ -539,7 +547,9 @@ ui/package.json {
 
 The two `**/*.go` blocks consolidate into named test and build groups
 linked by `depends_on`, the two `ui/package.json` blocks fold into a
-single `ui` group, and the standalone proxy uses empty patterns. The
+single `ui` group, and the standalone proxy uses empty patterns.
+`go test ./...` replaces `@dirmods`, so that a save also tests the packages that
+import the changed one. The
 final file lives at [modd-example/zaz.toml](modd-example/zaz.toml) and
 is exercised by `tests/example_configs.rs`.
 
@@ -558,7 +568,7 @@ patterns = ["**/*.go"]
 
   [[group.task]]
   name = "test"
-  command = "go test ${zaz:dirs}"
+  command = "go test ./..."
 
 [[group]]
 name = "go-build"

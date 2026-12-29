@@ -2,7 +2,7 @@
 
 use crate::rule::{Root, Rule};
 use crate::watcher::Source;
-use crate::WalkError;
+use crate::{PatternSet, WalkError};
 use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -30,6 +30,22 @@ impl WalkPlan {
         self.visit(cancel, &mut |_| count += 1)?;
 
         Ok(count)
+    }
+
+    /// The same trees, with `set` as the only thing that selects a file in them.
+    pub fn selecting(mut self, set: PatternSet) -> Self {
+        self.rule.sets = [set].into();
+        self.sources.clear();
+        self
+    }
+
+    /// The files [`WalkPlan::count`] counts, sorted, each named as its events name it.
+    pub fn files(&self, cancel: &AtomicBool) -> Result<Vec<PathBuf>, WalkError> {
+        let mut files = Vec::new();
+        self.visit(cancel, &mut |file| files.push(file.to_path_buf()))?;
+        files.sort();
+
+        Ok(files)
     }
 
     /// Hand each counted file to `on_file`. A file the trees select is named as its events name it.
@@ -159,7 +175,7 @@ fn is_skippable(error: &std::io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PatternSet, Watcher, WatcherConfig};
+    use crate::{Watcher, WatcherConfig};
     use std::collections::BTreeSet;
     use std::fs;
     use std::os::unix::fs::{symlink, PermissionsExt};
@@ -528,5 +544,29 @@ mod tests {
         watcher.watch(&tree.path().join("sub")).unwrap();
 
         assert_eq!(count(&watcher).unwrap(), 1);
+    }
+
+    /// Catches a listing that hands one group the files or sources of another, or that names a file
+    /// in another form than its events do.
+    #[test]
+    fn a_listing_holds_only_what_its_own_set_selects() {
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path().canonicalize().unwrap();
+        let expected = [write(&root, "a/x.go"), write(&root, "b.go")];
+        write(&root, "gen/y.go");
+        write(&root, "node_modules/z.go");
+        write(&root, "notes.txt");
+        let env = write(&root, ".env");
+
+        let mut watcher = watching(tree.path(), vec![set(&["*.txt"], &[], &root)]);
+        watcher.set_sources(&[env]);
+
+        let go = set(&["**/*.go"], &["gen/**"], &root);
+        let listed = watcher
+            .walk_plan()
+            .selecting(go)
+            .files(&AtomicBool::new(false));
+
+        assert_eq!(listed.unwrap(), expected);
     }
 }

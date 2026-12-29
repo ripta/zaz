@@ -140,6 +140,35 @@ In a group's commands, the changed files are the ones that group's own
 `${zaz:prefix}` hold only those files. A file that only another group matches
 is left out, even when both were saved together.
 
+A run that no file change started has no changed files. The three then cover
+every file that the group's `patterns` and `ignore` select. That holds at
+startup, in `zaz task`, and on a reload, a change to a watched environment
+source, a manual restart, or a restart that a dependency causes. So
+`go test ${zaz:dirs}` tests every directory with Go files at startup, and the
+changed directories after a save. The exception is a rerun of a task that a
+restart stopped. It keeps the [files of the stopped run](#restarting-a-running-task).
+
+A save can join a run that the group still owed, such as a startup run that
+waits for a dependency. The group's startup tasks then cover every file, and its
+`on_change_only` tasks cover the save.
+
+A task such as `gofmt -w ${zaz:files}` rewrites every matching file at startup.
+Set [`on_change_only`](#tasks-grouptask) on a task that should touch only what
+you save. A restart of that one task still covers every file, unless it stops a
+run.
+
+The three are empty only when no file matches. Releases up to v2026.12.1 left
+them empty on every run without a change.
+
+The system limits how long a command can be. A longer one never starts, and the
+task fails with a line that gives the size of the command and of its file list.
+Linux allows 128 KiB, and macOS about 1 MiB with the environment included. Use a
+command that takes a whole directory instead, such as `go test ./...`. On macOS,
+a command just under the limit can start and then fail to run its own program.
+The shell reports that one, with `Argument list too long`.
+
+A deleted file counts as changed, so a path in the list may no longer exist.
+
 `${zaz:root}` errors at expansion time if the runtime context has not
 recorded a config root; in normal CLI use this is always set.
 

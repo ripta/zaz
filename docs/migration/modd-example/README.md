@@ -8,8 +8,8 @@ UI install/dev pair) maps to five zaz groups in a single `zaz.toml`.
 ## Features used
 
 - `patterns = []` standalone service for the always-on `cloud-sql-proxy`.
-- `${zaz:dirs}` so `go test` runs against the directories that changed,
-  matching modd's `@dirmods`.
+- `go test ./...` in place of modd's `@dirmods`, so that a save also tests the
+  packages that import the changed one.
 - `ignore = ["**/*_test.go"]` to express modd's `!**/*_test.go` negation.
 - `depends_on` to gate the build group behind the test group, since the
   two modd blocks shared `**/*.go`.

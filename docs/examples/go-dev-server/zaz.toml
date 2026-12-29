@@ -14,7 +14,7 @@ ignore = ["**/*_test.go", "**/testdata/**", "build/**"]
 
   [[group.task]]
   name = "test"
-  command = "go test ${zaz:dirs}"
+  command = "go test ./..."
   on_change_only = true
 
   [[group.task]]
