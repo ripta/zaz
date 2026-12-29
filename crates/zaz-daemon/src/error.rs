@@ -96,6 +96,14 @@ pub enum DaemonError {
     #[error("process '{process}' not found in group '{group}'")]
     ProcessNotFound { group: String, process: String },
 
+    /// A restart named a service whose group has not started its services. Starting it would skip
+    /// what the group still waits for.
+    #[error(
+        "the group has not started its services: {reason}. To start it anyway, restart the whole \
+         group, as `zaz restart-group` does"
+    )]
+    ServicesNotStarted { reason: NotStarted },
+
     /// Cyclic dependency detected.
     #[error("cyclic dependency detected involving: {0}")]
     CyclicDependency(String),
@@ -115,6 +123,46 @@ pub enum DaemonError {
     /// Log storage backend reported an error.
     #[error("log storage error: {0}")]
     LogStorage(#[from] LogStorageError),
+}
+
+/// Why a group has not started its services.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotStarted {
+    /// These dependencies are not ready yet.
+    WaitsFor(Vec<String>),
+    /// It was skipped, and these dependencies still read as failed or skipped.
+    SkippedBehind(Vec<String>),
+    /// Its own tasks have to pass first.
+    TasksUnfinished,
+    /// One of its own tasks failed.
+    TaskFailed,
+}
+
+impl std::fmt::Display for NotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WaitsFor(groups) => write!(f, "it is waiting for {}", named_groups(groups)),
+            Self::SkippedBehind(groups) if groups.is_empty() => {
+                f.write_str("it was skipped because a group it depends on failed")
+            }
+            Self::SkippedBehind(groups) => write!(
+                f,
+                "it was skipped because {} failed or was skipped",
+                named_groups(groups)
+            ),
+            Self::TasksUnfinished => f.write_str("its tasks have not finished"),
+            Self::TaskFailed => f.write_str("one of its tasks failed"),
+        }
+    }
+}
+
+fn named_groups(groups: &[String]) -> String {
+    let names: Vec<String> = groups
+        .iter()
+        .map(|name| format!("group '{name}'"))
+        .collect();
+
+    names.join(" and ")
 }
 
 /// A validation failure with one line per error, each ending in its code. Any other config error

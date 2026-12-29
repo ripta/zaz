@@ -117,7 +117,7 @@ impl<'de> Deserialize<'de> for HumanDuration {
 ///
 /// humantime panics on some sums past the largest `Duration` rather than failing. It is given one
 /// part at a time, which cannot panic, and the parts are added here with a check.
-fn parse_duration(value: &str) -> Result<Duration, String> {
+pub fn parse_duration(value: &str) -> Result<Duration, String> {
     // A part ends where humantime would add it to the sum: before a digit that follows a unit, or
     // before whatever follows a unit and a space.
     let mut starts = vec![0];

@@ -226,7 +226,7 @@ impl ZazMcpServer {
     #[tool(
         name = "zaz_restart_process",
         annotations(read_only_hint = false, destructive_hint = true),
-        description = "Restart a single process inside a group. `group` is the group name and `process` is the task or service `name` field as declared in the config. A running task is stopped and rerun once. An idle task runs, even an `on_change_only` one. A service is restarted. Against a workspace supervisor, set `project` to select the member."
+        description = "Restart a single process inside a group. `group` is the group name and `process` is the task or service `name` field as declared in the config. A running task is stopped and rerun once. An idle task runs, even an `on_change_only` one. A service is restarted. A service whose group has not started its services yet, such as one that waits on a dependency, is refused with the reason, and `zaz_restart_group` starts it anyway. Against a workspace supervisor, set `project` to select the member."
     )]
     async fn zaz_restart_process(
         &self,

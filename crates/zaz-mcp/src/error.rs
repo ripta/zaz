@@ -42,6 +42,23 @@ pub enum McpError {
     )]
     DaemonTooOld { feature: &'static str },
 
+    /// The daemon's answer did not say whether it is a workspace supervisor.
+    #[error("could not tell whether the daemon serves a workspace: {0}")]
+    KindUnknown(String),
+
+    /// A request named a workspace project, and the daemon serves a single config. Such a daemon
+    /// ignores the name, so the request was not sent.
+    #[error(
+        "project '{project}' names a project of a workspace, and the daemon at {} serves only \
+         {config_path}",
+        socket.display()
+    )]
+    ProjectOutsideWorkspace {
+        project: String,
+        socket: PathBuf,
+        config_path: String,
+    },
+
     /// The daemon understood the request but refused to perform the operation,
     /// e.g. an unknown group name or a config reload that fails to parse.
     #[error("daemon refused {operation}: {message}")]
@@ -64,6 +81,10 @@ impl McpError {
             Self::NoConfig { .. } => {
                 Some("run `zaz mcp` from a project directory containing zaz.toml or zaz.json")
             }
+            Self::ProjectOutsideWorkspace { .. } => Some(
+                "leave out `project` to use that config, or point `zaz mcp` at the workspace's \
+                 socket with `--socket`",
+            ),
             _ => None,
         }
     }

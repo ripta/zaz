@@ -19,8 +19,8 @@ pub use env_file::{
 };
 pub use error::{ConfigError, Span, ValidationError, ValidationErrorKind, ValidationErrors};
 pub use schema::{
-    Config, Group, HumanDuration, LogFormat, RestartHold, RunTimeout, ServiceCommand, Settings,
-    Signal, Silence, TaskCommand,
+    parse_duration, Config, Group, HumanDuration, LogFormat, RestartHold, RunTimeout,
+    ServiceCommand, Settings, Signal, Silence, TaskCommand,
 };
 pub use toml_spanned::SpanInfo;
 pub use user::{

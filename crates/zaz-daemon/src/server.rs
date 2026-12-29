@@ -372,6 +372,7 @@ async fn handle_connection(
 pub struct Client {
     reader: BufReader<tokio::net::unix::OwnedReadHalf>,
     writer: tokio::net::unix::OwnedWriteHalf,
+    server_pid: Option<u32>,
 }
 
 impl Client {
@@ -398,11 +399,31 @@ impl Client {
             .await
             .map_err(|source| crate::peer::connect_error(path, source, own_uid))?;
         crate::peer::check_server(&stream, path, own_uid)?;
+        let server_pid = crate::peer::server_pid(&stream);
         let (reader, writer) = stream.into_split();
         Ok(Self {
             reader: BufReader::new(reader),
             writer,
+            server_pid,
         })
+    }
+
+    /// The process that serves the socket, as the system reported it at the connect. `None` when
+    /// this process cannot see it, as from another pid namespace.
+    pub fn server_pid(&self) -> Option<u32> {
+        self.server_pid
+    }
+
+    /// Wait for the server to close this connection, and drop whatever it still sends.
+    ///
+    /// A daemon keeps a connection open until its client leaves or the daemon exits, so after a
+    /// `Shutdown` this returns when the daemon is gone. Unlike a check of its pid, that holds for
+    /// a daemon whose parent has not reaped it.
+    pub async fn closed(&mut self) {
+        let mut line = Vec::new();
+        while let Ok(1..) = self.reader.read_until(b'\n', &mut line).await {
+            line.clear();
+        }
     }
 
     /// Send a request and receive a response.

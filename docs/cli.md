@@ -19,7 +19,7 @@ a running daemon, validate config, and serve as an MCP tool over stdio. With no
 subcommand, `zaz` opens the TUI and autostarts a daemon when one is not already
 running.
 
-The subcommands fall into three exit-policy categories:
+Every subcommand falls into one of four exit-policy categories:
 
 - **Query** — `status`, `show-env`. Report state; `0` means running, `3` means not
   running, `1` means an operational error.
@@ -29,8 +29,11 @@ The subcommands fall into three exit-policy categories:
   postcondition; `0` once it holds, whether or not a daemon ran before. A daemon
   that runs can still fail [`zaz start`](#zaz-start) or
   [`zaz restart`](#zaz-restart).
-
-The categories are spelled out in `src/cli.rs` above the `Commands` enum.
+- **Standalone** — `run-tasks`, `run-daemon`, `check`, `list-default-ignores`,
+  `mcp`, `completions`, `man`. Need no running daemon; `0` on success, `1` on
+  failure. [`zaz run-daemon`](#zaz-run-daemon) also exits `4` when another daemon
+  serves its socket, and [`zaz run-tasks`](#zaz-run-tasks) exits `129`, `130`, or
+  `143` when a signal stops it.
 
 ## Generated surfaces
 
@@ -294,12 +297,17 @@ Mapping to subcommands:
 | `show-env` | report printed | operational error | not running |
 | `restart` | a new daemon is running | config check, stop, or start failed, or a workspace member failed | — |
 | `restart-group` | restart succeeded | no daemon, unknown group or project, `--project` outside a workspace, or API error | — |
-| `restart-process` | restart succeeded | no daemon, unknown project, group, or process, `--project` outside a workspace, or API error | — |
+| `restart-process` | restart succeeded | no daemon, unknown project, group, or process, a group that has not started its services, `--project` outside a workspace, or API error | — |
 | `reload` | reload succeeded | no daemon, or API error | — |
 | `start` | running with its config loaded (already or just started) | start or config load failed, the daemon stopped answering while loading, or a workspace member failed | — |
 | `stop` | stopped (already or just stopped) | stop failed | — |
 | `run-tasks` | all tasks finished cleanly | any task failed | — |
+| `run-daemon` | stopped when asked to | the daemon could not start, or failed | — |
 | `check` | config is valid | config invalid or unreadable | — |
+| `list-default-ignores` | patterns printed | — | — |
+| `mcp` | the client closed the connection | the server could not start, or failed | — |
+| `completions` | script printed | — | — |
+| `man` | page printed | unknown subcommand name | — |
 
 `zaz run-daemon` exits `4` when another daemon already serves its socket.
 
@@ -712,6 +720,11 @@ second one starts. What `start` does depends on that daemon:
   run `zaz reload`, or run `zaz stop`.
 - When it stops answering for 10 s while loading, `start` exits `1`.
 
+A daemon can also run without answering at all, because it is stuck or is still
+stopping. `start` gives it 10 s to answer or to exit. When it exits, `start`
+launches a new one. When it does neither, `start` launches nothing, exits `1`,
+and names its process ID. `zaz` and `zaz mcp --autostart` do the same.
+
 With two or more `--config` flags, `zaz start` launches a workspace supervisor
 instead, with one daemon per config. When a member fails to start, `start` exits
 `1`, whether it launched the supervisor or found it running. The supervisor and
@@ -737,11 +750,28 @@ running when the supervisor adopted it keeps running, with its services and
 tasks.
 
 `stop` returns once the daemon has stopped its services and released its
-socket, so a `zaz start` right after it finds the socket free. The wait is bounded by the stop budget the daemon
-reports, plus a 5 s margin. A workspace supervisor reports no budget, so its
-wait is the margin alone. A daemon still running past that makes `stop`
-exit `1` and name the daemon's pid. A daemon started by an older zaz is not
-waited for.
+socket, so a `zaz start` right after it finds the socket free. A daemon from
+v2026.7.1 or earlier is the exception: `stop` returns once it agrees to stop.
+
+`--wait-timeout` sets how long `stop` waits in all. A bare number is seconds, so
+`10` and `10s` are the same. Units combine, as in `1m30s`. The default is 30 s,
+or longer when the daemon says its services need more time to stop. A value you
+give is never extended.
+
+A daemon can be stuck, and take the request without answering it:
+
+1. Halfway through the wait, `stop` sends the daemon SIGTERM and prints its
+   process ID. SIGTERM asks for the same clean shutdown, so it is safe for a
+   daemon that is only slow. `stop` sends it only when the system and the
+   daemon's lock file agree on the process ID.
+2. When the wait ends, `stop` exits `1` and names the process ID again.
+
+`stop` never sends SIGKILL, since that leaves the daemon's services running. To
+end a daemon that does not recover, run `kill -9` on the process ID. Then check
+for services it left behind.
+
+A daemon that answered, and is still stopping its services when the wait ends,
+also makes `stop` exit `1`. It goes on stopping.
 
 When no daemon was running, `stop` prints the no-daemon block on stdout with
 the `hint:` line omitted; see
@@ -750,7 +780,11 @@ showing the derived socket is what tells an operator whether they stopped the
 daemon they meant to.
 
 <!-- BEGIN: zaz stop -->
-This subcommand takes no arguments or flags.
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--wait-timeout` `<DURATION>` | — | How long to wait for the daemon to exit, such as `10`, `10s`, or `1m`. The default is 30s, or longer when the daemon says its services need it |
 
 <!-- END: zaz stop -->
 
@@ -929,8 +963,7 @@ gone by then.
 `restart` differs from typing the two commands in these ways:
 
 - It checks every config before it stops anything.
-- A stopped daemon that holds no lock has 5 s to give up its socket. When the
-  socket is still served then, `restart` starts nothing and exits `1`.
+- It waits for a daemon from v2026.7.1 or earlier to exit too.
 - With two or more `--config` flags, it stops the workspace supervisor.
   `zaz stop` takes one `--config` at most.
 
@@ -941,10 +974,11 @@ agent's or an SSH session's.
 The stop loses the logs the old daemon held in memory and its status times, and
 disconnects its clients.
 
-A daemon that takes no lock, such as one from v2026.7.1, cannot say when it has
-exited. `restart` warns that it may still be stopping its services, and waits up
-to 5 s for it to give up its socket. It then starts the new one. A socket still
-served after 5 s is a failed stop.
+`--wait-timeout` sets how long the stop may take, as it does for
+[`zaz stop`](#zaz-stop). When the old daemon has not exited by then, `restart`
+exits `1`, names its process ID, and starts nothing. A daemon from v2026.7.1 or
+earlier does not say how long its services need. Give a longer `--wait-timeout`
+when one of them takes over 30 s to stop.
 
 With two or more `--config` flags, `restart` replaces the
 [workspace supervisor](mcp.md#workspace-supervisor) at the socket `zaz start`
@@ -961,7 +995,11 @@ A workspace member that fails to start also makes `restart` exit `1`, as it does
 running.
 
 <!-- BEGIN: zaz restart -->
-This subcommand takes no arguments or flags.
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--wait-timeout` `<DURATION>` | — | How long to wait for the old daemon to exit, such as `10`, `10s`, or `1m`. The default is 30s, or longer when the daemon says its services need it |
 
 <!-- END: zaz restart -->
 
@@ -1029,9 +1067,16 @@ restarts the groups behind its group through
 Against a workspace supervisor, name the group as `<project>/<group>` or with
 `--project`. See [Workspace projects](#workspace-projects).
 
+A service whose group has not started its services yet is refused, and nothing
+restarts. That is a group that waits for its [`depends_on`
+groups](configuration.md#dependency-order), was skipped because one of them
+failed, or whose own tasks have not passed. The error says which. To start the
+services anyway, run [`zaz restart-group`](#zaz-restart-group) on the group.
+
 Exits `1` when no daemon is running on the resolved socket, when the project,
-group, or process does not exist, when `--project` is given outside a
-workspace, or when the daemon API returns an error.
+group, or process does not exist, when the group has not started its services,
+when `--project` is given outside a workspace, or when the daemon API returns an
+error.
 
 <!-- BEGIN: zaz restart-process -->
 Alias: `rp`

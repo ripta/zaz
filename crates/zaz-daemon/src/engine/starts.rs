@@ -11,6 +11,7 @@
 
 use super::lifetimes::{self, Recording};
 use super::*;
+use crate::error::NotStarted;
 
 /// Why a service has a pending start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1416,6 +1417,41 @@ impl Engine {
             told: None,
         });
         group.failed_boot[idx] = false;
+    }
+
+    /// Why a restart by name cannot start the service, when its group has not started its services.
+    /// `None` when the restart can go ahead.
+    pub(super) fn services_not_started(
+        &mut self,
+        group_name: &str,
+        idx: usize,
+    ) -> Option<NotStarted> {
+        self.observe_exit(group_name, idx, Instant::now());
+
+        let group = self.groups.get(group_name)?;
+        if group.services_started || group.services[idx].is_running() {
+            return None;
+        }
+
+        let standing = self.standing_view();
+        let behind = |blocks: fn(Standing) -> bool| -> Vec<String> {
+            self.dependency_resolver
+                .get_dependencies(group_name)
+                .iter()
+                .filter(|dep| blocks(standing(dep)))
+                .map(|dep| dep.to_string())
+                .collect()
+        };
+        let unready = behind(|standing| standing != Standing::Ready);
+
+        Some(match group.state.status {
+            GroupStatus::Skipped => {
+                NotStarted::SkippedBehind(behind(|standing| standing == Standing::Blocked))
+            }
+            GroupStatus::Failed => NotStarted::TaskFailed,
+            _ if !unready.is_empty() => NotStarted::WaitsFor(unready),
+            _ => NotStarted::TasksUnfinished,
+        })
     }
 
     /// Restart one service on request.

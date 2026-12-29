@@ -33,9 +33,9 @@ use zaz_process::LaunchHandle;
 use crate::member_target::resolve_member_target;
 use crate::signals::ShutdownSignals;
 use crate::startup::{
-    busy_note, check_daemon_availability, lock_socket, reap_spawned, request_shutdown,
+    busy_note, check_daemon_availability, find_daemon, lock_socket, reap_spawned, request_shutdown,
     shut_down_spawned, wait_for_first_reply, wait_for_winner, DaemonAvailability, FirstReply,
-    DAEMON_READY_ATTEMPTS, DAEMON_READY_INTERVAL, WINNER_WAIT,
+    DAEMON_READY_ATTEMPTS, DAEMON_READY_INTERVAL,
 };
 
 /// How long the aggregate waits for one member's `Status`. Control verbs are not bounded.
@@ -347,14 +347,9 @@ impl Supervisor {
             .unwrap_or_else(|_| config_path.to_path_buf());
 
         let socket = socket_path_for_config(config_path);
-        let timeout = Duration::from_secs(1);
 
-        match check_daemon_availability(&socket, timeout).await {
-            DaemonAvailability::Responding(_) => {
-                return adopt_live(config_path, canonical, socket, token, provisional).await;
-            }
-            DaemonAvailability::Refused(e) => return Err(e.into()),
-            DaemonAvailability::StaleSocket | DaemonAvailability::Unreachable => {}
+        if find_daemon(&socket).await?.is_some() {
+            return adopt_live(config_path, canonical, socket, token, provisional).await;
         }
 
         let output_log = self.child_output_log(&socket);
@@ -395,13 +390,7 @@ impl Supervisor {
             }
             FirstReply::Lost => {
                 // Another launcher started this member's daemon first. It may still be binding.
-                if wait_for_winner(&socket, WINNER_WAIT).await?.is_none() {
-                    bail!(
-                        "member daemon for {} found another daemon on {}, which never answered",
-                        config_path.display(),
-                        socket.display()
-                    );
-                }
+                wait_for_winner(&socket).await?;
 
                 adopt_live(config_path, canonical, socket, token, provisional).await
             }

@@ -108,6 +108,14 @@ fn exited_uid(_stream: &UnixStream) -> Option<u32> {
     None
 }
 
+/// The process that serves the other end of `stream`. The system reports 0 for one that this process
+/// cannot see.
+pub(crate) fn server_pid(stream: &UnixStream) -> Option<u32> {
+    let pid = stream.peer_cred().ok()?.pid()?;
+
+    u32::try_from(pid).ok().filter(|pid| *pid != 0)
+}
+
 #[derive(Debug)]
 enum Verdict {
     Trusted,

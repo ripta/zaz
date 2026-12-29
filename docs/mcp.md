@@ -36,7 +36,7 @@ written to stderr or to `--log-file`. Never redirect stdout when invoking
 | `zaz_env` | `project?`, `group?` | Environment variable names the running config loaded, and the source of each. Never values. |
 | `zaz_config` | (none) | Parsed config: settings, variables, groups, tasks, services. |
 | `zaz_restart_group` | `name` | Restart one group. An idle `on_change_only` task does not run. |
-| `zaz_restart_process` | `group`, `process` | Restart a single task or service. |
+| `zaz_restart_process` | `group`, `process` | Restart a single task or service. A service whose group has not started its services is an error that says why. |
 | `zaz_restart_all` | (none) | Restart every group, respecting `depends_on`. |
 | `zaz_reload_config` | (none) | Re-read `zaz.toml`/`zaz.json` from disk and apply diffs. |
 
@@ -411,3 +411,6 @@ loads its own environment, and merging them would put one project's key names be
 `zaz_records` also targets one member, and each member keeps its own records. Set `project`, or give
 `group` as `project/group`. A query with neither is rejected, and the error names the projects. There
 is no view across members.
+
+`project` is an error against a daemon outside a workspace, in each of these five tools. That daemon
+serves one config, so it has no other project to act on. Nothing is restarted.
