@@ -4163,7 +4163,7 @@ impl Engine {
             return;
         }
 
-        tracing::info!(group = %group_name, "group ready, every readiness check passed");
+        tracing::info!(group = %group_name, "every readiness check of the group passed");
 
         self.finish_ready(group_name, pending.cascade, stopping)
             .await;
@@ -5428,6 +5428,9 @@ impl Engine {
     /// with services owes its dependents a restart when the services are signalled. A group
     /// without them owes it here, once its run has passed, when `cascade` allows. A group whose
     /// last task run failed stays `Failed` through a restart of its services.
+    ///
+    /// A group that still owes a task a rerun keeps its status. The run that starts the rerun
+    /// settles it.
     async fn finish_ready(&mut self, group_name: &str, cascade: bool, stopping: Stopping<'_>) {
         if self
             .groups
@@ -5435,6 +5438,14 @@ impl Engine {
             .is_some_and(restarts::keeps_failed)
         {
             self.cascade_failure(group_name, Failure::TaskRun, stopping);
+            return;
+        }
+
+        if self
+            .groups
+            .get(group_name)
+            .is_some_and(|group| !group.restart.reruns.is_empty())
+        {
             return;
         }
 

@@ -826,6 +826,10 @@ group, as [Dependency order](#dependency-order) describes.
 A group that fails or is skipped is gated again on its next run. A service with
 a `ready_check` that crashes in such a group can end the failure too. The group
 is `Ready` once the respawn passes its check, unless its last task run failed.
+It also stays failed or skipped while a restart still owes one of its tasks a
+[rerun](#restarting-a-running-task). The same holds for a restart of that one
+service, with or without a `ready_check`. The service still respawns, and the
+group's next run starts the rerun.
 
 The service's own log names the check once per window, then carries either
 the pass or the give-up. The give-up line quotes the last failing probe's
