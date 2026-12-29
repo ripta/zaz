@@ -57,6 +57,23 @@ pub struct DaemonState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_refresh_error: Option<LoadError>,
 
+    /// The changes of the file watches that the system has not finished for a while, oldest first.
+    /// A save may be noticed late until each is done. A short wait is left out, so a normal start
+    /// or reload shows nothing here.
+    ///
+    /// A workspace supervisor leaves it empty and reports each member's in `members`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_watches: Vec<PendingWatch>,
+
+    /// Why no file is watched, while that is so. The daemon keeps running, notices no save, and
+    /// keeps trying to watch everything again.
+    ///
+    /// A workspace supervisor leaves it unset and reports each member's in `members`.
+    ///
+    /// It is boxed to keep a status reply near the size of the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_error: Option<Box<LoadError>>,
+
     /// Failed environment refreshes per workspace member, reported only by a workspace
     /// supervisor. A member with a refresh failure is still running, so this is not
     /// `member_errors`. `env_refresh_error` carries the first of these, tagged with its member.
@@ -79,6 +96,21 @@ impl DaemonState {
         self.watched_file_count = count;
         self.watched_files_for_older_clients = count.unwrap_or(0);
     }
+}
+
+/// A change of one file watch that the system has not finished yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingWatch {
+    /// The directory whose watch is being set up or ended.
+    pub dir: String,
+
+    /// When the daemon asked for the change, in milliseconds since the Unix epoch.
+    pub since: EpochMillis,
+
+    /// Whether the watch is being ended. The system may stop every other watch meanwhile, so this
+    /// can delay a save as well.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_ending: bool,
 }
 
 /// A coded failure to load a config.
@@ -129,7 +161,7 @@ pub struct MemberError {
 }
 
 /// What a workspace supervisor knows about one member beyond its groups.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberState {
     /// The member's project token, or its config path when it failed to load, as in
     /// `MemberError`.
@@ -151,6 +183,14 @@ pub struct MemberState {
     /// field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watched_file_count: Option<usize>,
+
+    /// The member's own `pending_watches`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_watches: Vec<PendingWatch>,
+
+    /// The member's own `watch_error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_error: Option<Box<LoadError>>,
 }
 
 /// Daemon status.
@@ -308,6 +348,32 @@ mod tests {
         assert!(state.member_errors.is_empty());
     }
 
+    /// Catches a field that an older daemon does not send, or that an older client is sent for
+    /// nothing.
+    #[test]
+    fn the_watch_fields_are_optional_and_left_out_when_empty() {
+        let older = r#"{"status":"running","groups":{},"watched_files":0,"last_change":null,"members":[{"member":"api"}]}"#;
+
+        let mut state: DaemonState = serde_json::from_str(older).unwrap();
+        assert!(state.pending_watches.is_empty());
+        assert_eq!(state.watch_error, None);
+        assert!(state.members[0].pending_watches.is_empty());
+        let sent = serde_json::to_string(&state).unwrap();
+        assert!(!sent.contains("pending_watches"), "{sent}");
+        assert!(!sent.contains("watch_error"), "{sent}");
+
+        state.pending_watches = vec![PendingWatch {
+            dir: "/run/a".to_string(),
+            since: EpochMillis::from_millis(5),
+            is_ending: false,
+        }];
+        let sent = serde_json::to_value(&state).unwrap();
+        assert_eq!(
+            sent["pending_watches"],
+            serde_json::json!([{"dir": "/run/a", "since": 5}])
+        );
+    }
+
     #[test]
     fn state_without_time_fields_deserializes_with_the_times_unknown() {
         let older = r#"{"status":"running","groups":{"app":{"name":"app","status":"ready","tasks":[{"name":"test","status":"success","pid":null,"exit_code":0,"duration_ms":120}],"services":[]}},"watched_files":0,"last_change":null}"#;
@@ -388,12 +454,14 @@ mod tests {
                     daemon_version: Some("1.2.3".to_string()),
                     daemon_started_at: Some(EpochMillis::from_millis(42)),
                     watched_file_count: Some(0),
+                    ..Default::default()
                 },
                 MemberState {
                     member: "/repo/web/zaz.toml".to_string(),
                     daemon_version: None,
                     daemon_started_at: None,
                     watched_file_count: None,
+                    ..Default::default()
                 },
             ],
             ..Default::default()

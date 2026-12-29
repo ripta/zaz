@@ -914,9 +914,7 @@ impl Supervisor {
                 let path = member.config_path.display().to_string();
                 merged.members.push(MemberState {
                     member: path.clone(),
-                    daemon_version: None,
-                    daemon_started_at: None,
-                    watched_file_count: None,
+                    ..Default::default()
                 });
                 merged.groups.insert(
                     path.clone(),
@@ -953,6 +951,8 @@ impl Supervisor {
                         daemon_version: state.daemon_version,
                         daemon_started_at: state.daemon_started_at,
                         watched_file_count: state.watched_file_count,
+                        pending_watches: state.pending_watches,
+                        watch_error: state.watch_error,
                     });
 
                     if let Some(error) = state.load_error {
@@ -993,9 +993,7 @@ impl Supervisor {
                     };
                     merged.members.push(MemberState {
                         member: member.token.clone(),
-                        daemon_version: None,
-                        daemon_started_at: None,
-                        watched_file_count: None,
+                        ..Default::default()
                     });
                     let marker = GroupState {
                         name: member.token.clone(),
@@ -2570,6 +2568,39 @@ mod tests {
         state.set_watched_file_count(Some(count));
 
         status_reply(&state)
+    }
+
+    /// Catches a workspace that hides a member whose saves go unnoticed.
+    #[tokio::test]
+    async fn aggregate_status_passes_on_the_watches_of_each_member() {
+        let temp = tempfile::tempdir().unwrap();
+        let pending = vec![zaz_daemon::PendingWatch {
+            dir: "/run/a".to_string(),
+            since: EpochMillis::from_millis(5),
+            is_ending: false,
+        }];
+        let error = Box::new(LoadError::new("watch_stopped", "it stopped"));
+        let affected = status_reply(&DaemonState {
+            status: DaemonStatus::Running,
+            pending_watches: pending.clone(),
+            watch_error: Some(error.clone()),
+            ..Default::default()
+        });
+        let (affected, t1) = answering_member(temp.path(), "api", affected);
+        let (healthy, t2) = answering_member(temp.path(), "web", counting_reply(1));
+        let mut sup = test_supervisor();
+        sup.members.extend([affected, healthy]);
+
+        let state = aggregated(&sup).await;
+        for task in [t1, t2] {
+            task.abort();
+        }
+
+        assert_eq!(state.status, DaemonStatus::Running);
+        assert_eq!(state.members[0].pending_watches, pending);
+        assert_eq!(state.members[0].watch_error, Some(error));
+        assert!(state.members[1].pending_watches.is_empty());
+        assert_eq!(state.members[1].watch_error, None);
     }
 
     async fn aggregated(sup: &Supervisor) -> DaemonState {

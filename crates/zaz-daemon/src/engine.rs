@@ -13,7 +13,8 @@ use crate::records::{Record, RecordKind, Recorder, RunEnd, Stopper, TriggerKind}
 use crate::run_record::SpawnLedger;
 use crate::sources::{self, MisspelledSource, SourceIndex};
 use crate::state::{
-    DaemonState, DaemonStatus, GroupState, GroupStatus, ProcessState, ProcessStatus,
+    DaemonState, DaemonStatus, GroupState, GroupStatus, LoadError, PendingWatch, ProcessState,
+    ProcessStatus,
 };
 use crate::time::{system_clock, EpochMillis, SharedClock};
 use crate::{ApiResponse, DaemonError};
@@ -33,7 +34,7 @@ use zaz_process::{
     TERMINATE_GRACE,
 };
 use zaz_vars::Context;
-use zaz_watch::{FileEvent, PatternSet, Watcher, WatcherConfig};
+use zaz_watch::{FileEvent, PatternSet, SourceIssue, WatchTicket, Watcher, WatcherConfig};
 
 mod file_count;
 mod group_runs;
@@ -62,6 +63,13 @@ const SERVICE_RESTART_TASK_ID: &str = "__service_restart__";
 /// The longest a shutdown waits for hook drivers to finish forwarding what their hooks printed.
 /// It stops sooner when no line has been forwarded for [`KILL_GRACE`].
 const HOOK_OUTPUT_CAP: Duration = Duration::from_secs(5);
+
+/// How long a change of a file watch may take before status shows it. A normal start or reload is
+/// done well within it.
+const SHOW_PENDING_AFTER: Duration = Duration::from_secs(2);
+
+/// The code of a daemon that watches nothing because the system stopped its event stream.
+const WATCH_STOPPED: &str = "watch_stopped";
 
 /// How often the ledger of spawned process groups drops the ones that have died.
 const LEDGER_PRUNE_CADENCE: Duration = Duration::from_secs(1);
@@ -1541,6 +1549,9 @@ pub struct Engine {
     /// How long a run has between the SIGTERM and the SIGKILL of its stop. Tests lengthen it.
     stop_grace: Duration,
 
+    /// How long a change of a file watch waits before status shows it. Tests shorten it.
+    show_pending_after: Duration,
+
     /// Set when this engine runs tasks only, for `zaz run-tasks`.
     console: Option<Console>,
 
@@ -2086,8 +2097,9 @@ impl Engine {
 
     /// Create a task-only engine, awaiting the load and evaluation of its config.
     ///
-    /// The evaluation runs on its own thread, so a source that blocks does not pin a runtime
-    /// worker. `zaz run-tasks` has no event loop, so this is the one place it waits.
+    /// The evaluation runs on its own thread, and so does the start of the file watch. A source or
+    /// a system call that blocks does not pin a runtime worker. `zaz run-tasks` has no event loop,
+    /// so this is the one place it waits.
     ///
     /// `cancel` stops the command that is running. The load then fails with a cancelled error.
     pub async fn load_task_only(
@@ -2097,20 +2109,24 @@ impl Engine {
         let config_path =
             zaz_config::absolute_config_path(config_path).map_err(DaemonError::Config)?;
         let (tx, rx) = tokio::sync::oneshot::channel();
-        evaluate::prepare_detached(
-            config_path.clone(),
-            evaluate::ENV_FILE_READ_DEADLINE,
-            cancel,
+        let path = config_path.clone();
+        evaluate::run_detached(
+            move || {
+                let prepared = evaluate::prepare(&path, evaluate::ENV_FILE_READ_DEADLINE, &cancel)?;
+                let watching = Watching::start(&prepared.config, &path)?;
+
+                Ok((prepared, watching))
+            },
             move |result| {
                 let _ = tx.send(result);
             },
         );
 
-        let prepared = rx.await.unwrap_or(Err(DaemonError::EvaluationPanicked))?;
+        let (prepared, watching) = rx.await.unwrap_or(Err(DaemonError::EvaluationPanicked))?;
 
         let log_format = prepared.config.settings.log_format;
 
-        Self::from_prepared(prepared, config_path, true, log_format, true)
+        Self::from_watching(prepared, watching, config_path, true, log_format, true)
     }
 
     /// Create a new engine from a loaded configuration.
@@ -2141,14 +2157,9 @@ impl Engine {
 
     /// Build an engine from a config that is already loaded and evaluated.
     ///
-    /// `config_path` must be absolute. This does no source reads, so it is quick.
-    ///
-    /// `log_format` is the format of the echoed output. The caller passes the one its own log
-    /// lines use, since both go to one console. A reload leaves it as it is.
-    ///
-    /// A `task_only` engine holds no services at all. `zaz run-tasks` runs tasks only, so no start,
-    /// no lifecycle hook, and no shutdown stop can reach a service. A group's dependents count it
-    /// met once its tasks pass.
+    /// `config_path` must be absolute. This does no source reads, but it blocks until the file
+    /// watches are live, which the system can hold up. An event loop starts them on another thread
+    /// and calls [`Engine::from_watching`].
     pub(crate) fn from_prepared(
         prepared: Prepared,
         config_path: PathBuf,
@@ -2156,6 +2167,39 @@ impl Engine {
         log_format: LogFormat,
         task_only: bool,
     ) -> Result<Self, DaemonError> {
+        let watching = Watching::start(&prepared.config, &config_path)?;
+
+        Self::from_watching(
+            prepared,
+            watching,
+            config_path,
+            verbose_output,
+            log_format,
+            task_only,
+        )
+    }
+
+    /// Build an engine from a loaded config whose files are already watched. It is quick.
+    ///
+    /// `log_format` is the format of the echoed output. The caller passes the one its own log
+    /// lines use, since both go to one console. A reload leaves it as it is.
+    ///
+    /// A `task_only` engine holds no services at all. `zaz run-tasks` runs tasks only, so no start,
+    /// no lifecycle hook, and no shutdown stop can reach a service. A group's dependents count it
+    /// met once its tasks pass.
+    pub(crate) fn from_watching(
+        prepared: Prepared,
+        watching: Watching,
+        config_path: PathBuf,
+        verbose_output: bool,
+        log_format: LogFormat,
+        task_only: bool,
+    ) -> Result<Self, DaemonError> {
+        let Watching {
+            mut watcher,
+            sources,
+            warned_spellings,
+        } = watching;
         let Prepared {
             mut config,
             evaluated,
@@ -2173,17 +2217,6 @@ impl Engine {
 
         // Determine the config directory for variable expansion
         let config_dir = config_path.parent().unwrap_or(Path::new(".")).to_path_buf();
-
-        // Create watcher configuration
-        let watcher_config = WatcherConfig {
-            root: config_dir.clone(),
-            debounce: config.settings.debounce.as_duration(),
-        };
-
-        let mut watcher = Watcher::new(watcher_config).map_err(DaemonError::Watch)?;
-        watcher.watch(&config_dir).map_err(DaemonError::Watch)?;
-        let mut warned_spellings = HashMap::new();
-        let sources = register_sources(&mut watcher, &config, &config_dir, &mut warned_spellings);
 
         // The ledger stamps spawns from the realtime clock, whatever clock the engine is given
         // later. Its stamps are compared with what `ps` reports, never with the engine's.
@@ -2327,6 +2360,7 @@ impl Engine {
             runs: HashMap::new(),
             warn_after: WARN_AFTER,
             stop_grace: TERMINATE_GRACE,
+            show_pending_after: SHOW_PENDING_AFTER,
             console: task_only.then(|| Console::new(Box::new(std::io::stdout()), log_format)),
             ledger,
             ledger_pruned_at: Instant::now(),
@@ -2352,6 +2386,60 @@ impl Engine {
             owed_service_actions: VecDeque::new(),
             deferred_completions: VecDeque::new(),
         })
+    }
+
+    /// Names the changes of the file watches that are not live yet, if there are any.
+    pub(crate) fn watch_ticket(&self) -> Option<WatchTicket> {
+        self.watcher.ticket()
+    }
+
+    /// Whether everything that `ticket` names is live, or has failed.
+    pub(crate) fn is_watching(&self, ticket: WatchTicket) -> bool {
+        self.watcher.is_done(ticket)
+    }
+
+    /// Show each unfinished change of a file watch at once from here on.
+    #[cfg(test)]
+    pub(crate) fn show_pending_at_once(&mut self) {
+        self.show_pending_after = Duration::ZERO;
+    }
+
+    /// How many changes of a file watch the state shows as of `now`.
+    #[cfg(test)]
+    pub(crate) fn pending_watches_at(&mut self, now: Instant) -> usize {
+        self.note_watches(now);
+        self.state.pending_watches.len()
+    }
+
+    /// Copy what the watcher waits for as of `now`, or has lost, into the state.
+    fn note_watches(&mut self, now: Instant) {
+        // An apply publishes and does not poll, so the results are taken in here too.
+        self.watcher.take_results();
+
+        self.state.pending_watches = self
+            .watcher
+            .pending(now)
+            .into_iter()
+            .filter(|pending| pending.age >= self.show_pending_after)
+            .map(|pending| PendingWatch {
+                dir: pending.dir.display().to_string(),
+                since: EpochMillis::from_system_time(pending.since),
+                is_ending: pending.is_ending,
+            })
+            .collect();
+
+        self.state.watch_error = self.watcher.outage().map(|error| {
+            let error = LoadError::new(
+                WATCH_STOPPED,
+                format!("the system stopped watching files: {error} [{WATCH_STOPPED}]"),
+            )
+            .with_hint(
+                "zaz keeps trying to watch them again. Until then, run a group with \
+                 `zaz restart-group`",
+            );
+
+            Box::new(error)
+        });
     }
 
     /// Register the sources of the config that was just applied with the watcher.
@@ -5837,6 +5925,8 @@ impl Engine {
     /// The owed restarts are written into the published copy only, so no group keeps one that has
     /// gone out.
     fn update_state(&mut self) {
+        self.note_watches(Instant::now());
+
         let mut groups = self
             .groups
             .iter()
@@ -5854,16 +5944,61 @@ impl Engine {
     }
 }
 
+/// The live file watches of a config, before there is an engine to poll them.
+pub(crate) struct Watching {
+    watcher: Watcher,
+    sources: SourceIndex,
+    warned_spellings: HashMap<PathBuf, PathBuf>,
+}
+
+impl Watching {
+    /// Watch the config's directory and sources, and wait until that is live.
+    ///
+    /// The system can take its time over it, so an event loop has this run on another thread.
+    pub(crate) fn start(config: &Config, config_path: &Path) -> Result<Self, DaemonError> {
+        let config_dir = config_path.parent().unwrap_or(Path::new("."));
+        let sources = index_sources(config, config_dir);
+        let watcher_config = WatcherConfig {
+            root: config_dir.to_path_buf(),
+            debounce: config.settings.debounce.as_duration(),
+        };
+
+        let (watcher, issues) = Watcher::start(watcher_config, sources.paths())
+            .and_then(|start| start.wait())
+            .map_err(DaemonError::Watch)?;
+
+        let mut warned_spellings = HashMap::new();
+        report_sources(&sources, &issues, &mut warned_spellings);
+
+        Ok(Self {
+            watcher,
+            sources,
+            warned_spellings,
+        })
+    }
+}
+
 /// Index the config's watched sources and register them with the watcher.
 ///
-/// Every `env_watch` path is logged once, and a path that does not exist is called out so a typo
-/// shows up. A directory that cannot be watched yet is tried again while the daemon runs.
+/// A directory that cannot be watched yet is tried again while the daemon runs.
 fn register_sources(
     watcher: &mut Watcher,
     config: &Config,
     config_dir: &Path,
     warned_spellings: &mut HashMap<PathBuf, PathBuf>,
 ) -> SourceIndex {
+    let index = index_sources(config, config_dir);
+    let issues = watcher.set_sources(index.paths());
+    report_sources(&index, &issues, warned_spellings);
+
+    index
+}
+
+/// Index the config's watched sources.
+///
+/// Every `env_watch` path is logged once, and a path that does not exist is called out so a typo
+/// shows up.
+fn index_sources(config: &Config, config_dir: &Path) -> SourceIndex {
     let index = SourceIndex::build(config, config_dir);
 
     for listed in index.listed() {
@@ -5878,18 +6013,19 @@ fn register_sources(
         }
     }
 
-    for issue in watcher.set_sources(index.paths()) {
-        tracing::warn!(
-            dir = %issue.dir.display(),
-            error = %issue.error,
-            "cannot watch the directory of a source yet, so changes to it are not seen until it can be"
-        );
-    }
+    index
+}
+
+/// Log what is wrong with the sources that were just registered.
+fn report_sources(
+    index: &SourceIndex,
+    issues: &[SourceIssue],
+    warned_spellings: &mut HashMap<PathBuf, PathBuf>,
+) {
+    issues.iter().for_each(SourceIssue::warn);
 
     warned_spellings.retain(|path, _| index.declares(path));
     warn_misspelled(index.misspelled(None), warned_spellings);
-
-    index
 }
 
 /// Warn of each source spelled differently from its file, once for each name the file has.

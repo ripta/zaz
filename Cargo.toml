@@ -145,3 +145,4 @@ zaz-watch.workspace = true
 portable-pty.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
+zaz-watch = { workspace = true, features = ["testing"] }

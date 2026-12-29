@@ -6,7 +6,9 @@
 
 use chrono::{DateTime, Datelike, TimeZone};
 use std::fmt::Write as _;
-use zaz_daemon::{DaemonState, EpochMillis, GroupState, MemberState, ProcessState, ProcessStatus};
+use zaz_daemon::{
+    DaemonState, EpochMillis, GroupState, MemberState, PendingWatch, ProcessState, ProcessStatus,
+};
 
 /// The latest UTC millisecond count in year 9999. A later time never converts. A time at or
 /// below it can still land in year 10000 in a zone east of UTC, and `local` rejects that too, so
@@ -45,6 +47,7 @@ pub(crate) fn render_status<Tz: TimeZone>(
     }
 
     push_errors(&mut out, state);
+    push_watches(&mut out, state, now);
 
     if !state.members.is_empty() {
         out.push_str("Members:\n");
@@ -118,6 +121,63 @@ fn push_errors(out: &mut String, state: &DaemonState) {
             let _ = writeln!(out, "  {line}");
         }
     }
+}
+
+/// Say what keeps saves from being noticed, or noticed at once.
+fn push_watches(out: &mut String, state: &DaemonState, now: EpochMillis) {
+    if let Some(error) = &state.watch_error {
+        let _ = writeln!(out, "File watch error: [{}] no save is noticed", error.code);
+        for line in error.message.lines() {
+            let _ = writeln!(out, "  {line}");
+        }
+        if let Some(hint) = &error.hint {
+            let _ = writeln!(out, "  hint: {hint}");
+        }
+    }
+    for line in pending_watch_lines(&state.pending_watches, now) {
+        let _ = writeln!(out, "File watch: {line}");
+    }
+
+    for member in &state.members {
+        if let Some(error) = &member.watch_error {
+            let _ = writeln!(
+                out,
+                "Member file watch error: {} [{}]",
+                member.member, error.code
+            );
+            for line in error.message.lines() {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+        for line in pending_watch_lines(&member.pending_watches, now) {
+            let _ = writeln!(out, "Member file watch: {}: {line}", member.member);
+        }
+    }
+}
+
+/// One line for the watches being set up, and one for those being ended. The age is that of the
+/// oldest, since the system works through them in turn.
+fn pending_watch_lines(pending: &[PendingWatch], now: EpochMillis) -> Vec<String> {
+    let line = |is_ending: bool, doing: &str| {
+        let of_kind = || {
+            pending
+                .iter()
+                .filter(move |watch| watch.is_ending == is_ending)
+        };
+        let since = of_kind().map(|watch| watch.since).min()?;
+        let dirs: Vec<&str> = of_kind().map(|watch| watch.dir.as_str()).collect();
+
+        Some(format!(
+            "still {doing} the watch of {} ({}): saves may be noticed late",
+            dirs.join(", "),
+            human_age(since.age_ms_at(now))
+        ))
+    };
+
+    [line(false, "setting up"), line(true, "ending")]
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// A failed member, or a daemon that predates the field, reports no version.
@@ -645,12 +705,14 @@ mod tests {
                 daemon_version: Some("1.2.2".to_string()),
                 daemon_started_at: Some(ago(now, 90_000)),
                 watched_file_count: None,
+                ..Default::default()
             },
             MemberState {
                 member: "/repo/web/zaz.toml".to_string(),
                 daemon_version: None,
                 daemon_started_at: None,
                 watched_file_count: None,
+                ..Default::default()
             },
         ];
 
@@ -671,6 +733,73 @@ mod tests {
         let out = render_plain(&state, now);
         assert!(!out.contains("Daemon started"));
         assert!(!out.contains("Members:"));
+    }
+
+    #[test]
+    fn a_watch_that_is_not_set_up_yet_shows_as_one_line_with_the_oldest_age() {
+        let now = at(2026, 12, 12, 18, 0, 0);
+        let pending = |dir: &str, age: u64, is_ending: bool| PendingWatch {
+            dir: dir.to_string(),
+            since: ago(now, age),
+            is_ending,
+        };
+        let mut state = state_with(vec![]);
+        assert!(!render_plain(&state, now).contains("ile watch"));
+
+        state.pending_watches = vec![
+            pending("/run/old", 13_000, true),
+            pending("/run/a", 12_000, false),
+            pending("/run/b", 11_000, false),
+        ];
+        let out = render_plain(&state, now);
+        assert!(
+            out.contains(
+                "File watch: still setting up the watch of /run/a, /run/b (12s): saves may be \
+                 noticed late\n\
+                 File watch: still ending the watch of /run/old (13s): saves may be noticed late\n"
+            ),
+            "{out}"
+        );
+
+        let mut state = state_with(vec![]);
+        state.members = vec![MemberState {
+            member: "api".to_string(),
+            pending_watches: vec![pending("/run/a", 12_000, false)],
+            ..Default::default()
+        }];
+        let out = render_plain(&state, now);
+        assert!(
+            out.contains(
+                "Member file watch: api: still setting up the watch of /run/a (12s): saves may be \
+                 noticed late\n"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_daemon_that_watches_nothing_says_so() {
+        let now = at(2026, 12, 12, 18, 0, 0);
+        let error = Box::new(
+            LoadError::new("watch_stopped", "it stopped [watch_stopped]").with_hint("wait"),
+        );
+        let mut state = state_with(vec![]);
+        state.watch_error = Some(error.clone());
+        state.members = vec![MemberState {
+            member: "api".to_string(),
+            watch_error: Some(error),
+            ..Default::default()
+        }];
+
+        let out = render_plain(&state, now);
+        assert!(
+            out.contains(
+                "File watch error: [watch_stopped] no save is noticed\n  \
+                 it stopped [watch_stopped]\n  hint: wait\n\
+                 Member file watch error: api [watch_stopped]\n  it stopped [watch_stopped]\n"
+            ),
+            "{out}"
+        );
     }
 
     #[test]
@@ -953,18 +1082,21 @@ mod tests {
                 daemon_version: Some("1.2.2".to_string()),
                 daemon_started_at: Some(ago(now, 4 * 3_600_000)),
                 watched_file_count: None,
+                ..Default::default()
             },
             MemberState {
                 member: "web".to_string(),
                 daemon_version: None,
                 daemon_started_at: None,
                 watched_file_count: None,
+                ..Default::default()
             },
             MemberState {
                 member: "/repo/jobs/zaz.toml".to_string(),
                 daemon_version: None,
                 daemon_started_at: None,
                 watched_file_count: None,
+                ..Default::default()
             },
         ];
         state.member_errors = vec![MemberError {

@@ -16,9 +16,9 @@ use zaz_config::{
 use zaz_daemon::{
     DaemonState, DaemonStatus, DefinitionState, EndKind, EnvLevel, EnvReport, EnvSourceKind,
     EnvSourceReport, EnvStart, EpochMillis, Figures, GroupEnvReport, GroupState, GroupStatus,
-    LoadError, LogLine, LogSource, Outcomes, OutputKind, ProcessEnvReport, ProcessState,
-    ProcessStatus, RecordTarget, RecordingState, RecordsReport, RunKind, RunReport, SpawnedKind,
-    SpawnedProcess, Stopper, StoreRead, TriggerKind, UsageReport, WriterKind,
+    LoadError, LogLine, LogSource, Outcomes, OutputKind, PendingWatch, ProcessEnvReport,
+    ProcessState, ProcessStatus, RecordTarget, RecordingState, RecordsReport, RunKind, RunReport,
+    SpawnedKind, SpawnedProcess, Stopper, StoreRead, TriggerKind, UsageReport, WriterKind,
 };
 
 /// Top-level daemon status response for the `zaz_status` tool.
@@ -83,6 +83,15 @@ pub struct StatusReport {
     /// the environment it already applied until a refresh succeeds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_refresh_error: Option<LoadErrorReport>,
+    /// The changes of the daemon's file watches that the system has not finished for a while,
+    /// oldest first. A save may be noticed late until each is done. A workspace reports each
+    /// member's in `members`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_watches: Vec<PendingWatchReport>,
+    /// Why no file is watched, while that is so. The daemon runs, notices no save, and keeps trying
+    /// to watch everything again. A workspace reports each member's in `members`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_error: Option<LoadErrorReport>,
     /// Failed environment refreshes per workspace member, reported by a workspace supervisor.
     /// Each member is still running. `env_refresh_error` carries the first of these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -119,6 +128,44 @@ pub struct MemberReport {
     /// attach or collided, did not reply, has no config loaded, has no finished count, or predates
     /// the count.
     pub watched_files: Option<usize>,
+    /// The changes of this member's file watches that the system has not finished for a while.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_watches: Vec<PendingWatchReport>,
+    /// Why this member watches no file, while that is so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_error: Option<LoadErrorReport>,
+}
+
+/// A change of one file watch that the system has not finished yet.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PendingWatchReport {
+    /// The directory whose watch is being set up or ended.
+    pub dir: String,
+    /// Whether the watch is being ended, and not set up.
+    pub is_ending: bool,
+    /// When the daemon asked for the change, as an RFC 3339 UTC string with milliseconds.
+    #[schemars(extend("format" = "date-time"))]
+    pub since: Option<String>,
+    /// Milliseconds from `since` to `now`, never negative.
+    pub age_ms: Option<u64>,
+}
+
+impl PendingWatchReport {
+    fn all(pending: &[PendingWatch], now: EpochMillis) -> Vec<Self> {
+        pending
+            .iter()
+            .map(|watch| {
+                let (since, age_ms) = stamp(Some(watch.since), now);
+
+                Self {
+                    dir: watch.dir.clone(),
+                    is_ending: watch.is_ending,
+                    since,
+                    age_ms,
+                }
+            })
+            .collect()
+    }
 }
 
 /// A coded failure to load a config.
@@ -1126,6 +1173,8 @@ impl StatusReport {
                 .collect(),
             load_error: state.load_error.as_ref().map(LoadErrorReport::from),
             env_refresh_error: state.env_refresh_error.as_ref().map(LoadErrorReport::from),
+            pending_watches: PendingWatchReport::all(&state.pending_watches, now),
+            watch_error: state.watch_error.as_deref().map(LoadErrorReport::from),
             member_refresh_errors: state
                 .member_refresh_errors
                 .iter()
@@ -1155,6 +1204,8 @@ impl StatusReport {
                         daemon_started_at,
                         daemon_started_age_ms,
                         watched_files: m.watched_file_count,
+                        pending_watches: PendingWatchReport::all(&m.pending_watches, now),
+                        watch_error: m.watch_error.as_deref().map(LoadErrorReport::from),
                     }
                 })
                 .collect(),
@@ -1800,18 +1851,21 @@ mod tests {
                     daemon_version: Some("1.2.3".to_string()),
                     daemon_started_at: Some(EpochMillis::from_millis(1_700_000_001_000)),
                     watched_file_count: Some(12),
+                    ..Default::default()
                 },
                 zaz_daemon::MemberState {
                     member: "/repo/web/zaz.toml".to_string(),
                     daemon_version: None,
                     daemon_started_at: None,
                     watched_file_count: None,
+                    ..Default::default()
                 },
                 zaz_daemon::MemberState {
                     member: "wild".to_string(),
                     daemon_version: None,
                     daemon_started_at: Some(EpochMillis::from_millis(u64::MAX)),
                     watched_file_count: Some(0),
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -1943,6 +1997,43 @@ mod tests {
         assert!(report.env_refresh_error.is_some());
         assert_eq!(report.member_refresh_errors.len(), 2);
         assert_eq!(report.member_refresh_errors[1].member, "web");
+    }
+
+    #[test]
+    fn status_report_carries_the_watches_of_the_daemon_and_of_each_member() {
+        let pending = vec![zaz_daemon::PendingWatch {
+            dir: "/run/a".to_string(),
+            since: EpochMillis::from_millis(NOW.as_millis() - 12_000),
+            is_ending: false,
+        }];
+        let error = Box::new(LoadError::new("watch_stopped", "it stopped"));
+        let state = DaemonState {
+            pending_watches: pending.clone(),
+            watch_error: Some(error.clone()),
+            members: vec![zaz_daemon::MemberState {
+                member: "api".to_string(),
+                pending_watches: pending,
+                watch_error: Some(error),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let report = StatusReport::from_state(&state, NOW);
+        let member = &report.members[0];
+        for (pending, error) in [
+            (&report.pending_watches, &report.watch_error),
+            (&member.pending_watches, &member.watch_error),
+        ] {
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].dir, "/run/a");
+            assert_eq!(pending[0].age_ms, Some(12_000));
+            assert!(pending[0].since.is_some());
+            assert_eq!(error.as_ref().unwrap().code, "watch_stopped");
+        }
+
+        let json = serde_json::to_string(&StatusReport::from_state(&DaemonState::default(), NOW));
+        assert!(!json.unwrap().contains("watch_error"));
     }
 
     #[test]

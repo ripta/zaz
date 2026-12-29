@@ -2,13 +2,15 @@
 //!
 //! Provides filesystem monitoring with glob pattern matching and debouncing.
 
+mod backend;
 mod batch;
-mod detached;
 mod error;
 mod glob;
 mod paths;
 mod rule;
 mod spelling;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 #[cfg(test)]
 mod volume;
 mod walk;
@@ -20,4 +22,7 @@ pub use glob::{default_ignores, PatternSet};
 pub use paths::normalize;
 pub use spelling::{misspelling, Misspelling};
 pub use walk::WalkPlan;
-pub use watcher::{FileEvent, FileEventKind, TreeChanges, Watcher, WatcherConfig};
+pub use watcher::{
+    FileEvent, FileEventKind, PendingWatch, SourceIssue, TreeChanges, WatchTicket, Watcher,
+    WatcherConfig, WatcherStart,
+};

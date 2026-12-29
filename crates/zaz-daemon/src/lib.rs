@@ -61,7 +61,7 @@ pub use server::{
 pub use sources::{misspelled_sources, MisspelledSource};
 pub use state::{
     DaemonState, DaemonStatus, GroupState, GroupStatus, LoadError, MemberError, MemberState,
-    ProcessState, ProcessStatus,
+    PendingWatch, ProcessState, ProcessStatus,
 };
 pub use state_dir::{log_dir, secure_fallback, RefusalReason};
 pub use target::{ConfigOrigin, DaemonTarget};

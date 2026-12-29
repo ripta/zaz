@@ -25,7 +25,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 use zaz_config::{Config, EnvFileLevel, SpecialFiles};
 use zaz_process::CancelHandle;
@@ -193,44 +193,11 @@ pub(crate) fn prepare_scoped(
     Ok(Prepared { config, evaluated })
 }
 
-/// Run [`prepare`] on its own thread and deliver the result to `done`.
-///
-/// See [`run_detached`] for the thread and the panic handling.
-pub(crate) fn prepare_detached<F>(
-    config_path: PathBuf,
-    read_deadline: Duration,
-    cancel: CancelHandle,
-    done: F,
-) where
-    F: FnOnce(Result<Prepared, DaemonError>) + Send + 'static,
-{
-    run_detached(move || prepare(&config_path, read_deadline, &cancel), done);
-}
-
-/// Run [`prepare_scoped`] on its own thread and deliver the result to `done`.
-///
-/// `scope` and `config` select a full or a partial run.
-pub(crate) fn prepare_scoped_detached<F>(
-    config_path: PathBuf,
-    read_deadline: Duration,
-    cancel: CancelHandle,
-    scope: Scope,
-    config: Option<Config>,
-    cache: Arc<Mutex<EvalCache>>,
-    done: F,
-) where
-    F: FnOnce(Result<Prepared, DaemonError>) + Send + 'static,
-{
-    run_detached(
-        move || prepare_scoped(&config_path, read_deadline, &cancel, &scope, config, &cache),
-        done,
-    );
-}
-
 /// Run `work` on its own detached thread and deliver its result to `done`.
 ///
 /// The thread is detached, not a runtime blocking task, so the runtime can shut down while it
-/// runs. `work` bounds its own blocking reads and commands, so the thread always finishes.
+/// runs. An evaluation bounds its own blocking reads and commands. Nothing bounds a wait for the
+/// system to set up a file watch, so the thread may still be in one when the process exits.
 ///
 /// `done` runs exactly once. A panic in `work`, or a thread that cannot start, reaches it as an
 /// error.
