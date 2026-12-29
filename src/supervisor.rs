@@ -33,9 +33,9 @@ use zaz_process::LaunchHandle;
 use crate::member_target::resolve_member_target;
 use crate::signals::ShutdownSignals;
 use crate::startup::{
-    busy_note, check_daemon_availability, find_daemon, lock_socket, reap_spawned, request_shutdown,
-    shut_down_spawned, wait_for_first_reply, wait_for_winner, DaemonAvailability, FirstReply,
-    DAEMON_READY_ATTEMPTS, DAEMON_READY_INTERVAL,
+    ask_spawned_to_stop, busy_note, check_daemon_availability, find_daemon, lock_socket,
+    reap_spawned, request_shutdown, shut_down_spawned, wait_for_first_reply, wait_for_winner,
+    DaemonAvailability, FirstReply, DAEMON_READY_ATTEMPTS, DAEMON_READY_INTERVAL,
 };
 
 /// How long the aggregate waits for one member's `Status`. Control verbs are not bounded.
@@ -461,7 +461,9 @@ impl Supervisor {
 
         let socket = member.socket_path.clone();
         match member.handle.take() {
-            Some(mut handle) => shut_down_spawned(&socket, &mut handle).await,
+            Some(mut handle) => {
+                shut_down_spawned(&socket, &mut handle).await;
+            }
             None => {
                 request_shutdown(&socket).await;
             }
@@ -475,8 +477,8 @@ impl Supervisor {
     /// running, honoring adopt's "don't kill" intent.
     ///
     /// Every member is asked to shut down before any is waited on, so the members stop side by
-    /// side. Each is then given the time it asked for. A member is killed only once that time has
-    /// run out, since an un-reaped child reparents to init when this supervisor exits.
+    /// side. Each is then given the time it asked for, and is killed only once that has run out.
+    /// A member that named no time is never killed. It finishes stopping after this supervisor exits.
     async fn detach_all(&mut self) {
         let members = std::mem::take(&mut self.members);
         let mut stopping = Vec::new();
@@ -486,14 +488,19 @@ impl Supervisor {
                 continue;
             }
 
-            let deadline = request_shutdown(&member.socket_path).await;
-            stopping.push((member, deadline));
+            match member.handle {
+                Some(mut handle) => {
+                    let stop = ask_spawned_to_stop(&member.socket_path, &mut handle).await;
+                    stopping.push((member.socket_path, handle, stop));
+                }
+                None => {
+                    request_shutdown(&member.socket_path).await;
+                }
+            }
         }
 
-        for (mut member, deadline) in stopping {
-            if let Some(mut handle) = member.handle.take() {
-                reap_spawned(&member.socket_path, &mut handle, deadline).await;
-            }
+        for (socket_path, mut handle, stop) in stopping {
+            reap_spawned(&socket_path, &mut handle, stop).await;
         }
     }
 
@@ -617,8 +624,18 @@ impl Supervisor {
             }
 
             let config_path = self.members[index].config_path.clone();
-            if let Some(mut handle) = self.members[index].handle.take() {
-                let _ = handle.kill();
+            let member = &mut self.members[index];
+            if let Some(handle) = member.handle.as_mut() {
+                // Its services must stop before another daemon starts them again.
+                if !shut_down_spawned(&member.socket_path, handle).await {
+                    let error = format!(
+                        "its daemon (pid {}) does not answer, and is still running after SIGTERM",
+                        handle.id()
+                    );
+                    tried.push((config_path, Err(error)));
+                    continue;
+                }
+                member.handle = None;
             }
 
             match self.attach(&config_path).await {

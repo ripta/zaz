@@ -762,6 +762,11 @@ the same for the member daemons it spawned. A member daemon that was already
 running when the supervisor adopted it keeps running, with its services and
 tasks.
 
+A supervisor sends SIGTERM to a member that it cannot reach on its socket, or
+that does not answer. The member then stops its services as usual. When it is
+still running 30 s later, the supervisor logs its process ID and exits without
+it.
+
 `stop` returns once the daemon has stopped its services and released its
 socket, so a `zaz start` right after it finds the socket free. A daemon from
 v2026.7.1 or earlier is the exception: `stop` returns once it agrees to stop.

@@ -1618,8 +1618,14 @@ async fn start_daemon_command(
     let outcome = tokio::select! {
         outcome = wait_for_startup(socket_path, Some(&mut handle), &wait) => outcome?,
         _ = tokio::signal::ctrl_c() => {
-            shut_down_spawned(socket_path, &mut handle).await;
-            bail!("interrupted while the daemon was starting; it was shut down");
+            if shut_down_spawned(socket_path, &mut handle).await {
+                bail!("interrupted while the daemon was starting; it was shut down");
+            }
+            bail!(
+                "interrupted while the daemon was starting; it was sent SIGTERM and is still running \
+                 (pid {})",
+                handle.id()
+            );
         }
     };
 
@@ -1816,8 +1822,14 @@ async fn start_supervisor_command(
     let outcome = tokio::select! {
         outcome = wait_for_startup(socket_path, Some(&mut handle), &wait) => outcome?,
         _ = tokio::signal::ctrl_c() => {
-            shut_down_spawned(socket_path, &mut handle).await;
-            bail!("interrupted while the workspace was starting; it was shut down");
+            if shut_down_spawned(socket_path, &mut handle).await {
+                bail!("interrupted while the workspace was starting; it was shut down");
+            }
+            bail!(
+                "interrupted while the workspace was starting; it was sent SIGTERM and is still running \
+                 (pid {})",
+                handle.id()
+            );
         }
     };
 

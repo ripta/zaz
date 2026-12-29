@@ -5,6 +5,8 @@
 //! interface.
 
 use crate::ProcessError;
+use nix::sys::signal::{self, Signal};
+use nix::unistd::Pid;
 use std::ffi::OsString;
 use std::fs::File;
 use std::os::fd::OwnedFd;
@@ -168,6 +170,20 @@ impl LaunchHandle {
     /// exited, `None` if still running.
     pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, ProcessError> {
         self.child.try_wait().map_err(ProcessError::Spawn)
+    }
+
+    /// Ask the daemon to shut down with SIGTERM, which reaches it even when its socket does not.
+    /// Does nothing when it has already exited.
+    pub fn terminate(&mut self) -> Result<(), ProcessError> {
+        // Its pid is only free for reuse once it has been reaped, and that happens here or not at
+        // all. So a daemon that has not exited is the one the signal goes to.
+        if self.try_wait()?.is_some() {
+            return Ok(());
+        }
+
+        signal::kill(Pid::from_raw(self.child.id() as i32), Signal::SIGTERM)?;
+
+        Ok(())
     }
 
     /// Force-kill the launched daemon and reap it. Callers use this when the

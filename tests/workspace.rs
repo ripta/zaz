@@ -484,6 +484,57 @@ fn workspace_stop_waits_for_a_member_to_stop_its_services() {
     );
 }
 
+/// A member whose socket is gone still stops with its services when the workspace stops. Catches a
+/// supervisor that can only ask over the socket, and so kills a member it cannot connect to. That
+/// leaves the member's services running with no owner.
+#[test]
+fn workspace_stop_reaches_a_member_whose_socket_is_gone() {
+    let ws = Workspace::new();
+    let pid_file = ws.root.join("stubborn.pid");
+    let a = ws.member("a", &stubborn_service_config(&pid_file));
+    let b = ws.member("b", long_running_config());
+
+    assert!(ws.start_workspace(&[&a, &b]).status.success());
+    let service = wait_for_pid(&pid_file);
+    let _reap = Reap(service.clone());
+    std::fs::remove_file(ws.member_socket(&a)).expect("remove the member's socket");
+
+    let stop = ws.stop(&ws.ws_socket);
+    assert!(stop.status.success(), "{}", stderr_of(&stop));
+
+    assert!(
+        wait_dead(&service, Duration::from_secs(10)),
+        "service {service} outlived its member daemon"
+    );
+}
+
+/// A reload replaces a member it cannot connect to, and the old daemon stops its services first.
+/// Catches a reload that kills the old daemon, which leaves its service running beside the new one.
+#[test]
+fn workspace_reload_replaces_a_member_whose_socket_is_gone() {
+    let ws = Workspace::new();
+    let pid_file = ws.root.join("stubborn.pid");
+    let a = ws.member("a", &stubborn_service_config(&pid_file));
+    let b = ws.member("b", long_running_config());
+
+    assert!(ws.start_workspace(&[&a, &b]).status.success());
+    let old = wait_for_pid(&pid_file);
+    let _reap_old = Reap(old.clone());
+    std::fs::remove_file(&pid_file).expect("remove the pid file");
+    std::fs::remove_file(ws.member_socket(&a)).expect("remove the member's socket");
+
+    let reload = ws.reload(&ws.ws_socket);
+
+    assert!(reload.status.success(), "{}", stderr_of(&reload));
+    assert!(!is_alive(&old), "service {old} outlived its member daemon");
+    let new = wait_for_pid(&pid_file);
+    let _reap_new = Reap(new.clone());
+    assert_ne!(new, old);
+    assert!(ws.wait_running(&ws.member_socket(&a), Duration::from_secs(10)));
+
+    cleanup(&ws, &[&ws.ws_socket]);
+}
+
 #[test]
 fn workspace_boot_attach_loop_spawns_member_daemons() {
     let ws = Workspace::new();
