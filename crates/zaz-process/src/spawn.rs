@@ -4,22 +4,58 @@
 //! failed. `posix_spawn` forks nothing. The standard library uses it too, but not for a process
 //! that needs a session of its own. So a launched daemon starts here.
 //!
-//! A command in a PTY cannot. Its terminal has to become its controlling terminal, and macOS does
-//! not do that for one that `posix_spawn` opens.
+//! So does the helper that a command in a PTY starts through. See [`crate::pty_helper`].
 //!
 //! The unsafe code of the start is all in this module, behind a safe API.
 
 use std::ffi::{CString, OsStr, OsString};
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::ExitStatus;
 use std::ptr;
+use std::sync::{PoisonError, RwLock, RwLockReadGuard};
+
+use nix::fcntl::{fcntl, FcntlArg, FdFlag};
+
+use crate::pty_command::DEFAULT_SIGNALS;
 
 /// Start the process in a new session. It is in `sys/spawn.h`, and the libc crate lacks it.
 const POSIX_SPAWN_SETSID: libc::c_int = 0x0400;
+
+/// Held for reading by each start of a process, and for writing by [`uninherited`].
+static STARTS: RwLock<()> = RwLock::new(());
+
+/// Keep [`uninherited`] waiting for as long as the guard lives. Each start of a process holds it.
+pub(crate) fn starting() -> RwLockReadGuard<'static, ()> {
+    STARTS.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Open descriptors with `open`, which marks them close-on-exec only once they exist.
+///
+/// macOS has no call that does both. A process started in between would inherit them, and hold
+/// them open for as long as it runs. A reader of such a pipe would then wait on a stranger.
+pub(crate) fn uninherited<T>(open: impl FnOnce() -> T) -> T {
+    let _alone = STARTS.write().unwrap_or_else(PoisonError::into_inner);
+    open()
+}
+
+/// A pipe, as its read end and its write end, that no process zaz starts inherits by accident.
+pub(crate) fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    uninherited(|| {
+        let (read_end, write_end) = nix::unistd::pipe()?;
+        for end in [&read_end, &write_end] {
+            fcntl(end, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+        }
+
+        Ok((read_end, write_end))
+    })
+}
+
+/// The descriptor that [`SessionSpawn::spawn_reporting`] gives the process.
+pub(crate) const REPORT: libc::c_int = 3;
 
 /// What a process is started with. It leads a new session, and SIGPIPE has its default action.
 pub(crate) struct SessionSpawn<'a> {
@@ -39,6 +75,19 @@ pub(crate) struct SessionSpawn<'a> {
 impl SessionSpawn<'_> {
     /// Start the process, and return its pid. The caller has to reap it.
     pub(crate) fn spawn(&self) -> io::Result<u32> {
+        self.start(None)
+    }
+
+    /// Start the process with `report` as its descriptor [`REPORT`], and return its pid. The caller
+    /// has to reap it.
+    ///
+    /// It gets no descriptor but these four. No signal is blocked, and those a command in a PTY
+    /// starts with have their default action.
+    pub(crate) fn spawn_reporting(&self, report: BorrowedFd) -> io::Result<u32> {
+        self.start(Some(report))
+    }
+
+    fn start(&self, report: Option<BorrowedFd>) -> io::Result<u32> {
         let program = c_string(self.program.as_os_str())?;
         let args = self
             .args
@@ -61,13 +110,13 @@ impl SessionSpawn<'_> {
         let mut attributes = Attributes::new()?;
         let mut actions = FileActions::new()?;
 
-        // A copy of a descriptor that is itself a standard stream, held until the spawn is over.
+        // A copy of a descriptor whose number is itself a target, held until the spawn is over.
         let mut copies: Vec<OwnedFd> = Vec::new();
 
-        for (target, file) in (0..).zip(&self.stdio) {
-            // An earlier stream would overwrite it before it is copied into place.
-            let source = if file.as_raw_fd() <= libc::STDERR_FILENO {
-                copies.push(file.try_clone_to_owned()?);
+        for (target, file) in (0..).zip(self.stdio.iter().chain(&report)) {
+            // An earlier target would overwrite it before it is copied into place.
+            let source = if file.as_raw_fd() <= REPORT {
+                copies.push(copy_past_targets(file)?);
                 copies[copies.len() - 1].as_raw_fd()
             } else {
                 file.as_raw_fd()
@@ -76,8 +125,15 @@ impl SessionSpawn<'_> {
             actions.duplicate(source, target)?;
         }
 
-        attributes.start_session_with_default_sigpipe()?;
+        match report {
+            None => attributes.start_session(&[libc::SIGPIPE], 0)?,
+            Some(_) => attributes.start_session(
+                &DEFAULT_SIGNALS,
+                libc::POSIX_SPAWN_SETSIGMASK | libc::POSIX_SPAWN_CLOEXEC_DEFAULT,
+            )?,
+        }
 
+        let _starting = starting();
         let mut pid: libc::pid_t = 0;
 
         // SAFETY: `program` and every string `argv` and `envp` point at are NUL-terminated, and
@@ -100,6 +156,14 @@ impl SessionSpawn<'_> {
 
         Ok(pid as u32)
     }
+}
+
+/// A copy of `file` with a number above [`REPORT`].
+fn copy_past_targets(file: &BorrowedFd) -> io::Result<OwnedFd> {
+    let copy = fcntl(file, FcntlArg::F_DUPFD_CLOEXEC(REPORT + 1))?;
+
+    // SAFETY: the call just made the descriptor, and nothing else knows of it.
+    Ok(unsafe { OwnedFd::from_raw_fd(copy) })
 }
 
 /// The error the standard library gives for the same mistake.
@@ -142,28 +206,42 @@ impl Attributes {
         Ok(Self(raw))
     }
 
-    fn start_session_with_default_sigpipe(&mut self) -> io::Result<()> {
-        let mut signals: libc::sigset_t = 0;
-
-        // SAFETY: `signals` is a valid, writable signal set.
-        if unsafe { libc::sigemptyset(&mut signals) } == -1 {
-            return Err(io::Error::last_os_error());
-        }
-
-        // SAFETY: `signals` is a valid signal set that `sigemptyset` initialized.
-        if unsafe { libc::sigaddset(&mut signals, libc::SIGPIPE) } == -1 {
-            return Err(io::Error::last_os_error());
-        }
+    /// Have the process lead a new session, with the default action for `signals`. An empty signal
+    /// mask is set for when `flags` ask for one.
+    fn start_session(&mut self, signals: &[libc::c_int], flags: libc::c_int) -> io::Result<()> {
+        let blocked = signal_set(&[])?;
+        let signals = signal_set(signals)?;
 
         // SAFETY: `new` initialized the attributes, and `signals` is an initialized signal set
         // that the call copies.
         check(unsafe { libc::posix_spawnattr_setsigdefault(&mut self.0, &signals) })?;
 
-        let flags = POSIX_SPAWN_SETSID | libc::POSIX_SPAWN_SETSIGDEF;
+        // SAFETY: as above, for `blocked`.
+        check(unsafe { libc::posix_spawnattr_setsigmask(&mut self.0, &blocked) })?;
 
-        // SAFETY: `new` initialized the attributes. Both flags fit the short that C takes.
+        let flags = POSIX_SPAWN_SETSID | libc::POSIX_SPAWN_SETSIGDEF | flags;
+
+        // SAFETY: `new` initialized the attributes. Every flag fits the short that C takes.
         check(unsafe { libc::posix_spawnattr_setflags(&mut self.0, flags as libc::c_short) })
     }
+}
+
+fn signal_set(signals: &[libc::c_int]) -> io::Result<libc::sigset_t> {
+    let mut set: libc::sigset_t = 0;
+
+    // SAFETY: `set` is a valid, writable signal set.
+    if unsafe { libc::sigemptyset(&mut set) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+
+    for signal in signals {
+        // SAFETY: `set` is a valid signal set that `sigemptyset` initialized.
+        if unsafe { libc::sigaddset(&mut set, *signal) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    Ok(set)
 }
 
 impl Drop for Attributes {

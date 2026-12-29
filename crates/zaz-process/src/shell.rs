@@ -27,7 +27,7 @@ pub(crate) fn bad_working_dir(dir: &Path) -> io::Error {
 
 /// A spawn into a bad working directory fails with the errno of a missing program, and names no
 /// path. Say that it is the directory, when it is.
-fn name_bad_working_dir(error: io::Error, dir: Option<&Path>) -> io::Error {
+pub(crate) fn name_bad_working_dir(error: io::Error, dir: Option<&Path>) -> io::Error {
     match (error.raw_os_error(), dir) {
         (Some(libc::ENOENT | libc::ENOTDIR), Some(dir)) if !dir.is_dir() => bad_working_dir(dir),
         _ => error,
@@ -69,6 +69,8 @@ mod macos {
             let mut command = Command::new(file);
             command.arg0(shell);
             configure(&mut command);
+
+            let _starting = crate::spawn::starting();
             command.spawn()
         };
 

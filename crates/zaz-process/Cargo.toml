@@ -5,6 +5,14 @@ edition.workspace = true
 license.workspace = true
 description = "Process management for zaz"
 
+# The program that the tests start commands in a PTY through. A test program has a `main` of its own,
+# and cannot be the helper. Only the root package is installed or released, so this never is.
+[[bin]]
+name = "zaz-test-pty-helper"
+path = "tests/helper/pty_helper.rs"
+test = false
+doc = false
+
 [dependencies]
 libc.workspace = true
 nix.workspace = true

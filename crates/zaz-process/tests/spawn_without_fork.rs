@@ -1,6 +1,6 @@
 //! On macOS a command killed between `fork` and `exec` looks like a failed command. So a task, a
-//! service on pipes, a captured command, and a launched daemon start through `posix_spawn`, which
-//! forks nothing. A service in a PTY still forks.
+//! service, a captured command, and a launched daemon start through `posix_spawn`, which forks
+//! nothing. A service in a PTY starts through a helper.
 //!
 //! The count of forks is one for the whole process, so this file holds one test.
 
@@ -8,12 +8,13 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tempfile::TempDir;
-use zaz_process::{capture, CancelHandle, CaptureSpec, DaemonLauncher, Executor};
+use zaz_process::{capture, use_pty_helper, CancelHandle, CaptureSpec, DaemonLauncher, Executor};
 
 static FORKS: AtomicUsize = AtomicUsize::new(0);
 
@@ -99,8 +100,36 @@ async fn on_pipes(
     );
 }
 
+/// Start `shell` as a service in a PTY, which needs a terminal to be had.
+fn in_a_pty(
+    forked: &mut Forked,
+    case: &str,
+    shell: &str,
+    dir: &Path,
+    env: &HashMap<OsString, OsString>,
+    starts: bool,
+) {
+    let executor = Executor::new(Some(shell.to_string()))
+        .with_working_dir(dir.display().to_string())
+        .with_env(env.clone());
+    let service = forked.note(format!("a service in a PTY under {case}"), || {
+        executor.spawn("echo ran", true)
+    });
+
+    match service {
+        Ok(child) => {
+            let mut said = String::new();
+            let mut reader = child.try_clone_reader().unwrap();
+            let _ = reader.read_to_string(&mut said);
+            assert!(starts, "a service in a PTY started under {case}");
+            assert_eq!(said, "ran\r\n", "{case}");
+        }
+        Err(e) => assert!(!starts, "a service in a PTY under {case}: {e}"),
+    }
+}
+
 #[tokio::test]
-async fn nothing_outside_a_pty_forks_whatever_the_shell_and_path_are() {
+async fn nothing_forks_whatever_the_shell_and_path_are() {
     // SAFETY: the handler only adds to an atomic, which is safe in any context.
     let registered = unsafe { libc::pthread_atfork(Some(count_fork), None, None) };
     assert_eq!(registered, 0);
@@ -162,6 +191,27 @@ async fn nothing_outside_a_pty_forks_whatever_the_shell_and_path_are() {
             })
             .unwrap();
         daemon.kill().unwrap();
+    }
+
+    // The rules for the shell of a PTY differ. It passes over no file that it can execute.
+    use_pty_helper(env!("CARGO_BIN_EXE_zaz-test-pty-helper"));
+    for (case, shell, env, starts) in [
+        ("a path", "/bin/sh", usual.clone(), true),
+        ("a bare name", "sh", usual.clone(), true),
+        ("a relative path", "./mysh", usual.clone(), true),
+        ("a relative entry of PATH", "mysh", env("rel:/bin"), true),
+        ("an empty entry of PATH", "mysh", env(":/bin"), true),
+        ("no PATH", "sh", HashMap::new(), false),
+        ("a name found nowhere", "mysh", usual.clone(), false),
+        (
+            "a first match that cannot start",
+            "mysh",
+            env(&format!("{}:{}", at("broken"), at("rel"))),
+            false,
+        ),
+        ("a script with no #! line", "mysh", env(&at("plain")), true),
+    ] {
+        in_a_pty(&mut forked, case, shell, &dir, &env, starts);
     }
 
     assert_eq!(forked.0, Vec::<String>::new());

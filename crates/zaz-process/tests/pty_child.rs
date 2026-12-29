@@ -14,10 +14,17 @@ use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 use tempfile::TempDir;
-use zaz_process::ManagedChild;
+use zaz_process::{use_pty_helper, ManagedChild};
+
+static FORKS: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn count_fork() {
+    FORKS.fetch_add(1, Ordering::SeqCst);
+}
 
 /// A shell that prints what it was started with, one `name=value` per line. The kernel starts
 /// perl itself for it, so no other shell can change the signals on the way.
@@ -46,6 +53,14 @@ print "shell=", (defined $ENV{SHELL} ? $ENV{SHELL} : "unset"), "\n";
 print "args=", join("|", @ARGV), "\n";
 "#;
 
+/// What a real shell can do with its terminal, as one of its children sees it.
+const IN_A_SHELL: &str = r#"
+(: < /dev/tty) && echo opens
+/usr/bin/perl -e 'use POSIX; print POSIX::tcgetpgrp(0) == getpgrp() ? "foreground
+" : "background
+"'
+"#;
+
 fn script(path: &Path, text: &str) {
     std::fs::write(path, text).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -70,6 +85,11 @@ fn report(shell: &str, dir: Option<&str>, env: &HashMap<OsString, OsString>) -> 
 /// zaz's own signal settings, or holding zaz's descriptors.
 #[test]
 fn a_command_in_a_pty_starts_with_its_own_terminal_and_nothing_of_zaz() {
+    // SAFETY: the handler only adds to an atomic, which is safe in any context.
+    let registered = unsafe { libc::pthread_atfork(Some(count_fork), None, None) };
+    assert_eq!(registered, 0);
+    use_pty_helper(env!("CARGO_BIN_EXE_zaz-test-pty-helper"));
+
     let temp = TempDir::new().unwrap();
     let home = temp.path().canonicalize().unwrap();
     let sub = home.join("sub");
@@ -137,4 +157,20 @@ fn a_command_in_a_pty_starts_with_its_own_terminal_and_nothing_of_zaz() {
 
     let plain = home.join("plain").display().to_string();
     assert_eq!(said(&plain, None, &home_only), "wrapped the command\n");
+
+    for shell in ["/bin/sh", "/bin/bash", "/bin/zsh", "/bin/dash", "/bin/ksh"] {
+        if !Path::new(shell).exists() {
+            continue;
+        }
+
+        let child = ManagedChild::spawn_pty_with_env(shell, IN_A_SHELL, None, &home_only).unwrap();
+        let mut said = String::new();
+        let _ = child.try_clone_reader().unwrap().read_to_string(&mut said);
+        assert_eq!(said, "opens\r\nforeground\r\n", "{shell}");
+    }
+
+    // On macOS all of this went through the helper.
+    if cfg!(target_os = "macos") {
+        assert_eq!(FORKS.load(Ordering::SeqCst), 0);
+    }
 }
