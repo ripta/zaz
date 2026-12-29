@@ -1,7 +1,7 @@
 //! zaz - A modern file-watching task runner and process manager.
 
 use anyhow::{bail, Result};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
@@ -105,8 +105,7 @@ fn init_tracing(
     // A console that is not a terminal is a log file, usually the one every daemon shares. Lines
     // there carry the pid and no color codes.
     let console_is_terminal = std::io::stdout().is_terminal();
-    let console_color =
-        console_is_terminal && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
+    let console_color = color_allowed(console_is_terminal, std::env::var_os("NO_COLOR").as_deref());
     let console_format = || {
         let pretty = WithPid::when(
             !console_is_terminal,
@@ -522,6 +521,20 @@ fn error_annotations(err: &anyhow::Error) -> Vec<(&'static str, String)> {
     Vec::new()
 }
 
+/// Whether output to `stream` carries color codes. Each stream is decided on its own, since stdout
+/// can be a pipe while stderr is a terminal.
+fn color_for(stream: impl std::io::IsTerminal) -> bool {
+    color_allowed(
+        stream.is_terminal(),
+        std::env::var_os("NO_COLOR").as_deref(),
+    )
+}
+
+/// The rule of [`color_for`]: a terminal gets color unless `NO_COLOR` is set and not empty.
+fn color_allowed(is_terminal: bool, no_color: Option<&OsStr>) -> bool {
+    is_terminal && no_color.is_none_or(|v| v.is_empty())
+}
+
 /// Width of the label column in an operator-facing error block.
 ///
 /// `hint` is the label ZAZ-009 established, and every later label right-aligns
@@ -547,13 +560,13 @@ fn labeled_line(label: &str, value: &str, colored: bool) -> String {
 /// `check_config`'s validation printer: an `Error: <message>` line, any labeled
 /// annotation lines the error carries, and a `       hint: <recovery>` line
 /// underneath when the underlying error type provides one. Labels are styled
-/// when stderr is a TTY and emitted as plain text otherwise so the output
-/// remains substring-searchable for scripted consumers.
+/// when stderr is a TTY and `NO_COLOR` is unset or empty, and emitted as plain
+/// text otherwise so the output remains substring-searchable for scripted
+/// consumers.
 fn report_error(err: &anyhow::Error) {
-    use std::io::IsTerminal;
     use yansi::Paint;
 
-    let colored = std::io::stderr().is_terminal();
+    let colored = color_for(std::io::stderr());
     if colored {
         eprintln!("{}: {}", "Error".red().bold(), err);
     } else {
@@ -1134,9 +1147,7 @@ enum NoDaemonHint {
 /// shape. `stop` omits the hint: an operator who asked to stop a daemon has no
 /// use for a suggestion to start one.
 fn print_no_daemon(no_daemon: &NoDaemon, hint: NoDaemonHint) {
-    use std::io::IsTerminal;
-
-    let colored = std::io::stdout().is_terminal();
+    let colored = color_for(std::io::stdout());
     println!("{no_daemon}");
 
     for (label, value) in no_daemon.annotations() {
@@ -2290,26 +2301,38 @@ impl ConfigCheck {
 
     /// Print the findings for a reader: `OK` or each error, then what was not evaluated.
     fn print_text(&self) {
-        use yansi::Paint;
+        use yansi::{Condition, Paint};
 
         let config_path = &self.path;
         let valid = self.is_valid();
 
+        // `OK` goes to stdout and every error to stderr, so each has its own condition.
+        let out = Condition::cached(color_for(std::io::stdout()));
+        let err = Condition::cached(color_for(std::io::stderr()));
+
         match &self.loaded {
             Ok(LoadedCheck { env_files, not_run }) => {
                 if valid {
-                    println!("{}: {}", config_path.display(), "OK".green().bold());
+                    println!(
+                        "{}: {}",
+                        config_path.display(),
+                        "OK".green().bold().whenever(out)
+                    );
                 } else {
                     for error in &env_files.errors {
                         eprintln!(
                             "{}: {}: {}",
-                            config_path.display().bold(),
-                            "error".red().bold(),
+                            config_path.display().bold().whenever(err),
+                            "error".red().bold().whenever(err),
                             error.message()
                         );
 
                         if let Some(hint) = error.hint() {
-                            eprintln!("               {}: {}", "hint".cyan().bold(), hint);
+                            eprintln!(
+                                "               {}: {}",
+                                "hint".cyan().bold().whenever(err),
+                                hint
+                            );
                         }
                         eprintln!();
                     }
@@ -2318,10 +2341,10 @@ impl ConfigCheck {
                     let plural = if count == 1 { "error" } else { "errors" };
                     eprintln!(
                         "{} {} {} in {}",
-                        "Found".red().bold(),
-                        count.red().bold(),
-                        plural.red().bold(),
-                        config_path.display().bold()
+                        "Found".red().bold().whenever(err),
+                        count.red().bold().whenever(err),
+                        plural.red().bold().whenever(err),
+                        config_path.display().bold().whenever(err)
                     );
                 }
 
@@ -2361,17 +2384,21 @@ impl ConfigCheck {
                     if let Some(span) = &error.span {
                         eprint!(
                             "{}:{}:{}: ",
-                            config_path.display().bold(),
-                            span.line.cyan(),
-                            span.column.cyan()
+                            config_path.display().bold().whenever(err),
+                            span.line.cyan().whenever(err),
+                            span.column.cyan().whenever(err)
                         );
                     } else {
-                        eprint!("{}: ", config_path.display().bold());
+                        eprint!("{}: ", config_path.display().bold().whenever(err));
                     }
-                    eprintln!("{}: {}", "error".red().bold(), error.kind);
+                    eprintln!("{}: {}", "error".red().bold().whenever(err), error.kind);
 
                     if let Some(hint) = &error.hint {
-                        eprintln!("               {}: {}", "hint".cyan().bold(), hint);
+                        eprintln!(
+                            "               {}: {}",
+                            "hint".cyan().bold().whenever(err),
+                            hint
+                        );
                     }
                     eprintln!();
                 }
@@ -2379,10 +2406,10 @@ impl ConfigCheck {
                 let plural = if error_count == 1 { "error" } else { "errors" };
                 eprintln!(
                     "{} {} {} in {}",
-                    "Found".red().bold(),
-                    error_count.red().bold(),
-                    plural.red().bold(),
-                    config_path.display().bold()
+                    "Found".red().bold().whenever(err),
+                    error_count.red().bold().whenever(err),
+                    plural.red().bold().whenever(err),
+                    config_path.display().bold().whenever(err)
                 );
             }
 
@@ -2390,14 +2417,14 @@ impl ConfigCheck {
                 // Non-validation errors (parse errors, IO errors, etc.)
                 eprintln!(
                     "{}: {}: {}",
-                    config_path.display().bold(),
-                    "error".red().bold(),
+                    config_path.display().bold().whenever(err),
+                    "error".red().bold().whenever(err),
                     e
                 );
                 eprintln!(
                     "\n{} in {}",
-                    "Found 1 error".red().bold(),
-                    config_path.display().bold()
+                    "Found 1 error".red().bold().whenever(err),
+                    config_path.display().bold().whenever(err)
                 );
             }
         }
@@ -2943,6 +2970,26 @@ mod tests {
 
     fn parse_cli(args: &[&str]) -> Cli {
         Cli::parse_from(args)
+    }
+
+    /// Catches a change to who gets color, such as an empty `NO_COLOR` turning it off.
+    #[test]
+    fn color_is_for_a_terminal_unless_no_color_has_a_value() {
+        for (is_terminal, no_color, expected) in [
+            (true, None, true),
+            (true, Some(""), true),
+            (true, Some("1"), false),
+            (true, Some("0"), false),
+            (false, None, false),
+            (false, Some(""), false),
+            (false, Some("1"), false),
+        ] {
+            assert_eq!(
+                color_allowed(is_terminal, no_color.map(OsStr::new)),
+                expected,
+                "is_terminal={is_terminal} NO_COLOR={no_color:?}"
+            );
+        }
     }
 
     #[test]
