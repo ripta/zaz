@@ -1215,6 +1215,7 @@ Field semantics:
 | `not_evaluated.missing` | array | Each `env_file` that does not exist, with its `field` and `path`. |
 | `not_evaluated.not_read` | array | Each `env_file` that is not a regular file, with its `field`, `path`, and `reason`. |
 | `not_evaluated.not_run` | array | Each `env_command`, with its `field` and `command`. |
+| `misspelled` | array (optional) | Each `env_file` or `env_watch` path spelled differently from its file, with its `field`, `path`, `file`, and `reason`. Left out like `not_evaluated`. |
 
 Nothing in `not_evaluated` affects `valid` or the exit code. See
 [When sources load](configuration.md#when-sources-load).

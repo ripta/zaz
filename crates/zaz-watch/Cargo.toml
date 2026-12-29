@@ -12,6 +12,7 @@ notify.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+unicode-normalization.workspace = true
 walkdir.workspace = true
 
 [dev-dependencies]

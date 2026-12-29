@@ -1,6 +1,7 @@
 //! Counting the files a watcher watches, by walking its trees.
 
 use crate::rule::{Root, Rule};
+use crate::spelling;
 use crate::watcher::Source;
 use crate::{PatternSet, WalkError};
 use std::collections::HashSet;
@@ -142,9 +143,17 @@ impl WalkPlan {
         let registered = source.target.as_ref().unwrap_or(&source.key);
         let file = source.key.canonicalize().ok()?;
 
-        if file != *registered || !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        // The same file under another spelling of the same name still fires.
+        let is_registered = file == *registered
+            || (spelling::fold(file.as_os_str()) == spelling::fold(registered.as_os_str())
+                && spelling::entry_id(&file) == spelling::entry_id(registered));
+
+        if !is_registered || !file.metadata().is_ok_and(|meta| meta.is_file()) {
             return None;
         }
+
+        // The trees name a file as the disk does, and it must count once beside them.
+        let file = spelling::on_disk(&file).unwrap_or(file);
 
         let is_watched = |path: &PathBuf| {
             path.parent()
@@ -558,18 +567,26 @@ mod tests {
         assert_eq!(count(&watcher).unwrap(), 0);
     }
 
-    /// A source name that differs from the file's only by case opens on macOS, and no event for
-    /// the file names it. Catches a count of such a source.
+    /// A source name that differs from the file's only by case opens on a volume that ignores
+    /// case, and a save of the file fires it. Catches a count that leaves such a source out, or that
+    /// counts it beside the file the tree selects.
     #[test]
-    fn a_source_spelled_in_another_case_is_not_counted() {
+    fn a_source_spelled_in_another_case_counts_as_its_file() {
         let tree = tempfile::tempdir().unwrap();
         let root = tree.path().canonicalize().unwrap();
+        if !crate::volume::ignores_case(&root) {
+            return;
+        }
         write(&root, "app.env");
 
-        let mut watcher = watching(&root, Vec::new());
-        assert!(watcher.set_sources(&[root.join("APP.env")]).is_empty());
+        for sets in [Vec::new(), vec![set(&["*.env"], &[], &root)]] {
+            let mut watcher = watching(&root, sets);
+            assert!(watcher
+                .set_sources(&[root.join("APP.env"), root.join("App.env")])
+                .is_empty());
 
-        assert_eq!(count(&watcher).unwrap(), 0);
+            assert_eq!(count(&watcher).unwrap(), 1);
+        }
     }
 
     #[test]

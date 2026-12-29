@@ -1,7 +1,7 @@
 mod support;
 
 use serde_json::Value;
-use support::{run_zaz, stderr_string, stdout_string};
+use support::{run_zaz, stderr_string, stdout_string, volume_ignores_case};
 use tempfile::TempDir;
 
 const CONFIG: &str = r#"
@@ -46,6 +46,42 @@ fn check_passes_and_lists_a_missing_env_file_as_not_evaluated() {
     assert_eq!(output.status.code(), Some(0));
     assert!(stdout_string(&output).contains("OK"));
     assert!(stderr_string(&output).contains("not evaluated, file missing"));
+}
+
+#[test]
+fn check_notes_a_source_spelled_in_another_case_and_passes() {
+    let temp = project(None);
+    let dir = temp.path().canonicalize().unwrap();
+    if !volume_ignores_case(&dir) {
+        return;
+    }
+    std::fs::write(dir.join(".ENV"), "V=1\n").unwrap();
+
+    let output = run_zaz(&dir, &["check", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_string(&output));
+
+    let result: Value = serde_json::from_str(&stdout_string(&output)).unwrap();
+    assert_eq!(result["valid"], true);
+    let misspelled = result["misspelled"].as_array().unwrap();
+    assert_eq!(misspelled.len(), 1);
+    assert_eq!(misspelled[0]["field"], "group 'app' env_file");
+    assert_eq!(misspelled[0]["path"], dir.join(".env").to_str().unwrap());
+    assert_eq!(misspelled[0]["file"], dir.join(".ENV").to_str().unwrap());
+
+    let output = run_zaz(&dir, &["check"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(stdout_string(&output).contains("OK"));
+    let note = format!(
+        "note: group 'app' env_file {} is spelled in another letter case than its file, {}. The \
+         same config does not find the file on Linux or another case-sensitive file system.",
+        dir.join(".env").display(),
+        dir.join(".ENV").display()
+    );
+    assert!(
+        stderr_string(&output).contains(&note),
+        "{}",
+        stderr_string(&output)
+    );
 }
 
 #[test]

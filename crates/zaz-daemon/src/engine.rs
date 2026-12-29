@@ -11,7 +11,7 @@ use crate::log_store::LogSender;
 use crate::notify::Notifier;
 use crate::records::{Record, RecordKind, Recorder, RunEnd, Stopper, TriggerKind};
 use crate::run_record::SpawnLedger;
-use crate::sources::{self, SourceIndex};
+use crate::sources::{self, MisspelledSource, SourceIndex};
 use crate::state::{
     DaemonState, DaemonStatus, GroupState, GroupStatus, ProcessState, ProcessStatus,
 };
@@ -1581,6 +1581,9 @@ pub struct Engine {
     /// The watched sources of the running config, by the path the watcher reports.
     sources: SourceIndex,
 
+    /// Each source path that has been warned about, with the name its file had then.
+    warned_spellings: HashMap<PathBuf, PathBuf>,
+
     /// Where a source change asks the host for a partial evaluation. Unset when no host drives
     /// the engine.
     refresh_tx: Option<mpsc::UnboundedSender<BTreeSet<PathBuf>>>,
@@ -2179,7 +2182,8 @@ impl Engine {
 
         let mut watcher = Watcher::new(watcher_config).map_err(DaemonError::Watch)?;
         watcher.watch(&config_dir).map_err(DaemonError::Watch)?;
-        let sources = register_sources(&mut watcher, &config, &config_dir);
+        let mut warned_spellings = HashMap::new();
+        let sources = register_sources(&mut watcher, &config, &config_dir, &mut warned_spellings);
 
         // The ledger stamps spawns from the realtime clock, whatever clock the engine is given
         // later. Its stamps are compared with what `ps` reports, never with the engine's.
@@ -2335,6 +2339,7 @@ impl Engine {
             notifier,
             ready_notice_owed: true,
             sources,
+            warned_spellings,
             refresh_tx: None,
             stale_groups: HashSet::new(),
             held: Vec::new(),
@@ -2357,7 +2362,12 @@ impl Engine {
             .unwrap_or(Path::new("."))
             .to_path_buf();
 
-        self.sources = register_sources(&mut self.watcher, &self.config, &config_dir);
+        self.sources = register_sources(
+            &mut self.watcher,
+            &self.config,
+            &config_dir,
+            &mut self.warned_spellings,
+        );
     }
 
     /// Whether a group waits for a dependency, with no start queued.
@@ -2705,11 +2715,14 @@ impl Engine {
             return Vec::new();
         };
 
-        events
+        // A file that two sources name has an event for each.
+        let files: BTreeSet<&Path> = events
             .iter()
             .filter(|e| patterns.matches(&e.path))
-            .map(|e| e.path.clone())
-            .collect()
+            .map(|e| e.path.as_path())
+            .collect();
+
+        files.into_iter().map(Path::to_path_buf).collect()
     }
 
     /// Route one batch from the watcher.
@@ -3941,6 +3954,12 @@ impl Engine {
         self.process_task_completions().await;
 
         let batch = self.watcher.poll();
+
+        let appeared = self.watcher.take_appeared();
+        if !appeared.is_empty() {
+            let misspelled = self.sources.misspelled(Some(&appeared));
+            warn_misspelled(misspelled, &mut self.warned_spellings);
+        }
 
         // This stays free of awaits, so that a tick the host cuts short loses no change.
         let changes = self.watcher.take_changes();
@@ -5839,7 +5858,12 @@ impl Engine {
 ///
 /// Every `env_watch` path is logged once, and a path that does not exist is called out so a typo
 /// shows up. A directory that cannot be watched yet is tried again while the daemon runs.
-fn register_sources(watcher: &mut Watcher, config: &Config, config_dir: &Path) -> SourceIndex {
+fn register_sources(
+    watcher: &mut Watcher,
+    config: &Config,
+    config_dir: &Path,
+    warned_spellings: &mut HashMap<PathBuf, PathBuf>,
+) -> SourceIndex {
     let index = SourceIndex::build(config, config_dir);
 
     for listed in index.listed() {
@@ -5862,7 +5886,28 @@ fn register_sources(watcher: &mut Watcher, config: &Config, config_dir: &Path) -
         );
     }
 
+    warned_spellings.retain(|path, _| index.declares(path));
+    warn_misspelled(index.misspelled(None), warned_spellings);
+
     index
+}
+
+/// Warn of each source spelled differently from its file, once for each name the file has.
+fn warn_misspelled(sources: Vec<MisspelledSource>, warned: &mut HashMap<PathBuf, PathBuf>) {
+    for source in sources {
+        if warned.insert(source.path.clone(), source.file.clone()) == Some(source.file.clone()) {
+            continue;
+        }
+
+        let (form, elsewhere) = source.difference();
+        tracing::warn!(
+            field = %source.field,
+            path = %source.path.display(),
+            file = %source.file.display(),
+            "a source is spelled in {form} than its file, so the same config does not find the \
+             file on {elsewhere}"
+        );
+    }
 }
 
 fn build_group_state(group: &Group) -> GroupState {

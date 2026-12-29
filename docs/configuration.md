@@ -1225,6 +1225,10 @@ for that. A group whose `patterns` also matched the same save runs once, after t
 then it counts as restarting, so the groups behind it wait too. A rebuilt group waits on its `depends_on` groups the
 way it does after a reload.
 
+A file system that ignores letter case or Unicode form, as macOS does by default, finds an `env_file` or `env_watch`
+path under another spelling of the file's name. zaz watches that file too, and warns in the daemon log and in
+`zaz check` that the same config does not find it on Linux.
+
 ```toml
 [settings]
 env_command = "direnv export json"

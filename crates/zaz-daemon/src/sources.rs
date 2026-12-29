@@ -3,7 +3,8 @@
 //! The evaluation step hashes and matches these paths, and the engine registers them with the
 //! watcher. Both need the same answer to "which paths belong to which level", so it lives here.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use zaz_config::{Config, EnvFileLevel};
 
@@ -47,6 +48,68 @@ pub(crate) struct SourceIndex {
     by_key: BTreeMap<PathBuf, Vec<EnvFileLevel>>,
     paths: Vec<PathBuf>,
     listed: Vec<ListedPath>,
+    declared: Vec<Declared>,
+}
+
+/// One `env_file` or `env_watch` entry, with what is needed to compare its spelling to the disk.
+#[derive(Debug, Clone)]
+struct Declared {
+    field: String,
+    path: PathBuf,
+    configured: String,
+    key: PathBuf,
+}
+
+/// A configured source whose file the file system names differently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MisspelledSource {
+    /// Every field that declares the path, such as `group 'api' env_file`.
+    pub field: String,
+    /// The path as the config spells it, resolved.
+    pub path: PathBuf,
+    /// The path as the file system names it.
+    pub file: PathBuf,
+    only_unicode_form: bool,
+}
+
+impl MisspelledSource {
+    /// How the two spellings differ, and where that keeps the config from working.
+    pub fn difference(&self) -> (&'static str, &'static str) {
+        if self.only_unicode_form {
+            (
+                "another Unicode form",
+                "Linux or another file system that tells Unicode forms apart",
+            )
+        } else {
+            (
+                "another letter case",
+                "Linux or another case-sensitive file system",
+            )
+        }
+    }
+}
+
+impl fmt::Display for MisspelledSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (form, elsewhere) = self.difference();
+
+        write!(
+            f,
+            "{} {} is spelled in {form} than its file, {}. The same config does not find the file \
+             on {elsewhere}.",
+            self.field,
+            self.path.display(),
+            self.file.display()
+        )
+    }
+}
+
+/// Every source of a config whose file the file system names differently. A missing file has no
+/// spelling to compare.
+///
+/// `config_dir` must be absolute. No file is opened.
+pub fn misspelled_sources(config: &Config, config_dir: &Path) -> Vec<MisspelledSource> {
+    SourceIndex::build(config, config_dir).misspelled(None)
 }
 
 /// One path an `env_watch` list names, kept for the load-time log.
@@ -61,6 +124,7 @@ impl SourceIndex {
         let mut index = Self::default();
 
         for source in zaz_config::env_file_sources(config, config_dir) {
+            index.declare(&source.field, &source.path, source.configured);
             index.add(source.level, source.path);
         }
 
@@ -72,6 +136,7 @@ impl SourceIndex {
         }
 
         for source in zaz_config::env_watch_sources(config, config_dir) {
+            index.declare(&source.field, &source.path, source.configured);
             index.listed.push(ListedPath {
                 field: source.field,
                 path: source.path,
@@ -79,6 +144,49 @@ impl SourceIndex {
         }
 
         index
+    }
+
+    fn declare(&mut self, field: &str, path: &Path, configured: String) {
+        self.declared.push(Declared {
+            field: field.to_string(),
+            path: path.to_path_buf(),
+            configured,
+            key: zaz_watch::normalize(path),
+        });
+    }
+
+    /// The declared sources spelled differently from their files, one for each path. With `keys`,
+    /// only the sources that have one of them are looked at.
+    pub(crate) fn misspelled(&self, keys: Option<&HashSet<PathBuf>>) -> Vec<MisspelledSource> {
+        let mut found: Vec<MisspelledSource> = Vec::new();
+
+        for declared in &self.declared {
+            if keys.is_some_and(|keys| !keys.contains(&declared.key)) {
+                continue;
+            }
+
+            if let Some(source) = found.iter_mut().find(|s| s.path == declared.path) {
+                source.field = format!("{}, {}", source.field, declared.field);
+                continue;
+            }
+
+            let configured = Path::new(&declared.configured);
+            if let Some(spelled) = zaz_watch::misspelling(&declared.path, configured) {
+                found.push(MisspelledSource {
+                    field: declared.field.clone(),
+                    path: declared.path.clone(),
+                    file: spelled.actual,
+                    only_unicode_form: spelled.only_unicode_form,
+                });
+            }
+        }
+
+        found
+    }
+
+    /// Whether some field still declares `path`.
+    pub(crate) fn declares(&self, path: &Path) -> bool {
+        self.declared.iter().any(|declared| declared.path == path)
     }
 
     fn add(&mut self, level: EnvFileLevel, path: PathBuf) {
