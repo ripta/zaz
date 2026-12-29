@@ -16,9 +16,10 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use tokio::sync::{mpsc, oneshot};
@@ -31,11 +32,11 @@ use zaz_daemon::{
 use zaz_process::LaunchHandle;
 
 use crate::member_target::resolve_member_target;
-use crate::signals::ShutdownSignals;
+use crate::signals::{ShutdownSignal, ShutdownSignals};
 use crate::startup::{
     ask_spawned_to_stop, busy_note, check_daemon_availability, find_daemon, lock_socket,
     reap_spawned, request_shutdown, shut_down_spawned, wait_for_first_reply, wait_for_winner,
-    DaemonAvailability, FirstReply, DAEMON_READY_ATTEMPTS, DAEMON_READY_INTERVAL,
+    DaemonAvailability, FirstReply, SpawnedStop, DAEMON_READY_ATTEMPTS, DAEMON_READY_INTERVAL,
 };
 
 /// How long the aggregate waits for one member's `Status`. Control verbs are not bounded.
@@ -208,6 +209,15 @@ pub(crate) struct ReloadDone {
     outcomes: Vec<ReloadOutcome>,
 }
 
+/// The members that were asked to stop.
+struct Stopping {
+    /// Those this supervisor spawned and has yet to wait for.
+    spawned: Vec<(PathBuf, LaunchHandle, SpawnedStop)>,
+
+    /// The latest time any of them is waited for. `None` when none is waited for.
+    deadline: Option<Instant>,
+}
+
 /// Owns the working set of member daemons.
 pub(crate) struct Supervisor {
     workspace_socket: PathBuf,
@@ -216,6 +226,9 @@ pub(crate) struct Supervisor {
 
     /// Whether the boot attach is still running. The aggregate reports `Starting` until it ends.
     booting: bool,
+
+    /// Set once the members have been asked to stop, after which the set is empty.
+    stopping: Option<Stopping>,
 
     /// [`MEMBER_RECORDS_BOUND`], which a test shortens.
     records_bound: Duration,
@@ -228,6 +241,7 @@ impl Supervisor {
             debug,
             members: Vec::new(),
             booting: false,
+            stopping: None,
             records_bound: MEMBER_RECORDS_BOUND,
         }
     }
@@ -472,35 +486,71 @@ impl Supervisor {
         self.members[index].attached = false;
     }
 
-    /// Stop every spawned child; adopted members are dropped without stopping.
+    /// Ask every spawned child to stop; adopted members are dropped without stopping.
     /// A spawned child is stopped cleanly; an adopted member's daemon is left
     /// running, honoring adopt's "don't kill" intent.
     ///
-    /// Every member is asked to shut down before any is waited on, so the members stop side by
-    /// side. Each is then given the time it asked for, and is killed only once that has run out.
-    /// A member that named no time is never killed. It finishes stopping after this supervisor exits.
-    async fn detach_all(&mut self) {
-        let members = std::mem::take(&mut self.members);
-        let mut stopping = Vec::new();
+    /// The members are asked all at once, so they stop side by side and one that does not answer
+    /// delays the rest by nothing. Only the first call asks. Every call returns how long waiting for
+    /// the members may still take.
+    async fn ask_members_to_stop(&mut self) -> Duration {
+        if self.stopping.is_none() {
+            let asks: Vec<_> = std::mem::take(&mut self.members)
+                .into_iter()
+                .filter(|member| !member.adopted && member.attached)
+                .map(|member| {
+                    tokio::spawn(async move {
+                        let Some(mut handle) = member.handle else {
+                            request_shutdown(&member.socket_path).await;
+                            return None;
+                        };
 
-        for member in members {
-            if member.adopted || !member.attached {
-                continue;
+                        let stop = ask_spawned_to_stop(&member.socket_path, &mut handle).await;
+                        Some((member.socket_path, handle, stop))
+                    })
+                })
+                .collect();
+
+            let mut spawned = Vec::new();
+            for ask in asks {
+                if let Ok(Some(asked)) = ask.await {
+                    spawned.push(asked);
+                }
             }
 
-            match member.handle {
-                Some(mut handle) => {
-                    let stop = ask_spawned_to_stop(&member.socket_path, &mut handle).await;
-                    stopping.push((member.socket_path, handle, stop));
-                }
-                None => {
-                    request_shutdown(&member.socket_path).await;
-                }
-            }
+            let deadline = spawned.iter().map(|(_, _, stop)| stop.deadline()).max();
+            self.stopping = Some(Stopping { spawned, deadline });
         }
 
-        for (socket_path, mut handle, stop) in stopping {
+        self.stopping
+            .as_ref()
+            .and_then(|stopping| stopping.deadline)
+            .map_or(Duration::ZERO, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            })
+    }
+
+    /// Wait for every child that was asked to stop.
+    ///
+    /// Each is given the time it asked for, and is killed only once that has run out. A member that
+    /// named no time is never killed. It finishes stopping after this supervisor exits.
+    async fn reap_members(&mut self) {
+        let Some(stopping) = &mut self.stopping else {
+            return;
+        };
+
+        for (socket_path, mut handle, stop) in std::mem::take(&mut stopping.spawned) {
             reap_spawned(&socket_path, &mut handle, stop).await;
+        }
+    }
+
+    /// Ask the members to stop, and answer with how long the supervisor may then take to exit.
+    async fn answer_shutdown(&mut self) -> ApiResponse {
+        let budget = self.ask_members_to_stop().await;
+
+        ApiResponse::Ok {
+            message: Some("shutting down workspace".to_string()),
+            stop_budget_ms: Some(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX)),
         }
     }
 
@@ -656,39 +706,34 @@ impl Supervisor {
         tried
     }
 
-    /// Map an API request to a response and whether it should trigger shutdown.
+    /// Map an API request to a response.
     /// Mutations and log queries select a member by project token, carried in the
     /// structured `project` field or, when absent, parsed from a `project/group`
     /// string so the CLI shorthand keeps working. `RestartAll` fans out across the
     /// set, and `Status` merges every reachable member's groups under qualified
-    /// names. A reload is not handled here, since it runs off the supervisor loop.
-    async fn handle_request(&self, request: ApiRequest) -> (ApiResponse, bool) {
+    /// names. A reload is not handled here, since it runs off the supervisor loop. A shutdown is not
+    /// either, since it changes the set.
+    async fn handle_request(&self, request: ApiRequest) -> ApiResponse {
         match request {
-            ApiRequest::Status | ApiRequest::ListGroups => (self.aggregate_status().await, false),
-            ApiRequest::Shutdown => (
-                ApiResponse::ok_with_message("shutting down workspace"),
-                true,
-            ),
+            ApiRequest::Status | ApiRequest::ListGroups => self.aggregate_status().await,
+            ApiRequest::Shutdown => {
+                ApiResponse::error("shutdown is handled by the supervisor loop")
+            }
             ApiRequest::RestartGroup { name, project } => {
-                (self.route_restart_group(project, name).await, false)
+                self.route_restart_group(project, name).await
             }
             ApiRequest::RestartProcess {
                 group,
                 process,
                 project,
-            } => (
-                self.route_restart_process(project, group, process).await,
-                false,
-            ),
-            ApiRequest::RestartAll => (
+            } => self.route_restart_process(project, group, process).await,
+            ApiRequest::RestartAll => {
                 self.fan_out("restart initiated for all groups", ApiRequest::RestartAll)
-                    .await,
-                false,
-            ),
-            ApiRequest::ReloadConfig => (
-                ApiResponse::error("reload is handled by the supervisor loop"),
-                false,
-            ),
+                    .await
+            }
+            ApiRequest::ReloadConfig => {
+                ApiResponse::error("reload is handled by the supervisor loop")
+            }
             ApiRequest::GetLogs {
                 name,
                 project,
@@ -697,7 +742,7 @@ impl Supervisor {
                 limit,
                 search,
                 exclude_silenced,
-            } => (
+            } => {
                 self.route_logs(
                     project,
                     name,
@@ -707,16 +752,14 @@ impl Supervisor {
                     search,
                     exclude_silenced,
                 )
-                .await,
-                false,
-            ),
-            ApiRequest::GetEnv { project } => (self.route_env(project).await, false),
-            ApiRequest::GetRecords { .. } => (
-                ApiResponse::error("run records are relayed by the supervisor loop"),
-                false,
-            ),
+                .await
+            }
+            ApiRequest::GetEnv { project } => self.route_env(project).await,
+            ApiRequest::GetRecords { .. } => {
+                ApiResponse::error("run records are relayed by the supervisor loop")
+            }
             ApiRequest::Identify | ApiRequest::GetLogsByNumber { .. } => {
-                (ApiResponse::error(NOT_IN_WORKSPACE_MODE), false)
+                ApiResponse::error(NOT_IN_WORKSPACE_MODE)
             }
         }
     }
@@ -762,11 +805,17 @@ impl Supervisor {
     ///
     /// A read of run records is relayed off the supervisor loop, since a member can take as long
     /// as its disk does, and every other request would wait behind it.
-    async fn answer_command(&self, command: EngineCommand) -> bool {
+    async fn answer_command(&mut self, command: EngineCommand) -> bool {
         let EngineCommand {
             request,
             response_tx,
         } = command;
+
+        if matches!(request, ApiRequest::Shutdown) {
+            let response = self.answer_shutdown().await;
+            let _ = response_tx.send(response);
+            return true;
+        }
 
         let ApiRequest::GetRecords {
             kind,
@@ -778,9 +827,9 @@ impl Supervisor {
             outcomes,
         } = request
         else {
-            let (response, is_shutdown) = self.handle_request(request).await;
+            let response = self.handle_request(request).await;
             let _ = response_tx.send(response);
-            return is_shutdown;
+            return false;
         };
 
         match self.route_records(project, group) {
@@ -1413,7 +1462,7 @@ fn same_config(member: &Path, reported: &Path) -> bool {
 /// The boot attach runs between awaits that cannot be interrupted, so it calls this between
 /// members to keep `Status` answering while the set comes up.
 async fn answer_queued_requests(
-    supervisor: &Supervisor,
+    supervisor: &mut Supervisor,
     command_rx: &mut mpsc::Receiver<EngineCommand>,
 ) -> bool {
     while let Ok(command) = command_rx.try_recv() {
@@ -1434,7 +1483,10 @@ async fn answer_queued_requests(
 
 /// Answer every request that is still queued once the supervisor has stopped taking them, and take no
 /// more.
-async fn refuse_queued(supervisor: &Supervisor, command_rx: &mut mpsc::Receiver<EngineCommand>) {
+async fn refuse_queued(
+    supervisor: &mut Supervisor,
+    command_rx: &mut mpsc::Receiver<EngineCommand>,
+) {
     command_rx.close();
 
     while let Ok(command) = command_rx.try_recv() {
@@ -1445,6 +1497,53 @@ async fn refuse_queued(supervisor: &Supervisor, command_rx: &mut mpsc::Receiver<
 
         let refusal = ApiResponse::refused_shutting_down();
         let _ = command.response_tx.send(refusal);
+    }
+}
+
+/// Answer requests and look after the members until a client or `signalled` asks for a shutdown.
+///
+/// A shutdown request ends this as soon as the members have been asked to stop. Anything handled
+/// after that, such as a reload that just finished, could start a daemon for a stopping member.
+async fn serve(
+    supervisor: &mut Supervisor,
+    command_rx: &mut mpsc::Receiver<EngineCommand>,
+    reload_tx: &mpsc::UnboundedSender<ReloadDone>,
+    reload_rx: &mut mpsc::UnboundedReceiver<ReloadDone>,
+    signalled: impl Future<Output = ShutdownSignal>,
+) {
+    let mut signalled = std::pin::pin!(signalled);
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+
+    loop {
+        tokio::select! {
+            signal = &mut signalled => {
+                tracing::info!(%signal, "shutting down: received a signal");
+                break;
+            }
+
+            Some(cmd) = command_rx.recv() => {
+                match cmd.request {
+                    ApiRequest::ReloadConfig => supervisor.begin_reload(cmd.response_tx, reload_tx),
+                    request => {
+                        let command = EngineCommand { request, response_tx: cmd.response_tx };
+                        if supervisor.answer_command(command).await {
+                            tracing::info!("shutting down: a client asked over the socket");
+                            break;
+                        }
+                    }
+                }
+            }
+
+            Some(done) = reload_rx.recv() => {
+                let response = supervisor.finish_reload(done.outcomes).await;
+                let _ = done.response_tx.send(response);
+            }
+
+            _ = tick.tick() => {
+                supervisor.reap_children();
+                supervisor.reresolve_tokens(false).await;
+            }
+        }
     }
 }
 
@@ -1504,7 +1603,9 @@ pub(crate) async fn run_supervisor(
 
     // Bind before the members attach, so a launcher gets `Starting` for as long as the set takes.
     let (command_tx, mut command_rx) = mpsc::channel::<EngineCommand>(32);
-    let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
+    // The server reports here once it has written the reply to a shutdown. Nothing listens, since the
+    // request itself ends the serving, and `replies.finish` waits for the write.
+    let (shutdown_tx, _) = mpsc::channel::<()>(1);
     let server = Server::bind(socket_path, &lock, command_tx, shutdown_tx).await?;
     let replies = server.replies();
     let server_handle = tokio::spawn(async move {
@@ -1516,81 +1617,56 @@ pub(crate) async fn run_supervisor(
     // Boot attach loop. A failed member is recorded and the rest of the set is undisturbed.
     let mut shutdown_requested = false;
     for config_path in config_paths {
-        if answer_queued_requests(&supervisor, &mut command_rx).await {
+        if answer_queued_requests(&mut supervisor, &mut command_rx).await {
             shutdown_requested = true;
             break;
         }
 
         supervisor.boot_attach(config_path).await;
     }
-    tracing::info!(
-        attached = supervisor.member_count(),
-        "workspace boot attach loop complete"
-    );
+    let (reload_tx, mut reload_rx) = mpsc::unbounded_channel::<ReloadDone>();
 
-    // Cross-member token uniqueness. A collision between resolved tokens aborts startup. Stop
-    // the children we just spawned first so the failed boot does not leak daemons. A collision
-    // that involves a provisional token fails that member instead.
     if !shutdown_requested {
+        tracing::info!(
+            attached = supervisor.member_count(),
+            "workspace boot attach loop complete"
+        );
+
+        // Cross-member token uniqueness. A collision between resolved tokens aborts startup. Stop
+        // the children we just spawned first so the failed boot does not leak daemons. A collision
+        // that involves a provisional token fails that member instead.
         if let Err(e) = supervisor.check_token_uniqueness() {
+            supervisor.ask_members_to_stop().await;
             server_handle.abort();
-            refuse_queued(&supervisor, &mut command_rx).await;
-            supervisor.detach_all().await;
+            refuse_queued(&mut supervisor, &mut command_rx).await;
+            supervisor.reap_members().await;
             replies.finish().await;
             return Err(e);
         }
 
         supervisor.fail_provisional_collisions();
         supervisor.booting = false;
+
+        serve(
+            &mut supervisor,
+            &mut command_rx,
+            &reload_tx,
+            &mut reload_rx,
+            signals.recv(),
+        )
+        .await;
     }
 
-    let (reload_tx, mut reload_rx) = mpsc::unbounded_channel::<ReloadDone>();
-    let mut tick = tokio::time::interval(Duration::from_millis(200));
-
-    while !shutdown_requested {
-        tokio::select! {
-            signal = signals.recv() => {
-                tracing::info!(%signal, "shutting down: received a signal");
-                break;
-            }
-
-            Some(cmd) = command_rx.recv() => {
-                match cmd.request {
-                    ApiRequest::ReloadConfig => supervisor.begin_reload(cmd.response_tx, &reload_tx),
-                    request => {
-                        let command = EngineCommand { request, response_tx: cmd.response_tx };
-                        supervisor.answer_command(command).await;
-                    }
-                }
-            }
-
-            Some(done) = reload_rx.recv() => {
-                let response = supervisor.finish_reload(done.outcomes).await;
-                let _ = done.response_tx.send(response);
-            }
-
-            // Tear down once a Shutdown response has been written to its client
-            _ = shutdown_rx.recv() => {
-                tracing::info!("shutting down: a client asked over the socket");
-                shutdown_requested = true;
-            }
-
-            _ = tick.tick() => {
-                supervisor.reap_children();
-                supervisor.reresolve_tokens(false).await;
-            }
-        }
-    }
-
+    supervisor.ask_members_to_stop().await;
     server_handle.abort();
-    refuse_queued(&supervisor, &mut command_rx).await;
+    refuse_queued(&mut supervisor, &mut command_rx).await;
     reload_rx.close();
     while let Ok(done) = reload_rx.try_recv() {
         let refusal = ApiResponse::refused_shutting_down();
         let _ = done.response_tx.send(refusal);
     }
 
-    supervisor.detach_all().await;
+    supervisor.reap_members().await;
     replies.finish().await;
 
     tracing::info!("workspace shutdown complete");
@@ -1619,6 +1695,8 @@ fn record_refresh_error(merged: &mut DaemonState, member: &str, error: LoadError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use zaz_daemon::{EpochMillis, Outcomes, ProcessState, ProcessStatus, RecordTarget};
 
     fn test_supervisor() -> Supervisor {
@@ -1863,8 +1941,7 @@ mod tests {
     #[tokio::test]
     async fn status_request_answers_running() {
         let sup = test_supervisor();
-        let (response, is_shutdown) = sup.handle_request(ApiRequest::Status).await;
-        assert!(!is_shutdown);
+        let response = sup.handle_request(ApiRequest::Status).await;
         match response {
             ApiResponse::Status { state } => assert_eq!(state.status, DaemonStatus::Running),
             other => panic!("expected Status response, got {:?}", other),
@@ -1876,25 +1953,211 @@ mod tests {
         let mut sup = test_supervisor();
         sup.booting = true;
 
-        let (response, _) = sup.handle_request(ApiRequest::Status).await;
+        let response = sup.handle_request(ApiRequest::Status).await;
         match response {
             ApiResponse::Status { state } => assert_eq!(state.status, DaemonStatus::Starting),
             other => panic!("expected Status response, got {:?}", other),
         }
     }
 
+    /// Send `sup` a shutdown request, and return the stop budget it answers with.
+    async fn ask_to_shut_down(sup: &mut Supervisor) -> Option<u64> {
+        let (response_tx, response) = oneshot::channel();
+        let command = EngineCommand {
+            request: ApiRequest::Shutdown,
+            response_tx,
+        };
+        assert!(sup.answer_command(command).await);
+
+        match response.await.unwrap() {
+            ApiResponse::Ok { stop_budget_ms, .. } => stop_budget_ms,
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    /// A process that stands for a spawned member daemon. Dropping its handle ends nothing, so the
+    /// test reaps it.
+    fn spawned_process(dir: &Path) -> LaunchHandle {
+        let mut launcher = zaz_process::DaemonLauncher::new("/bin/sleep", dir.join("output.log"));
+        launcher.args(["30"]);
+        launcher.launch().unwrap()
+    }
+
+    /// A member daemon that answers each shutdown request with a budget of 60s, once `gate` lets it.
+    /// Returns a count of the requests it has read.
+    fn stopping_member<F, Fut>(socket: &Path, gate: F) -> Arc<AtomicUsize>
+    where
+        F: Fn() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let reply = serde_json::to_string(&ApiResponse::shutting_down(Duration::from_secs(60)))
+            .unwrap()
+            + "\n";
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                if BufReader::new(read).read_line(&mut line).await.is_ok() {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    gate().await;
+                    let _ = write.write_all(reply.as_bytes()).await;
+                }
+            }
+        });
+
+        asked
+    }
+
+    /// Kill the processes standing in for the members `sup` asked to stop.
+    fn kill_stopping(sup: &mut Supervisor) {
+        for (_, handle, _) in &mut sup.stopping.as_mut().unwrap().spawned {
+            handle.kill().unwrap();
+        }
+    }
+
+    /// An adopted member is left running, so there is nothing to wait for. Catches a supervisor
+    /// that names no time then, or counts a member it does not stop.
     #[tokio::test]
-    async fn shutdown_request_signals_teardown() {
-        let sup = test_supervisor();
-        let (response, is_shutdown) = sup.handle_request(ApiRequest::Shutdown).await;
-        assert!(is_shutdown);
-        assert!(matches!(response, ApiResponse::Ok { .. }));
+    async fn a_shutdown_with_only_adopted_members_reports_no_wait() {
+        let mut sup = test_supervisor();
+        sup.members.push(member("api", "/repo/api/zaz.toml"));
+
+        assert_eq!(ask_to_shut_down(&mut sup).await, Some(0));
+    }
+
+    /// A second request gets the time that is left, and the member is asked only once. Catches a
+    /// later request that asks the members again, or answers as if nothing were being waited for.
+    #[tokio::test]
+    async fn a_second_shutdown_request_gets_the_time_left_without_asking_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("api.sock");
+        let asked = stopping_member(&socket, || std::future::ready(()));
+
+        let mut sup = test_supervisor();
+        let mut api = member("api", "/repo/api/zaz.toml");
+        api.socket_path = socket;
+        api.adopted = false;
+        api.handle = Some(spawned_process(temp.path()));
+        sup.members.push(api);
+
+        let first = ask_to_shut_down(&mut sup).await.unwrap();
+        let second = ask_to_shut_down(&mut sup).await.unwrap();
+        kill_stopping(&mut sup);
+
+        assert!(first > 60_000 && first <= 65_000, "{first}");
+        assert!(second > 60_000 && second <= first, "{second} after {first}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    /// Neither member answers until both have been asked. Catches members asked one after another,
+    /// where each one that does not answer holds back the reply by another ask bound.
+    #[tokio::test]
+    async fn members_are_asked_to_stop_at_the_same_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let both_asked = Arc::new(tokio::sync::Barrier::new(2));
+        let mut sup = test_supervisor();
+
+        for token in ["api", "web"] {
+            let socket = temp.path().join(format!("{token}.sock"));
+            let barrier = Arc::clone(&both_asked);
+            stopping_member(&socket, move || {
+                let barrier = Arc::clone(&barrier);
+                async move {
+                    barrier.wait().await;
+                }
+            });
+
+            let mut spawned = member(token, "/repo/zaz.toml");
+            spawned.socket_path = socket;
+            spawned.adopted = false;
+            spawned.handle = Some(spawned_process(temp.path()));
+            sup.members.push(spawned);
+        }
+
+        ask_to_shut_down(&mut sup).await;
+
+        // A member that was not answered in time is waited for less than its own 60s.
+        let asked = &sup.stopping.as_ref().unwrap().spawned;
+        let answered = asked
+            .iter()
+            .filter(|(_, _, stop)| stop.deadline() > Instant::now() + Duration::from_secs(60))
+            .count();
+        kill_stopping(&mut sup);
+
+        assert_eq!(answered, 2);
+    }
+
+    /// A reload finishes while the member is being asked to stop. Catches a supervisor that goes on
+    /// to settle it, which starts a daemon again for a member that was just told to stop. The member
+    /// has no handle, so it is asked and nothing is waited for.
+    #[tokio::test]
+    async fn a_reload_that_finishes_after_a_shutdown_request_is_not_settled() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("api.sock");
+        let (reload_tx, mut reload_rx) = mpsc::unbounded_channel::<ReloadDone>();
+        let (reload_response_tx, _reload_response) = oneshot::channel();
+        let done = Mutex::new(Some(ReloadDone {
+            response_tx: reload_response_tx,
+            outcomes: Vec::new(),
+        }));
+        let finished = reload_tx.clone();
+        let asked = stopping_member(&socket, move || {
+            if let Some(done) = done.lock().unwrap().take() {
+                assert!(finished.send(done).is_ok());
+            }
+            std::future::ready(())
+        });
+
+        let mut sup = test_supervisor();
+        let mut api = member("api", "/repo/api/zaz.toml");
+        api.socket_path = socket;
+        api.adopted = false;
+        sup.members.push(api);
+
+        let (command_tx, mut command_rx) = mpsc::channel(1);
+        let (response_tx, response) = oneshot::channel();
+        command_tx
+            .send(EngineCommand {
+                request: ApiRequest::Shutdown,
+                response_tx,
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            serve(
+                &mut sup,
+                &mut command_rx,
+                &reload_tx,
+                &mut reload_rx,
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("a shutdown request ends the serving");
+
+        assert!(matches!(
+            response.await.unwrap(),
+            ApiResponse::Ok {
+                stop_budget_ms: Some(0),
+                ..
+            }
+        ));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert!(reload_rx.try_recv().is_ok(), "the reload was settled");
     }
 
     #[tokio::test]
     async fn log_request_without_a_project_is_rejected() {
         let sup = test_supervisor();
-        let (response, is_shutdown) = sup
+        let response = sup
             .handle_request(ApiRequest::GetLogs {
                 name: "*".to_string(),
                 project: None,
@@ -1905,7 +2168,6 @@ mod tests {
                 exclude_silenced: None,
             })
             .await;
-        assert!(!is_shutdown);
         match response {
             ApiResponse::Error { message } => assert!(message.contains("requires a project")),
             other => panic!("expected Error, got {:?}", other),
@@ -1951,7 +2213,7 @@ mod tests {
         sup.members.push(api);
 
         for (field, expected) in [(Some(true), Some(true)), (None, None)] {
-            let (response, _) = sup
+            let response = sup
                 .handle_request(ApiRequest::GetLogs {
                     name: "*".to_string(),
                     project: Some("api".to_string()),
@@ -1991,7 +2253,7 @@ mod tests {
             zaz_daemon::NumberedForm::Follow,
             zaz_daemon::NumberedForm::Page,
         ] {
-            let (response, is_shutdown) = sup
+            let response = sup
                 .handle_request(ApiRequest::GetLogsByNumber {
                     form,
                     name: "*".to_string(),
@@ -2001,7 +2263,6 @@ mod tests {
                     exclude_silenced: None,
                 })
                 .await;
-            assert!(!is_shutdown);
             match response {
                 ApiResponse::Error { message } => {
                     assert_eq!(message, "not supported in workspace mode yet")
@@ -2019,7 +2280,7 @@ mod tests {
 
         for booting in [true, false] {
             sup.booting = booting;
-            let (response, _) = sup.handle_request(ApiRequest::Identify).await;
+            let response = sup.handle_request(ApiRequest::Identify).await;
 
             match response {
                 ApiResponse::Error { message } => {
@@ -2036,15 +2297,14 @@ mod tests {
         sup.members.push(member("api", "/repo/api/zaz.toml"));
 
         for project in [None, Some(String::new())] {
-            let (response, is_shutdown) = sup.handle_request(ApiRequest::GetEnv { project }).await;
-            assert!(!is_shutdown);
+            let response = sup.handle_request(ApiRequest::GetEnv { project }).await;
             match response {
                 ApiResponse::Error { message } => assert!(message.contains("requires a project")),
                 other => panic!("expected Error, got {:?}", other),
             }
         }
 
-        let (unknown, _) = sup
+        let unknown = sup
             .handle_request(ApiRequest::GetEnv {
                 project: Some("nope".to_string()),
             })
@@ -2054,7 +2314,7 @@ mod tests {
             other => panic!("expected Error, got {:?}", other),
         }
 
-        let (unreachable, _) = sup
+        let unreachable = sup
             .handle_request(ApiRequest::GetEnv {
                 project: Some("api".to_string()),
             })
@@ -2070,7 +2330,7 @@ mod tests {
         let mut sup = test_supervisor();
         sup.members.push(member("api", "/repo/api/zaz.toml"));
 
-        let (malformed, _) = sup
+        let malformed = sup
             .handle_request(ApiRequest::RestartGroup {
                 name: "bareword".to_string(),
                 project: None,
@@ -2081,7 +2341,7 @@ mod tests {
             other => panic!("expected Error, got {:?}", other),
         }
 
-        let (unknown, _) = sup
+        let unknown = sup
             .handle_request(ApiRequest::RestartGroup {
                 name: "nope/g".to_string(),
                 project: None,
@@ -2103,7 +2363,7 @@ mod tests {
         sup.members
             .push(member("web", "/tmp/zaz-agg-test/web/zaz.toml"));
 
-        let (response, _) = sup.handle_request(ApiRequest::Status).await;
+        let response = sup.handle_request(ApiRequest::Status).await;
         match response {
             ApiResponse::Status { state } => {
                 assert_eq!(state.status, DaemonStatus::Running);
@@ -2190,7 +2450,7 @@ mod tests {
         let mut sup = test_supervisor();
         sup.members.push(api);
 
-        let (response, _) = sup.handle_request(ApiRequest::Status).await;
+        let response = sup.handle_request(ApiRequest::Status).await;
         task.abort();
 
         let ApiResponse::Status { state } = response else {
@@ -2252,7 +2512,7 @@ mod tests {
         let mut sup = test_supervisor();
         sup.members.extend([healthy, old, broken, gone, collided]);
 
-        let (response, _) = sup.handle_request(ApiRequest::Status).await;
+        let response = sup.handle_request(ApiRequest::Status).await;
         for task in [t1, t2, t3] {
             task.abort();
         }
@@ -2313,7 +2573,7 @@ mod tests {
     }
 
     async fn aggregated(sup: &Supervisor) -> DaemonState {
-        let (response, _) = sup.handle_request(ApiRequest::Status).await;
+        let response = sup.handle_request(ApiRequest::Status).await;
         let ApiResponse::Status { state } = response else {
             panic!("expected Status");
         };
@@ -2427,7 +2687,7 @@ mod tests {
         }
 
         let begun = std::time::Instant::now();
-        let (response, _) = sup.handle_request(ApiRequest::Status).await;
+        let response = sup.handle_request(ApiRequest::Status).await;
         let took = begun.elapsed();
 
         let ApiResponse::Status { state } = response else {
@@ -2462,7 +2722,7 @@ mod tests {
             &anyhow::anyhow!("config file not found: /repo/missing/zaz.toml"),
         ));
 
-        let (response, _) = sup.handle_request(ApiRequest::Status).await;
+        let response = sup.handle_request(ApiRequest::Status).await;
         let ApiResponse::Status { state } = response else {
             panic!("expected Status");
         };
@@ -2528,7 +2788,7 @@ mod tests {
     }
 
     /// Ask `sup` for records, and return the channel its answer arrives on.
-    async fn ask_records(sup: &Supervisor, project: &str) -> oneshot::Receiver<ApiResponse> {
+    async fn ask_records(sup: &mut Supervisor, project: &str) -> oneshot::Receiver<ApiResponse> {
         let (response_tx, response) = oneshot::channel();
         let command = EngineCommand {
             request: records_request(Some(project), "g"),
@@ -2597,9 +2857,10 @@ mod tests {
         stuck.socket_path = socket;
         sup.members.push(stuck);
 
-        let mut response = tokio::time::timeout(Duration::from_secs(5), ask_records(&sup, "stuck"))
-            .await
-            .expect("the loop should not wait for the member");
+        let mut response =
+            tokio::time::timeout(Duration::from_secs(5), ask_records(&mut sup, "stuck"))
+                .await
+                .expect("the loop should not wait for the member");
 
         assert!(response.try_recv().is_err());
     }
@@ -2624,11 +2885,13 @@ mod tests {
         silent.socket_path = socket;
         sup.members.push(silent);
 
-        let response =
-            tokio::time::timeout(Duration::from_secs(5), ask_records(&sup, "silent").await)
-                .await
-                .expect("the relay should give up")
-                .unwrap();
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            ask_records(&mut sup, "silent").await,
+        )
+        .await
+        .expect("the relay should give up")
+        .unwrap();
 
         let ApiResponse::Error { message } = response else {
             panic!("expected an error");
@@ -2719,11 +2982,11 @@ mod tests {
             tasks.push(task);
         }
 
-        match ask_records(&sup, "new").await.await.unwrap() {
+        match ask_records(&mut sup, "new").await.await.unwrap() {
             ApiResponse::Records { report } => assert_eq!(report.project.as_deref(), Some("new")),
             other => panic!("expected records, got {other:?}"),
         }
-        match ask_records(&sup, "old").await.await.unwrap() {
+        match ask_records(&mut sup, "old").await.await.unwrap() {
             ApiResponse::Error { message } => {
                 assert!(message.starts_with("project 'old': "), "{message}");
                 assert!(

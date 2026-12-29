@@ -501,6 +501,13 @@ pub(crate) struct SpawnedStop {
     budgeted: bool,
 }
 
+impl SpawnedStop {
+    /// When the launcher stops waiting for the daemon.
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+}
+
 /// Ask a daemon this launcher spawned to shut down. One that does not answer on its socket gets
 /// SIGTERM, which starts the same shutdown.
 pub(crate) async fn ask_spawned_to_stop(

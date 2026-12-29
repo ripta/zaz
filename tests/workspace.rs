@@ -484,6 +484,43 @@ fn workspace_stop_waits_for_a_member_to_stop_its_services() {
     );
 }
 
+/// A workspace answers a shutdown request with the time its members may take to stop. Catches a
+/// supervisor that names no time, so `zaz stop` reports a failure on a member that stops slowly.
+#[test]
+fn workspace_shutdown_reports_how_long_its_members_may_take() {
+    let ws = Workspace::new();
+    let a = ws.member(
+        "a",
+        r#"
+[[group]]
+name = "g"
+patterns = []
+
+[[group.service]]
+name = "patient"
+command = "sleep 600"
+no_pty = true
+stop_timeout = "60s"
+"#,
+    );
+    let b = ws.member("b", long_running_config());
+
+    assert!(ws.start_workspace(&[&a, &b]).status.success());
+
+    let replies = send_raw_lines(&ws.ws_socket, &[r#"{"type":"shutdown"}"#]);
+
+    let ApiResponse::Ok { stop_budget_ms, .. } = &replies[0] else {
+        panic!("{:?}", replies[0]);
+    };
+    assert!(
+        stop_budget_ms.is_some_and(|budget| budget >= 60_000),
+        "{stop_budget_ms:?}"
+    );
+
+    assert!(ws.wait_socket_gone(&ws.member_socket(&a), Duration::from_secs(10)));
+    assert!(ws.wait_socket_gone(&ws.ws_socket, Duration::from_secs(10)));
+}
+
 /// A member whose socket is gone still stops with its services when the workspace stops. Catches a
 /// supervisor that can only ask over the socket, and so kills a member it cannot connect to. That
 /// leaves the member's services running with no owner.

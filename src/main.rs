@@ -2077,7 +2077,7 @@ async fn stop_running(
 
     match request_stop(&mut client, target.socket(), holder, &wait).await? {
         Some(response) => {
-            // A workspace supervisor reports no budget, and gets the plain wait.
+            // A daemon or supervisor from an older zaz may name no budget, and gets the plain wait.
             if let ApiResponse::Ok {
                 stop_budget_ms: Some(budget),
                 ..
