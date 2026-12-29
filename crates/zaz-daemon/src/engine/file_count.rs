@@ -163,6 +163,10 @@ impl Engine {
             self.file_count.schedule.changed(at);
         }
         if let Some(at) = changes.lost_events {
+            tracing::warn!(
+                "the system dropped file events, so recent saves may have run nothing. To run \
+                 their groups, save the files again."
+            );
             self.file_count.schedule.lost_events(at);
         }
 
@@ -546,6 +550,26 @@ pub(super) mod tests {
         }
 
         assert_eq!(logged_after, [1, 1, 2, 2, 3]);
+    }
+
+    /// Catches a watcher that drops file events and says nothing, so a save that ran no group looks
+    /// like one that zaz never had to act on.
+    #[tokio::test]
+    async fn lost_events_are_logged_as_a_warning() {
+        let mut counted = Counted::new(false);
+        let logged = Logged::capture();
+        let now = Instant::now();
+
+        counted.engine.follow_tree(changed(now), now);
+        assert_eq!(logged.count("WARN"), 0);
+
+        let lost = TreeChanges {
+            changed: None,
+            lost_events: Some(now),
+        };
+        counted.engine.follow_tree(lost, now);
+        assert_eq!(logged.count("WARN"), 1);
+        assert_eq!(logged.count("save the files again"), 1);
     }
 
     /// A walk causes a notice, and the engine reads it only after a reload that waited on slow
