@@ -2717,6 +2717,11 @@ impl Engine {
     /// A batch with source paths asks the host for a partial evaluation. Groups whose environment
     /// that evaluation may change wait for it. The batch runs at once for every other group.
     async fn route_changes(&mut self, events: Vec<FileEvent>) -> Result<(), DaemonError> {
+        // Stamped here and not at the run, since a save may only feed an environment, or wait for a
+        // refresh. Neither may start a run that would publish the time.
+        self.state.last_change = Some(self.clock.now());
+        self.update_state();
+
         let sources: BTreeSet<PathBuf> = events.iter().filter_map(|e| e.source.clone()).collect();
 
         if !sources.is_empty() {
@@ -2778,8 +2783,6 @@ impl Engine {
         affected_groups: Vec<String>,
         chain: &mut StartChain,
     ) {
-        self.state.last_change = Some(self.clock.now());
-
         if affected_groups.is_empty() {
             tracing::debug!("no groups affected by changes");
             return;
@@ -12778,11 +12781,44 @@ command = "true"
         let mut engine = create_test_engine(vec![]);
         engine.set_clock(std::sync::Arc::new(BeforeTheEpoch));
 
-        engine
-            .run_changes(Vec::new(), Vec::new(), &mut StartChain::default())
-            .await;
+        engine.route_changes(Vec::new()).await.unwrap();
 
         assert_eq!(engine.state().last_change, at(0));
+    }
+
+    /// The last change is when the file was saved, also for a save that only feeds an environment, and
+    /// for one that waits for a refresh. Catches a source save that leaves the time as it was, and a
+    /// held save that moves it when it is released.
+    #[tokio::test]
+    async fn a_save_moves_the_last_change_when_it_arrives() {
+        let mut group = test_service_group("g", "sleep 30");
+        group.patterns = vec!["*.txt".to_string()];
+        let mut engine = create_test_engine(vec![group]);
+        let save = |name: &str, is_source: bool| {
+            let path = engine.config_path.parent().unwrap().join(name);
+
+            FileEvent {
+                source: is_source.then(|| path.clone()),
+                path,
+                kind: zaz_watch::FileEventKind::Modified,
+            }
+        };
+        let (source, matched) = (save(".env", true), save("a.txt", false));
+
+        engine.set_clock(ManualClock::at(1_000));
+        engine.route_changes(vec![source]).await.unwrap();
+        assert_eq!(engine.state_tx.borrow().last_change, at(1_000));
+
+        engine.stale_groups.insert("g".to_string());
+        engine.set_clock(ManualClock::at(2_000));
+        engine.route_changes(vec![matched]).await.unwrap();
+        assert_eq!(engine.state_tx.borrow().last_change, at(2_000));
+
+        engine.set_clock(ManualClock::at(3_000));
+        engine.release_held().await;
+        assert_eq!(engine.state_tx.borrow().last_change, at(2_000));
+
+        engine.shutdown().await.unwrap();
     }
 
     // =========================================================================
