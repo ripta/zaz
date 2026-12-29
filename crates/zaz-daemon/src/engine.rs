@@ -2192,6 +2192,7 @@ impl Engine {
 
         let state = DaemonState {
             status: DaemonStatus::Starting,
+            daemon_version: Some(crate::VERSION.to_string()),
             groups: groups
                 .iter()
                 .map(|(k, v)| (k.clone(), v.state.clone()))

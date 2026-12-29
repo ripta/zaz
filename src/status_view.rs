@@ -13,6 +13,11 @@ use zaz_daemon::{DaemonState, EpochMillis, GroupState, MemberState, ProcessState
 /// every printed year has four digits.
 const MAX_FORMATTABLE_MILLIS: u64 = 253_402_300_799_999;
 
+/// The line that leads the output of `zaz status`, whether or not a daemon answers.
+pub(crate) fn client_version_line(version: &str) -> String {
+    format!("Client version: {version}\n")
+}
+
 /// Render `state` for a terminal. With `timestamps`, each time also shows as local time with its
 /// numeric offset in `zone`, converted at the instant's own offset.
 pub(crate) fn render_status<Tz: TimeZone>(
@@ -28,6 +33,11 @@ pub(crate) fn render_status<Tz: TimeZone>(
     };
     let mut out = String::new();
 
+    let _ = writeln!(
+        out,
+        "Daemon version: {}",
+        version_or_unknown(state.daemon_version.as_deref())
+    );
     let _ = writeln!(out, "Daemon Status: {:?}", state.status);
 
     if let Some(started) = state.daemon_started_at {
@@ -110,6 +120,11 @@ fn push_errors(out: &mut String, state: &DaemonState) {
     }
 }
 
+/// A failed member, or a daemon that predates the field, reports no version.
+fn version_or_unknown(version: Option<&str>) -> &str {
+    version.unwrap_or("unknown")
+}
+
 struct View<'a, Tz: TimeZone> {
     now: EpochMillis,
     zone: &'a Tz,
@@ -154,10 +169,13 @@ impl<Tz: TimeZone> View<'_, Tz> {
     }
 
     fn member(&self, member: &MemberState) -> String {
-        match member.daemon_started_at {
-            Some(started) => format!("{}: started {}", member.member, self.when(started)),
-            None => format!("{}: start unknown", member.member),
-        }
+        let version = version_or_unknown(member.daemon_version.as_deref());
+        let start = match member.daemon_started_at {
+            Some(started) => format!("started {}", self.when(started)),
+            None => "start unknown".to_string(),
+        };
+
+        format!("{}: version {version}, {start}", member.member)
     }
 
     fn push_group(&self, out: &mut String, name: &str, group: &GroupState) {
@@ -366,6 +384,7 @@ mod tests {
     fn state_with(groups: Vec<GroupState>) -> DaemonState {
         let mut state = DaemonState {
             status: zaz_daemon::DaemonStatus::Running,
+            daemon_version: Some("1.2.3".to_string()),
             ..Default::default()
         };
         for group in groups {
@@ -616,18 +635,20 @@ mod tests {
     }
 
     #[test]
-    fn the_daemon_start_and_each_member_start_show() {
+    fn each_daemon_version_and_start_shows() {
         let now = at(2026, 12, 12, 18, 0, 0);
         let mut state = state_with(vec![]);
         state.daemon_started_at = Some(ago(now, 9 * 3_600_000));
         state.members = vec![
             MemberState {
                 member: "api".to_string(),
+                daemon_version: Some("1.2.2".to_string()),
                 daemon_started_at: Some(ago(now, 90_000)),
                 watched_file_count: None,
             },
             MemberState {
                 member: "/repo/web/zaz.toml".to_string(),
+                daemon_version: None,
                 daemon_started_at: None,
                 watched_file_count: None,
             },
@@ -637,7 +658,11 @@ mod tests {
 
         assert!(out.contains("Daemon started: 9h ago\n"));
         assert!(
-            out.contains("Members:\n  api: started 1m ago\n  /repo/web/zaz.toml: start unknown\n")
+            out.contains(
+                "Members:\n  api: version 1.2.2, started 1m ago\n  \
+                 /repo/web/zaz.toml: version unknown, start unknown\n"
+            ),
+            "{out}"
         );
         assert!(out.find("Members:").unwrap() < out.find("Groups:").unwrap());
 
@@ -803,7 +828,7 @@ mod tests {
 
         let out = render_plain(&state, now);
 
-        assert!(out.starts_with("Daemon Status: Running\n"));
+        assert!(out.starts_with("Daemon version: 1.2.3\nDaemon Status: Running\n"));
         assert!(out.contains("Load error: [E1] first load failed, nothing is built\n  bad thing [E1]\n  hint: do it\n"));
         assert!(out.contains("Member error: web [E2]\n  broken [E2]\n"));
     }
@@ -925,16 +950,19 @@ mod tests {
         state.members = vec![
             MemberState {
                 member: "api".to_string(),
+                daemon_version: Some("1.2.2".to_string()),
                 daemon_started_at: Some(ago(now, 4 * 3_600_000)),
                 watched_file_count: None,
             },
             MemberState {
                 member: "web".to_string(),
+                daemon_version: None,
                 daemon_started_at: None,
                 watched_file_count: None,
             },
             MemberState {
                 member: "/repo/jobs/zaz.toml".to_string(),
+                daemon_version: None,
                 daemon_started_at: None,
                 watched_file_count: None,
             },
@@ -1058,6 +1086,7 @@ mod tests {
     fn load_error_state(now: EpochMillis) -> DaemonState {
         let mut state = DaemonState {
             status: zaz_daemon::DaemonStatus::Starting,
+            daemon_version: Some("1.2.3".to_string()),
             load_error: Some(
                 LoadError::new("config_parse", "zaz.toml: expected a table [config_parse]")
                     .with_hint("check the section header"),

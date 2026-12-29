@@ -111,6 +111,10 @@ A group has no time of its own. Its freshness is its processes' times. `last_cha
 was, and `last_change_at` with `last_change_age_ms` gives the same moment in the new form.
 `daemon_started_at` and `daemon_started_age_ms` give the start of the daemon process.
 
+`client_version` is the zaz version of the `zaz mcp` process, and `daemon_version` is the daemon's.
+They differ when the daemon started before zaz was upgraded. A `null` `daemon_version` means the
+daemon is too old to report one.
+
 Every time is held in daemon memory, so a daemon restart resets them all. An agent then sees `null`
 for a task that passed before the restart, and `daemon_started_at` says when that happened. An
 `on_change_only` task stays unknown until the next file change, or a `zaz_restart_process` of it.
@@ -386,8 +390,9 @@ registration reaches the whole set:
 
 `zaz_status` against the supervisor merges every member's groups under
 `project/group` keys. Each process keeps the times its member recorded. The supervisor has no
-daemon start of its own, so the top-level `daemon_started_at` is `null`. A `members` list gives
-each member's `daemon_started_at` and `daemon_started_age_ms`, keyed by the project token, or by
+daemon start of its own, so the top-level `daemon_started_at` is `null`. The top-level
+`daemon_version` is the supervisor's. A `members` list gives each member's `daemon_version`,
+`daemon_started_at`, and `daemon_started_age_ms`, keyed by the project token, or by
 the config path for a member that failed to load. A member that failed to attach or collided, did not
 reply, or predates the field has `null`. A member's start explains why its process times were
 reset.

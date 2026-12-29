@@ -65,3 +65,6 @@ pub use state::{
 pub use state_dir::{log_dir, secure_fallback, RefusalReason};
 pub use target::{ConfigOrigin, DaemonTarget};
 pub use time::EpochMillis;
+
+/// The version of this build of zaz. Every crate of the workspace shares it.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

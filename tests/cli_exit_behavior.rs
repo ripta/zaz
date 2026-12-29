@@ -371,6 +371,38 @@ fn status_returns_exit_code_3_when_daemon_is_not_running() {
     assert!(stdout.contains("hint: start one with `zaz start`"));
 }
 
+/// Catches the client reporting its own version as the daemon's.
+#[test]
+fn status_leads_with_the_client_version_and_the_daemons_own() {
+    for (sent, shown) in [(Some("1.2.3"), "1.2.3"), (None, "unknown")] {
+        let temp = TempDir::new().unwrap();
+        let socket_path = temp.path().join("daemon.sock");
+        let state = DaemonState {
+            status: DaemonStatus::Running,
+            daemon_version: sent.map(String::from),
+            ..Default::default()
+        };
+        let server = start_fake_server(
+            &socket_path,
+            ApiRequest::Status,
+            ApiResponse::Status { state },
+        );
+
+        let socket = socket_path.to_str().unwrap();
+        let output = run_zaz(temp.path(), &["--socket", socket, "status"]);
+        let stdout = stdout_string(&output);
+
+        server.join().expect("fake server thread should finish");
+
+        assert_eq!(output.status.code(), Some(0));
+        let expected = format!(
+            "Client version: {}\nDaemon version: {shown}\nDaemon Status: Running\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        assert!(stdout.starts_with(&expected), "{stdout}");
+    }
+}
+
 #[test]
 fn status_timestamps_prints_local_time_with_a_numeric_offset() {
     let temp = TempDir::new().unwrap();

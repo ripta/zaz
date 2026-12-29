@@ -190,6 +190,11 @@ fn mcp_zaz_status_against_running_daemon() {
         report.daemon_started_at.is_some() && report.daemon_started_age_ms.is_some(),
         "a single daemon reports its start end to end"
     );
+    assert_eq!(report.client_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        report.daemon_version.as_deref(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
 }
 
 /// A temporary directory that stops any daemon still holding a lock in it when it drops. A daemon
@@ -828,7 +833,7 @@ fn mcp_workspace_status_adds_up_its_members_counts() {
 }
 
 #[test]
-fn mcp_workspace_status_reports_each_members_start() {
+fn mcp_workspace_status_reports_each_members_version_and_start() {
     let ws = StartedWorkspace::launch();
 
     let response = call_tool(&ws.ws_socket, &ws.root, "zaz_status", json!({}));
@@ -843,6 +848,10 @@ fn mcp_workspace_status_reports_each_members_start() {
             member.daemon_started_at.is_some() && member.daemon_started_age_ms.is_some(),
             "member {} reports its start: {member:?}",
             member.member
+        );
+        assert_eq!(
+            member.daemon_version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
         );
     }
 

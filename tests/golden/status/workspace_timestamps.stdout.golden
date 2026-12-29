@@ -1,10 +1,11 @@
+Daemon version: 1.2.3
 Daemon Status: Running
 Member error: /repo/jobs/zaz.toml [config_invalid]
   unknown key [config_invalid]
 Members:
-  api: started 2026-12-12 06:00:00 -08:00; 4h ago
-  web: start unknown
-  /repo/jobs/zaz.toml: start unknown
+  api: version 1.2.2, started 2026-12-12 06:00:00 -08:00; 4h ago
+  web: version unknown, start unknown
+  /repo/jobs/zaz.toml: version unknown, start unknown
 Groups:
   api (Ready)
     [task] test - Success (300ms), finished 2026-12-12 09:50:00 -08:00; 10m ago

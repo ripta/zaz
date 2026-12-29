@@ -131,7 +131,8 @@ the printed path already ends there.
 Where the block lands follows the exit-policy categories:
 
 - `status` and `stop` print it on stdout. An absent daemon is their
-  outcome, not their failure. `stop` also drops the `hint:` line: an
+  outcome, not their failure. `status` prints its `Client version:` line
+  above the block. `stop` also drops the `hint:` line: an
   operator who asked to stop a daemon has no use for a suggestion to start
   one.
 - `restart` and `reload` raise it, so it reaches stderr under the `Error:`
@@ -722,6 +723,23 @@ The `3` exit is the LSB / `systemctl` "not running" convention; scripts can
 distinguish "absent" from "broken" without parsing stderr. The `3` case
 prints the full no-daemon block on stdout, hint included; see
 [Error-message contract](#error-message-contract).
+
+The output leads with the version of zaz on each side:
+
+```text
+Client version: 2026.12.1
+Daemon version: 2026.7.1
+Daemon Status: Running
+```
+
+`Client version:` is the `zaz` that runs the command. It also prints above the no-daemon block, and
+is then the only version shown. `Daemon version:` is the daemon that answered. The two differ when
+the daemon started before zaz was upgraded, since a running daemon keeps its version until it
+restarts. A daemon too old to report its version shows `unknown`.
+
+In a workspace, `Daemon version:` is the supervisor's. Each line of the `Members:` list shows that
+member's own version, or `version unknown` for a member that failed to attach, did not reply, or is
+too old to report one.
 
 Each process line shows a relative age that fits its status:
 

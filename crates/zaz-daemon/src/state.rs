@@ -10,6 +10,11 @@ pub struct DaemonState {
     /// Current status.
     pub status: DaemonStatus,
 
+    /// The zaz version of the process that answers, which is the supervisor for a workspace. It
+    /// is unknown from a daemon that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_version: Option<String>,
+
     /// Watch groups (ordered by config file order).
     pub groups: IndexMap<String, GroupState>,
 
@@ -129,6 +134,11 @@ pub struct MemberState {
     /// The member's project token, or its config path when it failed to load, as in
     /// `MemberError`.
     pub member: String,
+
+    /// The zaz version of the member daemon. It is unknown for a member that failed to attach or
+    /// collided, did not reply, or predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_version: Option<String>,
 
     /// When the member daemon process started, in milliseconds since the Unix epoch. It is
     /// unknown for a member that failed to attach or collided, did not reply, or predates the
@@ -349,6 +359,17 @@ mod tests {
     }
 
     #[test]
+    fn an_older_daemons_reply_has_an_unknown_version() {
+        let older = r#"{"status":"running","groups":{},"watched_files":0,"last_change":null}"#;
+
+        let state: DaemonState = serde_json::from_str(older).unwrap();
+
+        assert_eq!(state.daemon_version, None);
+        let json = serde_json::to_value(&state).unwrap();
+        assert!(json.get("daemon_version").is_none(), "{json}");
+    }
+
+    #[test]
     fn member_records_are_absent_from_an_older_state_and_from_a_single_daemon() {
         let older = r#"{"status":"running","groups":{},"watched_files":0,"last_change":null}"#;
         let state: DaemonState = serde_json::from_str(older).unwrap();
@@ -364,11 +385,13 @@ mod tests {
             members: vec![
                 MemberState {
                     member: "api".to_string(),
+                    daemon_version: Some("1.2.3".to_string()),
                     daemon_started_at: Some(EpochMillis::from_millis(42)),
                     watched_file_count: Some(0),
                 },
                 MemberState {
                     member: "/repo/web/zaz.toml".to_string(),
+                    daemon_version: None,
                     daemon_started_at: None,
                     watched_file_count: None,
                 },
@@ -377,6 +400,8 @@ mod tests {
         };
 
         let json = serde_json::to_value(&state).unwrap();
+        assert_eq!(json["members"][0]["daemon_version"], "1.2.3");
+        assert!(json["members"][1].get("daemon_version").is_none());
         assert_eq!(json["members"][0]["daemon_started_at"], 42);
         assert!(json["members"][1].get("daemon_started_at").is_none());
         assert_eq!(json["members"][0]["watched_file_count"], 0);
