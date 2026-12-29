@@ -429,6 +429,7 @@ daemon's life:
 | `service outlived its stop timeout; killing it` | A service was force killed. |
 | `every process group this daemon spawned is gone` | The shutdown left nothing running. |
 | `a process group outlived the shutdown and is left running` | Names a group that was still alive when the daemon exited. |
+| `waiting for clients to read their replies` | A client had not read its whole reply. The daemon waits up to 2 s for it, then exits. |
 | `shutdown complete` | The last line of a shutdown. A daemon with no such line was killed or crashed. |
 | `panicked` | The daemon crashed, with the location and message. |
 

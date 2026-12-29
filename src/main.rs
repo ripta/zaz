@@ -1488,6 +1488,7 @@ async fn run_daemon(
 
     // Start API server
     let server = Server::bind(socket_path, &lock, command_tx, shutdown_tx).await?;
+    let replies = server.replies();
     let server_handle = tokio::spawn(async move {
         if let Err(e) = server.run().await {
             tracing::error!(error = %e, "server error");
@@ -1545,7 +1546,10 @@ async fn run_daemon(
     // Cleanup
     server_handle.abort();
     triggers.abort();
-    host.shutdown().await?;
+    host.refuse_queued(&mut command_rx);
+    let stopped = host.shutdown().await;
+    replies.finish().await;
+    stopped?;
 
     tracing::info!("shutdown complete");
 

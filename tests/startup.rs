@@ -8,7 +8,8 @@
 mod support;
 
 use serde_json::Value;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
@@ -415,6 +416,54 @@ fn shutdown_answers_every_waiting_reload() {
         wait_for_socket_gone(&project.socket(), Duration::from_secs(10)),
         "the daemon should exit even though its evaluation is still blocked"
     );
+}
+
+/// What a daemon logs once it has stopped and only a client that is slow to read holds up its exit.
+const WAITING_FOR_READERS: &str = "waiting for clients to read their replies";
+
+/// A daemon that shuts down finishes the reply that another client is still reading. Catches an
+/// exit that waits only for the client that asked for the shutdown, and cuts off the rest.
+///
+/// The reply repeats an unknown name far larger than a socket buffer, so the daemon cannot have
+/// written all of it before the client reads.
+#[test]
+fn a_shutdown_finishes_a_reply_that_is_still_being_read() {
+    for subcommand in [&["daemon", "--quiet"][..], &["supervisor"]] {
+        let project = Project::new(PLAIN_CONFIG);
+        let mut daemon = project.spawn(subcommand);
+        let _reap = Thaw(daemon.id());
+        project.wait_status("Daemon Status: Running", Duration::from_secs(10));
+
+        let name = format!("{}/group", "x".repeat(4 << 20));
+        let mut reading = UnixStream::connect(project.socket()).unwrap();
+        writeln!(reading, r#"{{"type":"restart_group","name":"{name}"}}"#).unwrap();
+        let mut reply = vec![0];
+        reading.read_exact(&mut reply).unwrap();
+
+        let mut stopping = UnixStream::connect(project.socket()).unwrap();
+        writeln!(stopping, r#"{{"type":"shutdown"}}"#).unwrap();
+        let mut stopped = String::new();
+        BufReader::new(stopping).read_line(&mut stopped).unwrap();
+        assert!(stopped.contains("ok"), "{subcommand:?}: {stopped}");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while daemon.try_wait().unwrap().is_none()
+            && !std::fs::read_to_string(project.path().join("zaz.log"))
+                .is_ok_and(|log| log.contains(WAITING_FOR_READERS))
+        {
+            assert!(Instant::now() < deadline, "{subcommand:?} never stopped");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let _ = reading.read_to_end(&mut reply);
+
+        assert!(
+            reply.len() > name.len() && reply.ends_with(b"\n"),
+            "{subcommand:?}: the reply was cut off after {} bytes",
+            reply.len()
+        );
+        assert!(wait_exit(daemon, Duration::from_secs(10)).status.success());
+    }
 }
 
 const INITIALIZE_REQUEST: &str = concat!(

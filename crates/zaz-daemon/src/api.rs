@@ -409,6 +409,11 @@ impl ApiResponse {
         }
     }
 
+    /// The answer to any other request once a shutdown has begun.
+    pub fn refused_shutting_down() -> Self {
+        Self::error("daemon is shutting down [shutting_down]")
+    }
+
     /// Create an error response.
     pub fn error(message: impl Into<String>) -> Self {
         Self::Error {

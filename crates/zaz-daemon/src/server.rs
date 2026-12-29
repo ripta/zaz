@@ -7,10 +7,11 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixSocket, UnixStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// Connections the kernel may queue before the server accepts them. The kernel caps it lower.
 const LISTEN_BACKLOG: u32 = 1024;
@@ -209,6 +210,63 @@ pub(crate) fn workspace_socket(root: &Path) -> PathBuf {
     root.join(".zaz").join("daemon.sock")
 }
 
+/// How long an exiting daemon waits for clients to read the replies it owes them. It has to stay
+/// well under the margin a launcher adds to the daemon's stop budget before it kills the daemon.
+const REPLY_WAIT: Duration = Duration::from_secs(2);
+
+/// The replies a server owes: one for each request it has read and not yet answered in full.
+///
+/// A connection writes its reply on a task of its own, which ends with the process. So an exiting
+/// daemon waits here, or it cuts off a client that is still reading.
+#[derive(Debug, Clone, Default)]
+pub struct Replies {
+    owed: Arc<watch::Sender<usize>>,
+}
+
+/// One reply that is owed, until this drops.
+struct OwedReply(Arc<watch::Sender<usize>>);
+
+impl Drop for OwedReply {
+    fn drop(&mut self) {
+        self.0.send_modify(|owed| *owed -= 1);
+    }
+}
+
+impl Replies {
+    fn owe(&self) -> OwedReply {
+        self.owed.send_modify(|owed| *owed += 1);
+
+        OwedReply(Arc::clone(&self.owed))
+    }
+
+    /// Wait until every owed reply is written, or for [`REPLY_WAIT`]. A connection with no request
+    /// in progress is owed nothing.
+    ///
+    /// Call this last, once nothing is left that could still answer a request.
+    pub async fn finish(&self) {
+        if !self.finish_within(REPLY_WAIT).await {
+            tracing::warn!("a client did not read its reply before the shutdown ended");
+        }
+    }
+
+    /// Returns whether every owed reply was written within `limit`.
+    async fn finish_within(&self, limit: Duration) -> bool {
+        let mut owed = self.owed.subscribe();
+        let waiting = *owed.borrow();
+        if waiting == 0 {
+            return true;
+        }
+
+        tracing::info!(
+            replies = waiting,
+            "waiting for clients to read their replies"
+        );
+        let written = async { owed.wait_for(|owed| *owed == 0).await.is_ok() };
+
+        tokio::time::timeout(limit, written).await.unwrap_or(false)
+    }
+}
+
 /// Unix socket server for the daemon API.
 pub struct Server {
     listener: UnixListener,
@@ -219,6 +277,7 @@ pub struct Server {
 
     command_tx: mpsc::Sender<EngineCommand>,
     shutdown_tx: mpsc::Sender<()>,
+    replies: Replies,
 }
 
 impl Server {
@@ -273,7 +332,13 @@ impl Server {
             owner_uid,
             command_tx,
             shutdown_tx,
+            replies: Replies::default(),
         })
+    }
+
+    /// The replies this server owes. They outlive the server.
+    pub fn replies(&self) -> Replies {
+        self.replies.clone()
     }
 
     /// Get the socket path.
@@ -297,8 +362,11 @@ impl Server {
                     tracing::info!("client connected");
                     let command_tx = self.command_tx.clone();
                     let shutdown_tx = self.shutdown_tx.clone();
+                    let replies = self.replies.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = handle_connection(stream, command_tx, shutdown_tx).await {
+                        if let Err(e) =
+                            handle_connection(stream, command_tx, shutdown_tx, replies).await
+                        {
                             tracing::info!(error = %e, "client disconnected");
                         } else {
                             tracing::info!("client disconnected");
@@ -354,6 +422,7 @@ async fn handle_connection(
     stream: UnixStream,
     command_tx: mpsc::Sender<EngineCommand>,
     shutdown_tx: mpsc::Sender<()>,
+    replies: Replies,
 ) -> Result<(), DaemonError> {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
@@ -365,6 +434,7 @@ async fn handle_connection(
         .map_err(DaemonError::Connection)?
         > 0
     {
+        let owed = replies.owe();
         let mut is_shutdown = false;
         let response = match serde_json::from_str::<ApiRequest>(&line) {
             Ok(request) => {
@@ -395,6 +465,7 @@ async fn handle_connection(
             writer.write_all(b"\n").await
         }
         .await;
+        drop(owed);
 
         if is_shutdown {
             // Trigger teardown only after the acknowledgement has been written,
@@ -513,6 +584,12 @@ impl Client {
             .read_line(&mut line)
             .await
             .map_err(DaemonError::Connection)?;
+        if !line.ends_with('\n') {
+            return Err(DaemonError::Connection(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "the daemon closed the connection before it finished its reply",
+            )));
+        }
 
         let response: ApiResponse = serde_json::from_str(&line)?;
         Ok(response)
@@ -524,6 +601,43 @@ mod tests {
     use super::*;
     use crate::ApiRequest;
     use tempfile::TempDir;
+
+    /// Catches a cut-off reply that reads as malformed JSON, which hides that the daemon went away.
+    #[tokio::test]
+    async fn a_reply_that_is_cut_off_says_the_daemon_closed_the_connection() {
+        for part in ["", r#"{"type":"#] {
+            let temp = TempDir::new().unwrap();
+            let socket = temp.path().join("x.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let server = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                stream.read_line(&mut String::new()).await.unwrap();
+                stream.write_all(part.as_bytes()).await.unwrap();
+            };
+            let client = async {
+                let mut client = Client::connect(&socket).await.unwrap();
+                client.request(&ApiRequest::Status).await
+            };
+
+            let ((), reply) = tokio::join!(server, client);
+
+            let error = reply.unwrap_err().to_string();
+            assert!(error.contains("closed the connection"), "{part:?}: {error}");
+        }
+    }
+
+    /// Catches a client that never reads and keeps a daemon from exiting.
+    #[tokio::test]
+    async fn the_wait_for_an_owed_reply_is_bounded() {
+        let replies = Replies::default();
+        let owed = replies.owe();
+
+        assert!(!replies.finish_within(Duration::from_millis(10)).await);
+
+        drop(owed);
+        assert!(replies.finish_within(Duration::ZERO).await);
+    }
 
     /// Catches a client that trusts whoever answers. The listener is this user's, so a client
     /// with another uid sees another user's server.

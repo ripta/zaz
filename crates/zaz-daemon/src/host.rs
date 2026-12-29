@@ -333,7 +333,7 @@ impl DaemonHost {
         self.in_flight = None;
 
         let response = if self.shutting_down {
-            shutting_down_response()
+            ApiResponse::refused_shutting_down()
         } else {
             response
         };
@@ -442,7 +442,7 @@ impl DaemonHost {
 
     fn request_reload(&mut self, waiter: Waiter) {
         if self.shutting_down {
-            let _ = waiter.send(shutting_down_response());
+            let _ = waiter.send(ApiResponse::refused_shutting_down());
             return;
         }
 
@@ -537,10 +537,24 @@ impl DaemonHost {
         let in_flight = self.in_flight.take().into_iter().flat_map(|f| f.waiters);
         let pending = self.pending.take().into_iter().flat_map(|p| p.waiters);
         for waiter in in_flight.chain(pending) {
-            let _ = waiter.send(shutting_down_response());
+            let _ = waiter.send(ApiResponse::refused_shutting_down());
         }
 
         ApiResponse::shutting_down(engine_stop + ABANDONED_WAIT + self.recorder.flush_bound())
+    }
+
+    /// Answer every request that is still queued once the daemon has stopped taking them, and take no
+    /// more.
+    pub fn refuse_queued(&mut self, commands: &mut mpsc::Receiver<EngineCommand>) {
+        commands.close();
+
+        while let Ok(command) = commands.try_recv() {
+            let response = match command.request {
+                ApiRequest::Shutdown => self.begin_shutdown(self.engine_stop_budget()),
+                _ => ApiResponse::refused_shutting_down(),
+            };
+            let _ = command.response_tx.send(response);
+        }
     }
 
     /// How long the engine in the slot may take to stop. Only an idle host may ask: an apply
@@ -596,7 +610,7 @@ impl DaemonHost {
 
                 match applied {
                     Some(result) => Engine::reload_response(result),
-                    None => shutting_down_response(),
+                    None => ApiResponse::refused_shutting_down(),
                 }
             }
             (Slot::Loaded(mut engine), Err(e)) => {
@@ -752,7 +766,7 @@ impl DaemonHost {
 
         self.slot = Slot::Loaded(Box::new(engine));
         if started.is_none() {
-            return shutting_down_response();
+            return ApiResponse::refused_shutting_down();
         }
 
         ApiResponse::ok_with_message(format!(
@@ -776,10 +790,6 @@ impl DaemonHost {
             }
         }
     }
-}
-
-fn shutting_down_response() -> ApiResponse {
-    ApiResponse::error("daemon is shutting down [shutting_down]")
 }
 
 /// Answer a request while no engine is built. Requests that read state answer with what there
@@ -1407,6 +1417,32 @@ mod tests {
         fixture.feed("A=1\n");
         fixture.next_outcome().await;
         assert!(!fixture.host.is_loaded());
+    }
+
+    /// Requests that arrive as the daemon stops are answered. Catches one dropped with its queue, and a
+    /// second stop that is told of an error, or of no time that the daemon needs.
+    #[tokio::test]
+    async fn requests_queued_when_the_daemon_stops_are_answered() {
+        let mut fixture = Fixture::with_fifo();
+        let (commands_tx, mut commands) = mpsc::channel(8);
+        let mut answers = Vec::new();
+        for request in [ApiRequest::Status, ApiRequest::Shutdown] {
+            let (response_tx, response_rx) = oneshot::channel();
+            let command = EngineCommand {
+                request,
+                response_tx,
+            };
+            commands_tx.send(command).await.unwrap();
+            answers.push(response_rx);
+        }
+
+        fixture.host.refuse_queued(&mut commands);
+
+        let stop = answers.pop().unwrap().await.unwrap();
+        assert!(!stop_budget(&stop).is_zero());
+        let status = answers.pop().unwrap().await.unwrap();
+        assert!(message(&status).contains("shutting_down"), "{status:?}");
+        assert!(commands_tx.is_closed());
     }
 
     /// A delay far longer than any bound a test asserts, for tests that must end the wait early.

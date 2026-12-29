@@ -1208,10 +1208,14 @@ impl Supervisor {
                 }
             }
 
-            let _ = done.send(ReloadDone {
+            let reload = ReloadDone {
                 response_tx,
                 outcomes,
-            });
+            };
+            if let Err(stopped) = done.send(reload) {
+                let refusal = ApiResponse::refused_shutting_down();
+                let _ = stopped.0.response_tx.send(refusal);
+            }
         });
     }
 
@@ -1428,6 +1432,22 @@ async fn answer_queued_requests(
     false
 }
 
+/// Answer every request that is still queued once the supervisor has stopped taking them, and take no
+/// more.
+async fn refuse_queued(supervisor: &Supervisor, command_rx: &mut mpsc::Receiver<EngineCommand>) {
+    command_rx.close();
+
+    while let Ok(command) = command_rx.try_recv() {
+        if matches!(command.request, ApiRequest::Shutdown) {
+            supervisor.answer_command(command).await;
+            continue;
+        }
+
+        let refusal = ApiResponse::refused_shutting_down();
+        let _ = command.response_tx.send(refusal);
+    }
+}
+
 /// Run a workspace supervisor in the foreground. Mirrors `run_daemon`: refuse a
 /// live workspace socket, bind, attach the members, then serve a control surface
 /// (`Status` for readiness, reloads, restarts, and `Shutdown` to tear the set down).
@@ -1486,6 +1506,7 @@ pub(crate) async fn run_supervisor(
     let (command_tx, mut command_rx) = mpsc::channel::<EngineCommand>(32);
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
     let server = Server::bind(socket_path, &lock, command_tx, shutdown_tx).await?;
+    let replies = server.replies();
     let server_handle = tokio::spawn(async move {
         if let Err(e) = server.run().await {
             tracing::error!(error = %e, "server error");
@@ -1513,7 +1534,9 @@ pub(crate) async fn run_supervisor(
     if !shutdown_requested {
         if let Err(e) = supervisor.check_token_uniqueness() {
             server_handle.abort();
+            refuse_queued(&supervisor, &mut command_rx).await;
             supervisor.detach_all().await;
+            replies.finish().await;
             return Err(e);
         }
 
@@ -1560,7 +1583,15 @@ pub(crate) async fn run_supervisor(
     }
 
     server_handle.abort();
+    refuse_queued(&supervisor, &mut command_rx).await;
+    reload_rx.close();
+    while let Ok(done) = reload_rx.try_recv() {
+        let refusal = ApiResponse::refused_shutting_down();
+        let _ = done.response_tx.send(refusal);
+    }
+
     supervisor.detach_all().await;
+    replies.finish().await;
 
     tracing::info!("workspace shutdown complete");
 
