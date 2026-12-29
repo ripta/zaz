@@ -288,4 +288,41 @@ mod tests {
             "{error}"
         );
     }
+
+    /// Catches a command that is not told of a new size, which a background process or one with
+    /// another controlling terminal would not be.
+    #[test]
+    fn a_resize_reaches_the_command() {
+        let env = std::env::vars_os().collect();
+        let command = r#"exec perl -e '
+            $| = 1;
+            $SIG{WINCH} = sub { system("stty size"); exit 0 };
+            print "ready\n";
+            sleep 30;
+        '"#;
+        let child = ManagedChild::spawn_pty_with_env("/bin/sh", command, Some("/"), &env)
+            .expect("this test needs a PTY");
+        let mut lines = std::io::BufReader::new(child.try_clone_reader().unwrap());
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut lines, &mut line).unwrap();
+        assert_eq!(line.trim_end(), "ready");
+
+        let ChildIo::Pty(master) = &child.io else {
+            panic!("it is not in a PTY");
+        };
+        master
+            .lock()
+            .unwrap()
+            .resize(PtySize {
+                rows: 31,
+                cols: 97,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+
+        line.clear();
+        std::io::BufRead::read_line(&mut lines, &mut line).unwrap();
+        assert_eq!(line.trim_end(), "31 97");
+    }
 }

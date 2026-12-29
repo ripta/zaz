@@ -13,6 +13,8 @@ mod reaper;
 mod service;
 mod shell;
 mod signal;
+#[cfg(target_os = "macos")]
+mod spawn;
 mod task;
 
 pub use ansi::strip_ansi;
