@@ -7,10 +7,28 @@ use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
+
+/// How often the directories of the sources are looked at, to find one that was replaced or that
+/// has appeared.
+const DIR_CHECK_CADENCE: Duration = Duration::from_secs(1);
+
+/// Whether a watch stays on a path, whatever directory is there. An inotify watch stays on the
+/// directory instead. It ends when that is deleted, and it follows a move.
+const WATCH_STAYS_ON_PATH: bool = cfg!(target_os = "macos");
+
+/// The device and inode of a directory, which tell it from another one at the same path.
+type DirId = (u64, u64);
+
+fn dir_id(path: &Path) -> Option<DirId> {
+    let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_dir())?;
+
+    Some((meta.dev(), meta.ino()))
+}
 
 /// Configuration for the file watcher.
 #[derive(Debug, Clone)]
@@ -62,7 +80,8 @@ pub(crate) struct Source {
     /// The source path in normal form. The last component is never resolved.
     pub(crate) key: PathBuf,
 
-    /// The resolved target while the source is a symlink.
+    /// The resolved target while the source is a symlink, or its real path while its directory has
+    /// become one.
     ///
     /// notify reports an edit made through a link under the target's own entry, so the target
     /// is a second key for the same source.
@@ -109,6 +128,19 @@ pub struct Watcher {
     /// Directories watched only for the sources that sit directly in them.
     source_dirs: HashSet<PathBuf>,
 
+    /// The directory that was last seen at each path the sources need watched. One that is missing
+    /// has no entry.
+    dir_ids: HashMap<PathBuf, DirId>,
+
+    /// Watched directories that an event says were deleted or moved. A new directory can get the
+    /// inode of a deleted one, so its [`DirId`] alone cannot tell.
+    ended_dirs: HashSet<PathBuf>,
+
+    /// Directories the sources need that could not be watched, so that each is logged once.
+    unwatched_dirs: HashSet<PathBuf>,
+
+    dirs_checked_at: Instant,
+
     /// Registered sources, by their link key.
     sources: HashMap<PathBuf, Source>,
 
@@ -148,6 +180,10 @@ impl Watcher {
             rule: Rule::default(),
             changes: TreeChanges::default(),
             source_dirs: HashSet::new(),
+            dir_ids: HashMap::new(),
+            ended_dirs: HashSet::new(),
+            unwatched_dirs: HashSet::new(),
+            dirs_checked_at: Instant::now(),
             sources: HashMap::new(),
             by_target: HashMap::new(),
             names: HashSet::new(),
@@ -219,7 +255,7 @@ impl Watcher {
     /// that is a symlink also registers its target, and the target's parent is watched the same way
     /// when it lies outside the watched trees.
     ///
-    /// Returns the directories that could not be watched. A later call tries them again.
+    /// Returns the directories that could not be watched. [`Watcher::poll`] keeps trying them.
     pub fn set_sources(&mut self, paths: &[PathBuf]) -> Vec<SourceIssue> {
         self.sources.clear();
 
@@ -251,19 +287,22 @@ impl Watcher {
         }
     }
 
+    /// The directories outside the watched trees that the registered sources need watched.
+    fn wanted_dirs(&self) -> HashSet<PathBuf> {
+        self.sources
+            .values()
+            .flat_map(|source| std::iter::once(&source.key).chain(source.target.as_ref()))
+            .filter_map(|key| key.parent())
+            .filter(|parent| !self.rule.under_a_root(parent))
+            .map(Path::to_path_buf)
+            .collect()
+    }
+
     /// Make the non-recursive watches match what the registered sources need.
     fn sync_source_dirs(&mut self) -> Vec<SourceIssue> {
-        let mut wanted: HashSet<PathBuf> = HashSet::new();
-
-        for source in self.sources.values() {
-            for key in std::iter::once(&source.key).chain(source.target.as_ref()) {
-                let Some(parent) = key.parent() else { continue };
-
-                if !self.rule.under_a_root(parent) {
-                    wanted.insert(parent.to_path_buf());
-                }
-            }
-        }
+        let wanted = self.wanted_dirs();
+        self.dir_ids.retain(|dir, _| wanted.contains(dir));
+        self.ended_dirs.retain(|dir| wanted.contains(dir));
 
         let stale: Vec<PathBuf> = self.source_dirs.difference(&wanted).cloned().collect();
         for dir in stale {
@@ -276,7 +315,21 @@ impl Watcher {
         let missing: Vec<PathBuf> = wanted.difference(&self.source_dirs).cloned().collect();
 
         for dir in missing {
-            match self.watch_dir(&dir) {
+            // Read before the watch is made, so that a directory swapped in between is noticed.
+            //
+            // A missing one is not handed to the backend. FSEvents would restart its stream for it.
+            let result = match dir_id(&dir) {
+                Some(id) => {
+                    self.dir_ids.insert(dir.clone(), id);
+                    self.watch_dir(&dir)
+                }
+                None => Err(WatchError::WatchPath {
+                    path: dir.clone(),
+                    source: notify::Error::path_not_found(),
+                }),
+            };
+
+            match result {
                 Ok(()) => {
                     self.source_dirs.insert(dir);
 
@@ -288,7 +341,90 @@ impl Watcher {
             }
         }
 
+        self.unwatched_dirs = issues.iter().map(|issue| issue.dir.clone()).collect();
+
         issues
+    }
+
+    /// Watch each source directory that was replaced or has appeared, and report its sources.
+    ///
+    /// No event tells of a directory that appears, or of one that moves because a directory above
+    /// it did, so the paths are looked at.
+    fn check_source_dirs(&mut self) {
+        if self.ended_dirs.is_empty() && self.dirs_checked_at.elapsed() < DIR_CHECK_CADENCE {
+            return;
+        }
+        self.dirs_checked_at = Instant::now();
+
+        let ended = std::mem::take(&mut self.ended_dirs);
+        let mut present_before = HashMap::new();
+        let mut retry = false;
+
+        for dir in self.wanted_dirs() {
+            let seen = dir_id(&dir);
+            let known = self.dir_ids.get(&dir).copied();
+
+            if seen == known && !ended.contains(&dir) {
+                retry |= seen.is_some() && !self.source_dirs.contains(&dir);
+                continue;
+            }
+
+            if !WATCH_STAYS_ON_PATH && self.source_dirs.remove(&dir) {
+                let _ = self.unwatch(&dir);
+            }
+
+            match seen {
+                Some(id) => self.dir_ids.insert(dir.clone(), id),
+                None => self.dir_ids.remove(&dir),
+            };
+            self.note_change(Instant::now());
+            present_before.insert(dir, known.is_some());
+        }
+
+        if present_before.is_empty() && !retry {
+            return;
+        }
+
+        let watched_before = self.source_dirs.clone();
+        self.resync_targets();
+
+        for dir in self.source_dirs.difference(&watched_before) {
+            present_before.entry(dir.clone()).or_insert(false);
+        }
+
+        self.report_sources_in(&present_before);
+    }
+
+    /// Report each source in `dirs` as created when it is there now, since a save made before the
+    /// watch sent no event.
+    ///
+    /// One that is not there is reported as deleted, but only when its directory was there before,
+    /// as the value in `dirs` says.
+    fn report_sources_in(&mut self, dirs: &HashMap<PathBuf, bool>) {
+        for source in self.sources.values() {
+            let mut held_by = std::iter::once(&source.key)
+                .chain(source.target.as_ref())
+                .filter_map(|key| dirs.get(key.parent()?))
+                .peekable();
+
+            if held_by.peek().is_none() {
+                continue;
+            }
+
+            let kind = if source.key.exists() {
+                FileEventKind::Created
+            } else if held_by.any(|was_present| *was_present) {
+                FileEventKind::Deleted
+            } else {
+                continue;
+            };
+
+            self.batch.add(FileEvent {
+                path: source.key.clone(),
+                kind,
+                source: Some(source.key.clone()),
+            });
+        }
     }
 
     fn note_change(&mut self, at: Instant) {
@@ -315,6 +451,8 @@ impl Watcher {
     ///
     /// What the events say about the set of watched files is kept for [`Watcher::take_changes`],
     /// whether or not they pass.
+    ///
+    /// A source directory that was replaced or has appeared since the last look is watched here.
     pub fn poll(&mut self) -> Option<Vec<FileEvent>> {
         let mut resync = false;
         let mut parents: HashMap<PathBuf, PathBuf> = HashMap::new();
@@ -360,6 +498,14 @@ impl Watcher {
                     self.note_change(at);
                 }
 
+                let is_ended = matches!(
+                    event.kind,
+                    EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+                );
+                if !WATCH_STAYS_ON_PATH && is_ended && self.source_dirs.contains(&path) {
+                    self.ended_dirs.insert(path.clone());
+                }
+
                 let by_pattern = self.rule.matches(&path);
                 let could_be_source = path
                     .file_name()
@@ -397,6 +543,7 @@ impl Watcher {
         if resync {
             self.resync_targets();
         }
+        self.check_source_dirs();
 
         if !self.batch.is_empty() && self.batch.is_ready(self.config.debounce) {
             let events = self.batch.drain();
@@ -407,22 +554,29 @@ impl Watcher {
         }
     }
 
-    /// Recompute the target of every source after an event on a link.
+    /// Recompute the target of every source after an event on a link or a change of a directory.
     ///
-    /// A link can be created, deleted, or repointed, so its second key follows it.
+    /// A link can be created, deleted, or repointed, so its second key follows it. A directory can
+    /// come back as a link, and events then name the files in it by their real path.
     fn resync_targets(&mut self) {
         for source in self.sources.values_mut() {
-            source.target = crate::paths::link_target(&source.key);
+            source.target = crate::paths::link_target(&source.key).or_else(|| {
+                let real = normalize(&source.key);
+                (real != source.key).then_some(real)
+            });
         }
 
         self.reindex();
+        let logged = self.unwatched_dirs.clone();
 
         for issue in self.sync_source_dirs() {
-            tracing::warn!(
-                dir = %issue.dir.display(),
-                error = %issue.error,
-                "cannot watch the directory of a source symlink target"
-            );
+            if !logged.contains(&issue.dir) {
+                tracing::warn!(
+                    dir = %issue.dir.display(),
+                    error = %issue.error,
+                    "cannot watch the directory of a source yet"
+                );
+            }
         }
     }
 }
@@ -574,6 +728,153 @@ mod tests {
         drain(&mut watcher, &patterns);
 
         assert_every_readable_directory_fires(&mut watcher, &moved);
+    }
+
+    /// Poll until an event of `kind` names `source`, or fail after a generous wait.
+    fn wait_for_source(watcher: &mut Watcher, source: &Path, kind: FileEventKind) {
+        wait_for(watcher, &all_files(), |events| {
+            events
+                .iter()
+                .any(|e| e.source.as_deref() == Some(source) && e.kind == kind)
+        });
+    }
+
+    /// Register `source` beside an empty tree, run `replace` on its directory, and fail unless both
+    /// the file that `replace` left and a later save of it fire.
+    fn assert_fires_after(source: &Path, replace: impl FnOnce()) {
+        let tree = tempfile::tempdir().unwrap();
+        let mut watcher = watcher();
+        watcher.watch(tree.path()).unwrap();
+        watcher.set_sources(&[source.to_path_buf()]);
+        drain(&mut watcher, &all_files());
+
+        replace();
+        wait_for(&mut watcher, &all_files(), |events| {
+            events
+                .iter()
+                .any(|e| e.source.as_deref() == Some(source) && e.kind != FileEventKind::Deleted)
+        });
+        drain(&mut watcher, &all_files());
+
+        std::fs::write(source, "A=saved\n").unwrap();
+        wait_for(&mut watcher, &all_files(), |events| {
+            events.iter().any(|e| e.source.as_deref() == Some(source))
+        });
+    }
+
+    /// Make `up/dir/app.env` in a new temp dir. Returns the temp dir, `up/dir`, and the file.
+    fn source_in_its_own_dir() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let outside = tempfile::tempdir().unwrap();
+        let dir = outside.path().canonicalize().unwrap().join("up/dir");
+        let source = make_source(&dir);
+
+        (outside, dir, source)
+    }
+
+    fn make_source(dir: &Path) -> PathBuf {
+        let source = dir.join("app.env");
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(&source, "A=1\n").unwrap();
+
+        source
+    }
+
+    /// Catches a watch that ends with the directory it was made on.
+    #[test]
+    fn a_source_fires_after_its_directory_is_deleted_and_made_again() {
+        let (_outside, dir, source) = source_in_its_own_dir();
+
+        assert_fires_after(&source, || {
+            std::fs::remove_dir_all(&dir).unwrap();
+            make_source(&dir);
+        });
+    }
+
+    /// Catches a watch that follows a moved directory away from the path it was made for.
+    #[test]
+    fn a_source_fires_after_its_directory_is_swapped_for_another() {
+        let (_outside, dir, source) = source_in_its_own_dir();
+
+        assert_fires_after(&source, || {
+            std::fs::rename(&dir, dir.with_file_name("old")).unwrap();
+            make_source(&dir);
+        });
+    }
+
+    /// Catches a check that relies on events. Moving a directory higher up sends none.
+    #[test]
+    fn a_source_fires_after_a_directory_above_it_is_swapped() {
+        let (_outside, dir, source) = source_in_its_own_dir();
+        let up = dir.parent().unwrap();
+
+        assert_fires_after(&source, || {
+            std::fs::rename(up, up.with_file_name("old")).unwrap();
+            make_source(&dir);
+        });
+    }
+
+    /// Catches a directory that is looked for only when the sources are registered.
+    #[test]
+    fn a_source_fires_once_its_missing_directory_appears() {
+        let outside = tempfile::tempdir().unwrap();
+        let dir = outside.path().canonicalize().unwrap().join("up/dir");
+
+        assert_fires_after(&dir.join("app.env"), || {
+            make_source(&dir);
+        });
+    }
+
+    /// Catches a source key that no longer matches, since events name the directory behind a link.
+    #[test]
+    fn a_source_fires_after_its_directory_is_swapped_for_a_link() {
+        let (_outside, dir, source) = source_in_its_own_dir();
+        let real = dir.with_file_name("real");
+
+        assert_fires_after(&source, || {
+            std::fs::remove_dir_all(&dir).unwrap();
+            make_source(&real);
+            std::os::unix::fs::symlink(&real, &dir).unwrap();
+        });
+    }
+
+    /// Catches a source that is gone with its directory while nothing says so.
+    #[test]
+    fn a_source_is_deleted_when_its_directory_is_moved_away_or_swapped_for_an_empty_one() {
+        for swap in [false, true] {
+            let tree = tempfile::tempdir().unwrap();
+            let (_outside, dir, source) = source_in_its_own_dir();
+            let mut watcher = watcher();
+            watcher.watch(tree.path()).unwrap();
+            assert!(watcher
+                .set_sources(std::slice::from_ref(&source))
+                .is_empty());
+            drain(&mut watcher, &all_files());
+
+            std::fs::rename(&dir, dir.with_file_name("old")).unwrap();
+            if swap {
+                std::fs::create_dir(&dir).unwrap();
+            }
+
+            wait_for_source(&mut watcher, &source, FileEventKind::Deleted);
+        }
+    }
+
+    /// Catches a check that reports a source again on every pass.
+    #[test]
+    fn a_source_directory_that_stays_put_fires_nothing() {
+        let tree = tempfile::tempdir().unwrap();
+        let (_outside, dir, source) = source_in_its_own_dir();
+        let missing = dir.join("missing/app.env");
+        let mut watcher = watcher();
+        watcher.watch(tree.path()).unwrap();
+        watcher.set_sources(&[source, missing]);
+        drain(&mut watcher, &all_files());
+
+        for _ in 0..3 {
+            watcher.dirs_checked_at = Instant::now() - DIR_CHECK_CADENCE;
+            assert!(watcher.poll().is_none());
+            assert!(watcher.batch.is_empty());
+        }
     }
 
     #[test]

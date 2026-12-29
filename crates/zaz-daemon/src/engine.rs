@@ -5827,7 +5827,7 @@ impl Engine {
 /// Index the config's watched sources and register them with the watcher.
 ///
 /// Every `env_watch` path is logged once, and a path that does not exist is called out so a typo
-/// shows up. A directory that cannot be watched is skipped. The next reload tries it again.
+/// shows up. A directory that cannot be watched yet is tried again while the daemon runs.
 fn register_sources(watcher: &mut Watcher, config: &Config, config_dir: &Path) -> SourceIndex {
     let index = SourceIndex::build(config, config_dir);
 
@@ -5847,7 +5847,7 @@ fn register_sources(watcher: &mut Watcher, config: &Config, config_dir: &Path) -
         tracing::warn!(
             dir = %issue.dir.display(),
             error = %issue.error,
-            "cannot watch the directory of a source, so changes to it are not seen"
+            "cannot watch the directory of a source yet, so changes to it are not seen until it can be"
         );
     }
 
