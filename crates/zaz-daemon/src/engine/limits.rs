@@ -602,6 +602,44 @@ mod tests {
         engine.shutdown().await.unwrap();
     }
 
+    /// A leader that moved to another process group is missed by a signal to the group it led.
+    /// Catches a stop that sends only that signal. The run then never ends, and it holds its rerun
+    /// for as long.
+    #[tokio::test]
+    async fn a_run_whose_leader_left_its_group_is_stopped_and_its_rerun_starts() {
+        let project = Project::new(
+            None,
+            &[("t", None, "exec perl '{dir}/leave.pl' '{dir}/pid'")],
+        );
+        // The pid appears only once the leader has moved to the group of the test's own process.
+        std::fs::write(
+            project.file("leave.pl"),
+            r#"
+                setpgrp(0, getpgrp(getppid())) or die;
+                open(my $out, ">", "$ARGV[0].tmp") or die;
+                print $out $$;
+                close($out);
+                rename("$ARGV[0].tmp", $ARGV[0]) or die;
+                sleep 60;
+            "#,
+        )
+        .unwrap();
+
+        let mut engine = project.start(NEVER_WARN).await;
+        let first = group_of(&project.file("pid")).await;
+        std::fs::rename(project.file("pid"), project.file("first")).unwrap();
+        let _escaped = [Escaped(project.file("first")), Escaped(project.file("pid"))];
+
+        save(&mut engine, "x.never-matches").await;
+        limit_now(&engine, "t", Duration::from_millis(1));
+
+        let rerun = pump_until(&mut engine, |_| project.file("pid").exists()).await;
+        assert!(rerun, "no rerun started");
+        assert!(!SignalHandler::is_alive(first), "the first leader lives on");
+
+        engine.shutdown().await.unwrap();
+    }
+
     /// The `[settings]` limit ends a run of a task that sets none. A task's own `"auto"` is not
     /// overridden by it, and neither is a task's own duration.
     #[tokio::test]

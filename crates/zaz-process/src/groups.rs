@@ -16,9 +16,11 @@
 //! A stop covers the whole registry, or one run through its [`RunStop`].
 
 use nix::sys::signal::Signal;
+use nix::unistd::{getpgid, Pid};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::sync::Notify;
 
 use crate::capture::leader_has_exited;
 use crate::SignalHandler;
@@ -52,9 +54,36 @@ struct Tracked {
     /// Set when a stop of the whole registry reaches this run while its command is still going.
     /// Shared with the run's handles, which outlive this entry.
     stopped_by_registry: Arc<AtomicBool>,
+
+    /// Woken by a stop's SIGKILL. It stores the wake, so one sent before the run waits is kept.
+    killed: Arc<Notify>,
 }
 
 impl Tracked {
+    /// Send a stop's signal.
+    fn stop_with(&self, signal: Signal) {
+        let _ = self.send(signal);
+
+        if signal == Signal::SIGKILL {
+            self.killed.notify_one();
+        }
+    }
+
+    /// Signal the run's group, and its leader by pid when the leader has moved to another group.
+    ///
+    /// The leader is unreaped while it is recorded, so its pid is still its own. The group it moved
+    /// to is not signalled, since that one may belong to anything. The result is the leader's when
+    /// it has moved, and the group's otherwise.
+    fn send(&self, signal: Signal) -> Result<(), nix::Error> {
+        let pid = self.pgid as i32;
+        let sent = SignalHandler::send_to_group(pid, signal);
+
+        match getpgid(Some(Pid::from_raw(pid))) {
+            Ok(group) if group.as_raw() != pid => SignalHandler::send(pid, signal),
+            _ => sent,
+        }
+    }
+
     /// Mark this run as stopped by the registry, unless its command had already ended on its own.
     fn claim(&self) {
         // A recorded leader is unreaped, so a failed check does not mean it is gone.
@@ -121,11 +150,12 @@ impl GroupRegistry {
             pgid,
             stop: None,
             stopped_by_registry: Arc::default(),
+            killed: Arc::default(),
         };
 
         if let Some(signal) = state.stop {
             tracked.claim();
-            let _ = SignalHandler::send_to_group(pgid as i32, signal);
+            tracked.stop_with(signal);
         }
         state.groups.insert(key, tracked);
 
@@ -178,7 +208,7 @@ impl GroupRegistry {
 
         for tracked in state.groups.values() {
             tracked.claim();
-            let _ = SignalHandler::send_to_group(tracked.pgid as i32, signal);
+            tracked.stop_with(signal);
         }
     }
 }
@@ -187,6 +217,19 @@ impl GroupGuard {
     /// The strongest signal a stop has sent to this group, if any.
     pub fn stop(&self) -> Option<Signal> {
         lock(&self.state).stop_of(self.key)
+    }
+
+    /// Wait until a stop has sent this group SIGKILL. One waiter at a time is woken.
+    pub(crate) async fn killed(&self) {
+        let killed = lock(&self.state)
+            .groups
+            .get(&self.key)
+            .map(|tracked| Arc::clone(&tracked.killed));
+
+        match killed {
+            Some(killed) => killed.notified().await,
+            None => std::future::pending().await,
+        }
     }
 
     /// A handle that stops this run alone. None once the group is no longer recorded.
@@ -273,8 +316,8 @@ impl RunStop {
 
         state
             .groups
-            .contains_key(&self.key)
-            .then(|| SignalHandler::send_to_group(self.pgid as i32, signal))
+            .get(&self.key)
+            .map(|tracked| tracked.send(signal))
     }
 
     fn running(&self, state: &State) -> bool {
@@ -290,7 +333,7 @@ impl RunStop {
         };
 
         tracked.stop = stronger(tracked.stop, Some(signal));
-        let _ = SignalHandler::send_to_group(tracked.pgid as i32, signal);
+        tracked.stop_with(signal);
     }
 }
 

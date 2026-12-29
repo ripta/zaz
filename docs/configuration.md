@@ -418,7 +418,8 @@ minutes warns on every run until a duration is in force for it.
 
 zaz sends SIGTERM to the task's process group. It sends SIGKILL two seconds
 later to whatever remains. Once the task's shell has exited and its output is
-closed, zaz kills what is left at once.
+closed, zaz kills what is left at once. If the task's own process moved to
+another process group, zaz signals that process too.
 
 The run is `Failed`, even if the command then exits `0`. The group fails as it
 does for any failed task. A rerun queued behind the run then starts. The task's
@@ -426,6 +427,15 @@ log names the limit, in place of the line that says how the process ended:
 
 ```text
 failed: stopped after passing its run_timeout of 15m
+```
+
+A process can survive SIGKILL. It may be stuck in the kernel, such as on a hung
+network mount, or zaz may lack permission to signal it. One second after the
+SIGKILL, zaz ends the run and leaves the process running. The rerun can then
+overlap it. The task's log names the process:
+
+```text
+warning: process 4242 survived SIGKILL and is left running
 ```
 
 A limit that came from `"auto"` reads

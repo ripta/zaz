@@ -1,6 +1,6 @@
 //! Service process management.
 
-use crate::executor::{CommandOutput, OutputLine, StreamingRun};
+use crate::executor::{output_channel, CommandEnd, OutputLine, StreamingRun};
 use crate::groups::{GroupRegistry, RunStop};
 use crate::pty::{ManagedChild, OutputPipes};
 use crate::reaper::Usage;
@@ -206,8 +206,8 @@ impl HookRun {
     /// Drive the hook to completion, streaming its output through the channel.
     pub async fn stream(
         self,
-        output_tx: mpsc::UnboundedSender<OutputLine>,
-    ) -> Result<CommandOutput, ProcessError> {
+        output_tx: mpsc::Sender<OutputLine>,
+    ) -> Result<CommandEnd, ProcessError> {
         let _guard = self._guard;
 
         self.run.stream(output_tx).await
@@ -254,8 +254,8 @@ impl CleanupRun {
     /// Drive the hook to completion, streaming its output through the channel.
     pub async fn stream(
         self,
-        output_tx: mpsc::UnboundedSender<OutputLine>,
-    ) -> Result<CommandOutput, ProcessError> {
+        output_tx: mpsc::Sender<OutputLine>,
+    ) -> Result<CommandEnd, ProcessError> {
         let _guard = self._guard;
 
         self.run.stream(output_tx).await
@@ -386,12 +386,21 @@ impl ReadyProbeRun {
             _guard,
         } = self;
 
-        let message = match run.collect().await {
-            Ok(output) if output.exit_code == Some(0) => {
+        let (output_tx, mut output_rx) = output_channel();
+        let mut said = ProbeWords::default();
+        let heard = async {
+            while let Some(line) = output_rx.recv().await {
+                said.hear(line);
+            }
+        };
+        let (end, ()) = tokio::join!(run.stream(output_tx), heard);
+
+        let message = match end {
+            Ok(end) if end.exit_code == Some(0) => {
                 passed.store(true, Ordering::Release);
                 return;
             }
-            Ok(output) => describe_failed_probe(&output),
+            Ok(end) => describe_failed_probe(&end, &said),
             Err(e) => format!("could not run: {}", e),
         };
 
@@ -401,22 +410,46 @@ impl ReadyProbeRun {
     }
 }
 
+/// The start of what a readiness probe printed, which is all its failure message shows.
+#[derive(Debug, Default)]
+struct ProbeWords {
+    stdout: String,
+    stderr: String,
+}
+
+impl ProbeWords {
+    /// Add a line, unless it is blank or its stream already fills the message.
+    fn hear(&mut self, line: OutputLine) {
+        let (said, line) = match line {
+            OutputLine::Stdout(line) => (&mut self.stdout, line),
+            OutputLine::Stderr(line) => (&mut self.stderr, line),
+        };
+
+        // The limit counts characters, and none takes more than 4 bytes.
+        if line.trim().is_empty() || said.len() > READY_FAILURE_OUTPUT_LIMIT * 4 {
+            return;
+        }
+
+        if !said.is_empty() {
+            said.push_str("; ");
+        }
+        said.push_str(&line);
+    }
+}
+
 /// Render a probe that reported not-ready: how it ended, then what it printed.
 ///
 /// An operator reading a readiness timeout wants the check's own words. A bare exit code
 /// says the check failed without saying what it saw.
-fn describe_failed_probe(output: &CommandOutput) -> String {
-    let ending = match output.exit_code {
+fn describe_failed_probe(end: &CommandEnd, said: &ProbeWords) -> String {
+    let ending = match end.exit_code {
         Some(code) => format!("exit code {}", code),
         None => "killed by a signal".to_string(),
     };
 
-    let printed: Vec<&str> = output
-        .stdout
-        .iter()
-        .chain(output.stderr.iter())
-        .map(String::as_str)
-        .filter(|line| !line.trim().is_empty())
+    let printed: Vec<&str> = [said.stdout.as_str(), said.stderr.as_str()]
+        .into_iter()
+        .filter(|said| !said.is_empty())
         .collect();
 
     if printed.is_empty() {
@@ -1551,7 +1584,7 @@ mod tests {
         None
     }
 
-    fn drain(mut rx: mpsc::UnboundedReceiver<OutputLine>) -> Vec<String> {
+    fn drain(mut rx: mpsc::Receiver<OutputLine>) -> Vec<String> {
         let mut lines = Vec::new();
         while let Ok(line) = rx.try_recv() {
             lines.push(match line {
@@ -1579,7 +1612,7 @@ mod tests {
             Executor::new(Some("/bin/sh".to_string())),
         );
 
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = output_channel();
         let command = service.cleanup_command_template().unwrap().to_string();
         let output = service
             .begin_cleanup(&command)
@@ -1589,12 +1622,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(output.exit_code, Some(0));
-        assert_eq!(output.stdout, vec!["clean".to_string()]);
-        assert_eq!(output.stderr, vec!["noisy".to_string()]);
-        assert_eq!(
-            drain(rx),
-            vec!["out: clean".to_string(), "err: noisy".to_string()]
-        );
+        // The two streams are read apart, so their lines can swap.
+        let mut lines = drain(rx);
+        lines.sort();
+        assert_eq!(lines, ["err: noisy", "out: clean"]);
     }
 
     /// A detached hook is killed by its process group, and a hook that already finished is left
@@ -1606,7 +1637,7 @@ mod tests {
             Executor::new(Some("/bin/sh".to_string())),
         ));
 
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = output_channel();
         let run = service.begin_cleanup("sleep 30").unwrap();
         assert!(service.cleanup_running());
 
@@ -1686,7 +1717,7 @@ mod tests {
             Executor::new(Some("/bin/sh".to_string())),
         );
 
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = output_channel();
         let output = service
             .begin_cleanup("exit 3")
             .unwrap()
@@ -1711,8 +1742,8 @@ mod tests {
             );
         let mut service = Service::new(service_with_cleanup("sleep 30", None), executor);
 
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let output = service
+        let (tx, rx) = output_channel();
+        service
             .begin_cleanup("pwd; printf '%s\\n' \"$ZAZ_CLEANUP_MARKER\"")
             .unwrap()
             .stream(tx)
@@ -1720,8 +1751,37 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            output.stdout,
-            vec![canonical.display().to_string(), "marked".to_string()]
+            drain(rx),
+            [
+                format!("out: {}", canonical.display()),
+                "out: marked".to_string()
+            ]
+        );
+    }
+
+    /// Catches a probe that holds all it printed, though only the start is ever shown. The blank
+    /// lines catch one that counts only the text.
+    #[test]
+    fn a_probe_that_prints_a_lot_is_remembered_by_its_start() {
+        let mut said = ProbeWords::default();
+        for _ in 0..10_000 {
+            said.hear(OutputLine::Stdout(String::new()));
+            said.hear(OutputLine::Stdout("\u{e9}t\u{e9}".to_string()));
+            said.hear(OutputLine::Stderr("no".to_string()));
+        }
+
+        assert!(said.stdout.len() + said.stderr.len() < 4 << 10);
+
+        let end = CommandEnd {
+            exit_code: Some(1),
+            signal: None,
+            outlived_kill: false,
+            usage: None,
+        };
+        let shown: String = "\u{e9}t\u{e9}; ".chars().cycle().take(400).collect();
+        assert_eq!(
+            describe_failed_probe(&end, &said),
+            format!("exit code 1: {shown}...")
         );
     }
 
@@ -1755,15 +1815,15 @@ mod tests {
         let executor = Executor::new(Some("/bin/sh".to_string())).with_env(env);
         let mut service = Service::new(service_with_cleanup("sleep 30", None), executor);
 
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let output = service
+        let (tx, rx) = output_channel();
+        service
             .begin_cleanup("printf '%s' \"${ZAZ_TEST_HOOK_ABSENT-unset}\"")
             .unwrap()
             .stream(tx)
             .await
             .unwrap();
 
-        assert_eq!(output.stdout, vec!["unset".to_string()]);
+        assert_eq!(drain(rx), ["out: unset"]);
     }
 
     #[test]
@@ -1921,7 +1981,7 @@ mod tests {
         } = probe;
 
         for run in [hook, cleanup, probe] {
-            assert_eq!(run.collect().await.unwrap().exit_code, Some(0));
+            assert_eq!(run.collect().await.unwrap().end.exit_code, Some(0));
         }
 
         assert_eq!(
@@ -1942,7 +2002,7 @@ mod tests {
         let hook = service.begin_hook("exit 0").unwrap();
         assert!(service.has_running_hook());
 
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = output_channel();
         let output = hook.stream(tx).await.unwrap();
 
         assert_eq!(output.exit_code, Some(0));
@@ -1958,7 +2018,7 @@ mod tests {
         let _group = KillGroup(hook.run.pgid().expect("a started hook has a group"));
         assert!(service.has_running_hook());
 
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = output_channel();
         drop(hook.stream(tx));
 
         assert!(!service.has_running_hook());
@@ -1976,7 +2036,7 @@ mod tests {
         let hook = service.begin_hook("sleep 30").unwrap();
         service.arm_stop_deadline();
 
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = output_channel();
         let driver = tokio::spawn(hook.stream(tx));
 
         let escalation = wait_for_escalation(&mut service)
@@ -2038,7 +2098,7 @@ mod tests {
         drop(hooked);
         drop(probed);
 
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = output_channel();
         let limit = Duration::from_secs(2);
         let hook_ended = tokio::time::timeout(limit, hook.stream(tx)).await.is_ok();
         let probe_ended = tokio::time::timeout(limit, probe.run()).await.is_ok();
@@ -2128,7 +2188,7 @@ mod tests {
         );
 
         let hook = service.begin_hook("sleep 30").unwrap();
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = output_channel();
         let driver = tokio::spawn(hook.stream(tx));
 
         let escalation = wait_for_escalation(&mut service)
@@ -2215,7 +2275,7 @@ mod tests {
     }
 
     /// Await a hook driver whose hook was killed, asserting that a signal ended it.
-    async fn assert_killed(driver: tokio::task::JoinHandle<Result<CommandOutput, ProcessError>>) {
+    async fn assert_killed(driver: tokio::task::JoinHandle<Result<CommandEnd, ProcessError>>) {
         let output = driver
             .await
             .expect("the hook driver panicked")
@@ -2237,7 +2297,7 @@ mod tests {
         let hook = service.begin_hook("sleep 30").unwrap();
         service.arm_stop_deadline();
 
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = output_channel();
         let driver = tokio::spawn(hook.stream(tx));
 
         assert!(service.force_kill());
@@ -2288,7 +2348,7 @@ mod tests {
         assert_eq!(escalation.action, Some(KillAction::RunKillCommand));
 
         let hook = service.begin_hook("sleep 30").unwrap();
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = output_channel();
         let driver = tokio::spawn(hook.stream(tx));
 
         assert!(service.force_kill());
@@ -2316,7 +2376,7 @@ mod tests {
         service.start(&stubborn_command(&ready)).unwrap();
         wait_until_trapping(&ready).await;
 
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = output_channel();
 
         let first = service.begin_hook("sleep 30").unwrap();
         service.arm_stop_deadline();
@@ -2355,7 +2415,7 @@ mod tests {
         service.arm_stop_deadline();
         assert!(service.has_stop_deadline());
 
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = output_channel();
         let driver = tokio::spawn(hook.stream(tx));
 
         let escalation = wait_for_hook_escalation(&mut service)

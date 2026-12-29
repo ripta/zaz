@@ -20,7 +20,10 @@ pub use capture::{
     capture, CancelHandle, CaptureError, CaptureSpec, Captured, KILL_GRACE, TERMINATE_GRACE,
 };
 pub use error::ProcessError;
-pub use executor::{describe_signal, CommandOutput, Executor, OutputLine, SpawnHook, StreamingRun};
+pub use executor::{
+    describe_signal, output_channel, CommandEnd, CommandOutput, Executor, OutputLine, SpawnHook,
+    StreamingRun,
+};
 pub use groups::{GroupGuard, GroupRegistry, Reservation, RunStop};
 pub use launcher::{DaemonLauncher, LaunchHandle};
 pub use pty::{ManagedChild, OutputPipes};
