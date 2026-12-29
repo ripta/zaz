@@ -431,6 +431,7 @@ impl Watcher {
 mod tests {
     use super::*;
     use crate::PatternSet;
+    use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
 
     fn watcher() -> Watcher {
@@ -482,6 +483,97 @@ mod tests {
             Path::new("/"),
         )
         .unwrap()
+    }
+
+    /// Makes the [`UNREADABLE`] directories of a path readable again, so that its temp dir can be
+    /// removed.
+    struct Unlock(PathBuf);
+
+    impl Drop for Unlock {
+        fn drop(&mut self) {
+            for name in UNREADABLE {
+                let open = std::fs::Permissions::from_mode(0o755);
+                let _ = std::fs::set_permissions(self.0.join(name), open);
+            }
+        }
+    }
+
+    const READABLE: [&str; 6] = ["a", "b", "c", "x", "y", "z"];
+
+    /// One is made before the readable directories and one after. A walk that lists a directory in
+    /// either order then meets one of them before a readable directory.
+    const UNREADABLE: [&str; 2] = ["locked-first", "locked-last"];
+
+    /// Fill `dir` with the [`READABLE`] and the [`UNREADABLE`] directories.
+    fn dirs_beside_unreadable_ones(dir: &Path) {
+        let [first, last] = UNREADABLE;
+        for name in [first].iter().chain(&READABLE).chain(&[last]) {
+            std::fs::create_dir_all(dir.join(name).join("deep")).unwrap();
+        }
+
+        for name in UNREADABLE {
+            let closed = std::fs::Permissions::from_mode(0o000);
+            std::fs::set_permissions(dir.join(name), closed).unwrap();
+        }
+    }
+
+    /// Save a file two levels down in each readable directory, and fail unless every save fires.
+    fn assert_every_readable_directory_fires(watcher: &mut Watcher, dir: &Path) {
+        let mut silent: HashSet<PathBuf> = READABLE
+            .iter()
+            .map(|name| dir.join(name).join("deep/file.txt"))
+            .collect();
+        for file in &silent {
+            std::fs::write(file, "x").unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !silent.is_empty() && Instant::now() < deadline {
+            for event in watcher.poll().into_iter().flatten() {
+                silent.remove(&event.path);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        assert!(silent.is_empty(), "saves that fired nothing: {silent:?}");
+    }
+
+    /// Catches one unreadable directory that fails the watch of the whole tree.
+    #[test]
+    fn an_unreadable_directory_does_not_stop_the_watch_of_the_others() {
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path().canonicalize().unwrap();
+        dirs_beside_unreadable_ones(&root);
+        let _unlock = Unlock(root.clone());
+
+        let patterns = PatternSet::new(&["**/*.txt".to_string()], &[], &root).unwrap();
+        let mut watcher = watcher();
+        watcher.watch(&root).unwrap();
+        drain(&mut watcher, &patterns);
+
+        assert_every_readable_directory_fires(&mut watcher, &root);
+    }
+
+    /// Catches a tree moved in later whose watch ends at an unreadable directory it holds.
+    #[test]
+    fn a_tree_moved_in_is_watched_around_its_unreadable_directories() {
+        let tree = tempfile::tempdir().unwrap();
+        let base = tree.path().canonicalize().unwrap();
+        let root = base.join("root");
+        std::fs::create_dir(&root).unwrap();
+        dirs_beside_unreadable_ones(&base.join("tree"));
+
+        let patterns = PatternSet::new(&["**/*.txt".to_string()], &[], &root).unwrap();
+        let mut watcher = watcher();
+        watcher.watch(&root).unwrap();
+        drain(&mut watcher, &patterns);
+
+        let moved = root.join("tree");
+        std::fs::rename(base.join("tree"), &moved).unwrap();
+        let _unlock = Unlock(moved.clone());
+        drain(&mut watcher, &patterns);
+
+        assert_every_readable_directory_fires(&mut watcher, &moved);
     }
 
     #[test]
