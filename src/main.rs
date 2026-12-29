@@ -1,5 +1,7 @@
 //! zaz - A modern file-watching task runner and process manager.
 
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
 use anyhow::{bail, Result};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -20,6 +22,10 @@ use zaz_daemon::{
 };
 use zaz_mcp::{probe_kind, DaemonKind, McpError};
 use zaz_process::{CancelHandle, DaemonLauncher, LaunchHandle, KILL_GRACE, TERMINATE_GRACE};
+
+// First, so that its macros are in scope for the modules below.
+#[macro_use]
+mod output;
 
 mod env_view;
 mod lifeline;
@@ -153,7 +159,8 @@ fn init_tracing(
 
             let console_layer = tracing_subscriber::fmt::layer()
                 .event_format(console_format())
-                .with_ansi(console_color);
+                .with_ansi(console_color)
+                .log_internal_errors(false);
 
             tracing_subscriber::registry()
                 .with(env_filter)
@@ -166,6 +173,7 @@ fn init_tracing(
         (false, None) => {
             tracing_subscriber::fmt()
                 .with_ansi(console_color)
+                .log_internal_errors(false)
                 .event_format(console_format())
                 .with_env_filter(env_filter)
                 .init();
@@ -205,7 +213,8 @@ fn init_tracing_stderr(
 
             let stderr_layer = tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
-                .with_target(false);
+                .with_target(false)
+                .log_internal_errors(false);
 
             tracing_subscriber::registry()
                 .with(env_filter)
@@ -219,6 +228,7 @@ fn init_tracing_stderr(
                 .with_env_filter(env_filter)
                 .with_writer(std::io::stderr)
                 .with_target(false)
+                .log_internal_errors(false)
                 .init();
             None
         }
@@ -450,7 +460,7 @@ fn prepare_log_files(paths: &[PathBuf]) -> Result<()> {
 
 #[tokio::main]
 async fn main() {
-    let exit_code = match try_main().await {
+    let mut exit_code = match try_main().await {
         Ok(()) => 0,
         Err(err) if err.downcast_ref::<StatusNotRunning>().is_some() => 3,
         Err(err) if is_already_running(&err) => {
@@ -459,7 +469,7 @@ async fn main() {
         }
         Err(err) => match err.downcast_ref::<Interrupted>() {
             Some(Interrupted(signal)) => {
-                eprintln!("{err}");
+                errln!("{err}");
                 signal.exit_code()
             }
             None => {
@@ -468,6 +478,11 @@ async fn main() {
             }
         },
     };
+
+    if let Some(failure) = output::failure() {
+        report_error(&anyhow::anyhow!(failure));
+        exit_code = output::exit_code_after_failure(exit_code);
+    }
 
     if exit_code != 0 {
         std::process::exit(exit_code);
@@ -568,17 +583,17 @@ fn report_error(err: &anyhow::Error) {
 
     let colored = color_for(std::io::stderr());
     if colored {
-        eprintln!("{}: {}", "Error".red().bold(), err);
+        errln!("{}: {}", "Error".red().bold(), err);
     } else {
-        eprintln!("Error: {err}");
+        errln!("Error: {err}");
     }
 
     for (label, value) in error_annotations(err) {
-        eprintln!("{}", labeled_line(label, &value, colored));
+        errln!("{}", labeled_line(label, &value, colored));
     }
 
     if let Some(hint) = error_hint(err) {
-        eprintln!("{}", labeled_line("hint", &hint, colored));
+        errln!("{}", labeled_line("hint", &hint, colored));
     }
 }
 
@@ -1148,14 +1163,14 @@ enum NoDaemonHint {
 /// use for a suggestion to start one.
 fn print_no_daemon(no_daemon: &NoDaemon, hint: NoDaemonHint) {
     let colored = color_for(std::io::stdout());
-    println!("{no_daemon}");
+    outln!("{no_daemon}");
 
     for (label, value) in no_daemon.annotations() {
-        println!("{}", labeled_line(label, &value, colored));
+        outln!("{}", labeled_line(label, &value, colored));
     }
 
     if matches!(hint, NoDaemonHint::Show) {
-        println!("{}", labeled_line("hint", &no_daemon.hint(), colored));
+        outln!("{}", labeled_line("hint", &no_daemon.hint(), colored));
     }
 }
 
@@ -1179,7 +1194,7 @@ async fn connect_or_no_daemon(target: &DaemonTarget, given: &GivenFlags) -> Resu
 fn handle_daemon_response(response: ApiResponse, verb: &str, default_ok: &str) -> Result<()> {
     match response {
         ApiResponse::Ok { message, .. } => {
-            println!("{}", message.unwrap_or_else(|| default_ok.to_string()));
+            outln!("{}", message.unwrap_or_else(|| default_ok.to_string()));
             Ok(())
         }
         ApiResponse::Error { message } => {
@@ -1675,7 +1690,7 @@ async fn start_daemon_command(
 
     match outcome {
         StartupOutcome::Ready(_) => {
-            println!("daemon started (pid {})", handle.id());
+            outln!("daemon started (pid {})", handle.id());
             Ok(())
         }
         StartupOutcome::LoadFailed(error) => {
@@ -1716,7 +1731,7 @@ async fn report_existing_daemon(
 ) -> Result<()> {
     match wait_on_existing(socket_path, state, wait).await? {
         Existing::Settled(_) => {
-            println!("daemon already running (socket {})", socket_path.display());
+            outln!("daemon already running (socket {})", socket_path.display());
             Ok(())
         }
         Existing::LoadFailed(error) => {
@@ -1745,9 +1760,9 @@ fn report_member_errors(state: &DaemonState) -> Result<()> {
     }
 
     for member in &state.member_errors {
-        eprintln!("member {}: [{}]", member.member, member.error.code);
+        errln!("member {}: [{}]", member.member, member.error.code);
         for line in member.error.message.lines() {
-            eprintln!("  {line}");
+            errln!("  {line}");
         }
     }
 
@@ -1813,7 +1828,7 @@ async fn report_existing_supervisor(
 ) -> Result<()> {
     match wait_on_existing(socket_path, state, wait).await? {
         Existing::Settled(state) => {
-            println!(
+            outln!(
                 "workspace supervisor already running (socket {})",
                 socket_path.display()
             );
@@ -1879,7 +1894,7 @@ async fn start_supervisor_command(
 
     match outcome {
         StartupOutcome::Ready(state) => {
-            println!("workspace supervisor started (pid {})", handle.id());
+            outln!("workspace supervisor started (pid {})", handle.id());
             report_member_errors(&state)
         }
         StartupOutcome::LoadFailed(error) => {
@@ -1925,7 +1940,7 @@ async fn connect_for_query(
         Err(_) => {
             // The "no daemon" path lands on stdout per ZAZ-005 query-command semantics, and the
             // process exits 3 via `StatusNotRunning`.
-            print!("{preamble}");
+            out!("{preamble}");
             print_no_daemon(&NoDaemon::new(target, given), NoDaemonHint::Show);
             Err(StatusNotRunning.into())
         }
@@ -1941,7 +1956,7 @@ async fn show_status(target: &DaemonTarget, given: &GivenFlags, timestamps: bool
         ApiResponse::Status { state } => {
             // Stamped after the reply so a slow daemon does not age its own answer.
             let now = EpochMillis::now();
-            print!(
+            out!(
                 "{client_version}{}",
                 status_view::render_status(&state, now, &chrono::Local, timestamps)
             );
@@ -1988,7 +2003,7 @@ async fn show_env(
 
     match client.request(&ApiRequest::GetEnv { project }).await? {
         ApiResponse::Env { report } => {
-            print!("{}", env_view::render(&report, group.as_deref())?);
+            out!("{}", env_view::render(&report, group.as_deref())?);
             Ok(())
         }
         ApiResponse::Error { message }
@@ -2136,7 +2151,7 @@ async fn stop_running(
             }
             handle_daemon_response(response, "stop", "Shutdown initiated")?;
         }
-        None => println!("shutting down"),
+        None => outln!("shutting down"),
     }
 
     // The daemon holds its socket's lock until it exits, so a start right after a stop has to
@@ -2313,14 +2328,14 @@ impl ConfigCheck {
         match &self.loaded {
             Ok(LoadedCheck { env_files, not_run }) => {
                 if valid {
-                    println!(
+                    outln!(
                         "{}: {}",
                         config_path.display(),
                         "OK".green().bold().whenever(out)
                     );
                 } else {
                     for error in &env_files.errors {
-                        eprintln!(
+                        errln!(
                             "{}: {}: {}",
                             config_path.display().bold().whenever(err),
                             "error".red().bold().whenever(err),
@@ -2328,18 +2343,18 @@ impl ConfigCheck {
                         );
 
                         if let Some(hint) = error.hint() {
-                            eprintln!(
+                            errln!(
                                 "               {}: {}",
                                 "hint".cyan().bold().whenever(err),
                                 hint
                             );
                         }
-                        eprintln!();
+                        errln!();
                     }
 
                     let count = env_files.errors.len();
                     let plural = if count == 1 { "error" } else { "errors" };
-                    eprintln!(
+                    errln!(
                         "{} {} {} in {}",
                         "Found".red().bold().whenever(err),
                         count.red().bold().whenever(err),
@@ -2354,7 +2369,7 @@ impl ConfigCheck {
                         .iter()
                         .map(|e| format!("{} {}", e.field, e.path.display()))
                         .collect();
-                    eprintln!("note: not evaluated, file missing: {}", missing.join(", "));
+                    errln!("note: not evaluated, file missing: {}", missing.join(", "));
                 }
 
                 if !env_files.not_read.is_empty() {
@@ -2363,7 +2378,7 @@ impl ConfigCheck {
                         .iter()
                         .map(|n| format!("{} {} ({})", n.field, n.path.display(), n.reason))
                         .collect();
-                    eprintln!("note: not evaluated, not read: {}", not_read.join(", "));
+                    errln!("note: not evaluated, not read: {}", not_read.join(", "));
                 }
 
                 if !not_run.is_empty() {
@@ -2371,7 +2386,7 @@ impl ConfigCheck {
                         .iter()
                         .map(|source| format!("{} `{}`", source.field, source.command))
                         .collect();
-                    eprintln!("note: not evaluated, not run: {}", not_run.join(", "));
+                    errln!("note: not evaluated, not run: {}", not_run.join(", "));
                 }
             }
 
@@ -2382,29 +2397,29 @@ impl ConfigCheck {
                 for error in validation_errors.iter() {
                     // Format: "path:line:column: error: message" or "path: error: message"
                     if let Some(span) = &error.span {
-                        eprint!(
+                        err!(
                             "{}:{}:{}: ",
                             config_path.display().bold().whenever(err),
                             span.line.cyan().whenever(err),
                             span.column.cyan().whenever(err)
                         );
                     } else {
-                        eprint!("{}: ", config_path.display().bold().whenever(err));
+                        err!("{}: ", config_path.display().bold().whenever(err));
                     }
-                    eprintln!("{}: {}", "error".red().bold().whenever(err), error.kind);
+                    errln!("{}: {}", "error".red().bold().whenever(err), error.kind);
 
                     if let Some(hint) = &error.hint {
-                        eprintln!(
+                        errln!(
                             "               {}: {}",
                             "hint".cyan().bold().whenever(err),
                             hint
                         );
                     }
-                    eprintln!();
+                    errln!();
                 }
 
                 let plural = if error_count == 1 { "error" } else { "errors" };
-                eprintln!(
+                errln!(
                     "{} {} {} in {}",
                     "Found".red().bold().whenever(err),
                     error_count.red().bold().whenever(err),
@@ -2415,13 +2430,13 @@ impl ConfigCheck {
 
             Err(e) => {
                 // Non-validation errors (parse errors, IO errors, etc.)
-                eprintln!(
+                errln!(
                     "{}: {}: {}",
                     config_path.display().bold().whenever(err),
                     "error".red().bold().whenever(err),
                     e
                 );
-                eprintln!(
+                errln!(
                     "\n{} in {}",
                     "Found 1 error".red().bold().whenever(err),
                     config_path.display().bold().whenever(err)
@@ -2563,7 +2578,7 @@ impl ConfigCheck {
             },
         };
 
-        println!("{}", serde_json::to_string(&result)?);
+        outln!("{}", serde_json::to_string(&result)?);
         Ok(())
     }
 }
@@ -2620,9 +2635,9 @@ fn check_env_files(config: &zaz_config::Config, config_path: &Path) -> EnvFileCh
 }
 
 fn show_ignores() -> Result<()> {
-    println!("Default ignore patterns:");
+    outln!("Default ignore patterns:");
     for pattern in zaz_watch::default_ignores() {
-        println!("  {}", pattern);
+        outln!("  {}", pattern);
     }
 
     Ok(())
@@ -2633,7 +2648,10 @@ fn generate_completions(shell: clap_complete::Shell) -> Result<()> {
 
     let mut cmd = Cli::command();
     let bin_name = cmd.get_name().to_string();
-    clap_complete::generate(shell, &mut cmd, bin_name, &mut std::io::stdout());
+    // `generate` panics on a failed write, so it gets a buffer.
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut cmd, bin_name, &mut script);
+    output::stdout(&script);
     Ok(())
 }
 
@@ -2654,9 +2672,11 @@ fn generate_man(command: Option<&str>) -> Result<()> {
         }
     };
 
+    let mut page = Vec::new();
     clap_mangen::Man::new(cmd)
         .title(title.to_uppercase())
-        .render(&mut std::io::stdout())?;
+        .render(&mut page)?;
+    output::stdout(&page);
     Ok(())
 }
 

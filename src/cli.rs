@@ -241,6 +241,9 @@ fn configs_before_subcommand(args: &[OsString]) -> Result<Vec<PathBuf>, clap::Er
 //   success and 1 on failure. `run-daemon` also exits 4 when another daemon
 //   serves its socket, and `run-tasks` exits 128 plus the signal that stopped it.
 //
+// A command whose reader closes stdout or stderr drops the rest of that stream, finishes its work,
+// and exits with its own status.
+//
 // New CLI commands must declare which category they belong to before
 // implementation so their exit behavior stays predictable in scripts.
 #[derive(Subcommand)]

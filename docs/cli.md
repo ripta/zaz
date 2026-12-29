@@ -35,6 +35,9 @@ Every subcommand falls into one of four exit-policy categories:
   serves its socket, and [`zaz run-tasks`](#zaz-run-tasks) exits `129`, `130`, or
   `143` when a signal stops it.
 
+A command whose reader closes stdout or stderr, as `zaz status | true` does,
+drops the rest of that stream, finishes its work, and exits with its own status.
+
 ## Generated surfaces
 
 The single source of truth for every operator-facing CLI artifact is the `clap`
