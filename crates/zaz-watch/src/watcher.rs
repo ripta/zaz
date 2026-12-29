@@ -1,5 +1,6 @@
 //! File system watcher implementation.
 
+use crate::detached::DetachedDrop;
 use crate::paths::{normalize, normalize_cached};
 use crate::rule::{Root, Rule};
 use crate::{EventBatch, PatternSet, WalkPlan, WatchError};
@@ -113,7 +114,7 @@ pub struct SourceIssue {
 
 /// File system watcher that monitors for changes.
 pub struct Watcher {
-    watcher: RecommendedWatcher,
+    watcher: DetachedDrop<RecommendedWatcher>,
     receiver: mpsc::Receiver<(Instant, Result<notify::Event, notify::Error>)>,
     sender: broadcast::Sender<Vec<FileEvent>>,
     config: WatcherConfig,
@@ -172,7 +173,7 @@ impl Watcher {
         let (broadcast_tx, _) = broadcast::channel(16);
 
         Ok(Self {
-            watcher,
+            watcher: DetachedDrop::new(watcher),
             receiver: rx,
             sender: broadcast_tx,
             config,

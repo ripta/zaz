@@ -3,6 +3,7 @@
 //! Provides filesystem monitoring with glob pattern matching and debouncing.
 
 mod batch;
+mod detached;
 mod error;
 mod glob;
 mod paths;
