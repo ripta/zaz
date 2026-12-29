@@ -284,6 +284,13 @@ pub enum ApiRequest {
     Shutdown,
 }
 
+/// The error a workspace supervisor answers a request with when only a single daemon takes it.
+///
+/// The text is part of the wire contract. A client tells a supervisor from a single daemon by the
+/// supervisor's answer to [`ApiRequest::Identify`], and every release has answered with exactly
+/// this.
+pub const NOT_IN_WORKSPACE_MODE: &str = "not supported in workspace mode yet";
+
 /// Whether `message` is an older daemon's answer to a request type it does not know.
 ///
 /// The server answers a request it cannot parse with `invalid request: ` and the serde error. For

@@ -21,12 +21,14 @@ running.
 
 The subcommands fall into three exit-policy categories:
 
-- **Query** — `status`, `env`. Report state; `0` means running, `3` means not
+- **Query** — `status`, `show-env`. Report state; `0` means running, `3` means not
   running, `1` means an operational error.
-- **Strict-mutating** — `restart`, `reload`. Require a running daemon; `1`
-  on absence or API failure.
-- **Idempotent-mutating** — `start`, `stop`. Ensure a postcondition; `0`
-  even when the daemon is already in the desired state.
+- **Strict-mutating** — `restart-group`, `restart-process`, `reload`. Require
+  a running daemon; `1` on absence or API failure.
+- **Idempotent-mutating** — `start`, `stop`, `restart`. Ensure a
+  postcondition; `0` once it holds, whether or not a daemon ran before. A daemon
+  that runs can still fail [`zaz start`](#zaz-start) or
+  [`zaz restart`](#zaz-restart).
 
 The categories are spelled out in `src/cli.rs` above the `Commands` enum.
 
@@ -90,14 +92,15 @@ so operators always know where the recovery suggestion lives.
   plain text and substring matchers stay stable. `zaz check`'s validation
   printer follows the same idea, message first and `hint:` on its own line
   beneath, but at its own indent rather than in this column.
-- **Daemon-API verbs share wording.** All five verbs that talk to a
-  running daemon (`status`, `env`, `restart`, `stop`, `reload`) render the
-  daemon's reply through `handle_daemon_response` in `src/main.rs`. An API
+- **Daemon-API verbs share wording.** The verbs that talk to a running
+  daemon (`status`, `show-env`, `restart-group`, `restart-process`, `stop`,
+  `reload`) render the daemon's reply through `handle_daemon_response` in
+  `src/main.rs`. `restart` renders it too, through the stop it runs. An API
   error reads `<verb> failed: <message>`, and any other response shape
   reads `<verb> returned unexpected response`. The inner `Error:` prefix
   that earlier versions of zaz emitted is gone; the top-level
   `report_error` printer is the only source of that prefix. An absent
-  daemon splits two ways: `restart` and `reload` raise it through
+  daemon splits two ways: the strict-mutating verbs raise it through
   `connect_or_no_daemon`, while `status` and `stop` call `print_no_daemon`
   themselves so the same block reaches stdout. A refused
   [`/tmp` fallback](#the-tmp-fallback) is not an absent daemon, and neither is
@@ -135,7 +138,7 @@ Where the block lands follows the exit-policy categories:
   above the block. `stop` also drops the `hint:` line: an
   operator who asked to stop a daemon has no use for a suggestion to start
   one.
-- `restart` and `reload` raise it, so it reaches stderr under the `Error:`
+- The strict-mutating verbs raise it, so it reaches stderr under the `Error:`
   prefix with the hint intact.
 
 `DaemonError::SocketResolution` keeps the `--socket <PATH>` mention that the
@@ -154,10 +157,13 @@ the two helpers above so the wording stays in lockstep.
 
 ## Global flags
 
-The flags below apply to every subcommand:
+The flags below apply to every subcommand. They work before or after it, so
+`zaz --socket X stop` and `zaz stop --socket X` are the same:
 
 - `-c`, `--config <CONFIG>` — path to the project config file. Overrides
   upward discovery (see [Socket and config resolution](#socket-and-config-resolution)).
+  Put every `--config` on the same side of the subcommand. `zaz -c a start -c b`
+  is a usage error. The `FILE` argument of `zaz check` wins over `--config`.
 - `-s`, `--socket <SOCKET>` — explicit daemon socket path. Takes precedence
   over the socket derived from `--config`.
 - `-d`, `--debug` — verbose logging. In TUI mode this also enables
@@ -167,7 +173,7 @@ The flags below apply to every subcommand:
 
 The TUI-only flags `--full`, `--multi-pane`, `--no-autostart`, and
 `--stop-on-exit` apply to the default `zaz` invocation and are documented
-under [zaz (default, TUI mode)](#zaz-default-tui-mode).
+under [zaz (default, TUI mode)](#zaz-default-tui-mode). A subcommand ignores them.
 
 ## Socket and config resolution
 
@@ -191,8 +197,8 @@ addresses a daemon:
    an actionable message rather than falling back to a global default.
 
 The upward walk is what lets a command run from anywhere inside a project and
-still reach that project. `zaz`, `zaz task`, `zaz daemon`, `zaz start`,
-`zaz check`, `zaz mcp`, and the five daemon-API verbs all share it. A recovery
+still reach that project. `zaz`, `zaz run-tasks`, `zaz run-daemon`, `zaz start`,
+`zaz restart`, `zaz check`, `zaz mcp`, and the daemon-API verbs all share it. A recovery
 hint printed from a subdirectory therefore names a command that works from that
 same subdirectory.
 
@@ -244,12 +250,26 @@ is alive, so the command counts it as no answer yet and keeps waiting within its
 usual limit. If that limit ends while the server is still busy, the error says
 so. The check that runs before a daemon starts still refuses a busy server.
 
-No refusal reads as `no daemon running`. `zaz start` and `zaz daemon` leave a
+No refusal reads as `no daemon running`. `zaz start` and `zaz run-daemon` leave a
 refused socket in place and exit `1`. `zaz stop` exits `1` too.
 
-One case exits `4` in place of `1`. A `zaz daemon` or `zaz supervisor` that finds
+One case exits `4` in place of `1`. A `zaz run-daemon` or `zaz supervisor` that finds
 the socket's lock held, and its server busy, reports it as
 [already running](#exit-codes).
+
+### Workspace projects
+
+`zaz show-env`, `zaz restart-group`, and `zaz restart-process` act on one project
+of a [workspace](mcp.md#workspace-supervisor). Name it in either of two ways:
+
+- `<project>/<group>`, such as `api/web`. The name splits at the first `/`.
+- `--project <project>` beside the group, such as `--project api web`. The group
+  is then taken as written, so `--project api web/ui` names the group `web/ui`.
+  `api/web/ui` names the same group.
+
+A daemon outside a workspace serves one project. There `web/ui` is a group of
+that name, and `--project` is an error. The command asks the daemon which kind it
+is before it sends anything else, so a refused `--project` restarts nothing.
 
 ## Exit codes
 
@@ -258,8 +278,11 @@ zaz follows the LSB / `systemctl` convention:
 - `0` — success or idempotent no-op.
 - `1` — operational error (failed to start, API call failed, validation
   failed, I/O error, etc.).
+- `2` — usage error: an unknown command or flag, a wrong set of arguments, or an
+  empty `--project`. Nothing was done. A second `--config` on a command that
+  takes one config exits `1`, not `2`.
 - `3` — "not running" (queried daemon is absent).
-- `4` — "already running": `zaz daemon` found another daemon serving its
+- `4` — "already running": `zaz run-daemon` found another daemon serving its
   socket. A launcher reads this as a concurrent start, not a crash, and
   attaches to the daemon that won.
 
@@ -268,15 +291,17 @@ Mapping to subcommands:
 | Subcommand | `0` | `1` | `3` |
 |------------|-----|-----|-----|
 | `status` | running | operational error | not running |
-| `env` | report printed | operational error | not running |
-| `restart` | restart succeeded | no daemon, or API error | — |
+| `show-env` | report printed | operational error | not running |
+| `restart` | a new daemon is running | config check, stop, or start failed, or a workspace member failed | — |
+| `restart-group` | restart succeeded | no daemon, unknown group or project, `--project` outside a workspace, or API error | — |
+| `restart-process` | restart succeeded | no daemon, unknown project, group, or process, `--project` outside a workspace, or API error | — |
 | `reload` | reload succeeded | no daemon, or API error | — |
-| `start` | running (already or just started) | start failed | — |
+| `start` | running with its config loaded (already or just started) | start or config load failed, the daemon stopped answering while loading, or a workspace member failed | — |
 | `stop` | stopped (already or just stopped) | stop failed | — |
-| `task` | all tasks finished cleanly | any task failed | — |
+| `run-tasks` | all tasks finished cleanly | any task failed | — |
 | `check` | config is valid | config invalid or unreadable | — |
 
-`zaz daemon` exits `4` when another daemon already serves its socket.
+`zaz run-daemon` exits `4` when another daemon already serves its socket.
 
 ## Log files and rotation
 
@@ -505,14 +530,14 @@ A reply also carries:
 
 ## Run records
 
-Every daemon and `zaz task` keeps a record of each run, unless recording is
+Every daemon and `zaz run-tasks` keeps a record of each run, unless recording is
 off. The records survive a daemon restart. Read them with the
 [`zaz_records` MCP tool](mcp.md#run-records). No subcommand prints them. See
 [user-configuration.md#records](user-configuration.md#records) for what is
 recorded, where it is stored, for how long, and how to turn it off.
 
 The daemon socket's `get_records` request returns the same records and figures.
-Its times are milliseconds since the Unix epoch. A record that `zaz task` wrote
+Its times are milliseconds since the Unix epoch. A record that `zaz run-tasks` wrote
 has a `writer` of `task`, where the MCP tool says `zaz_task`.
 
 ## Subcommands
@@ -566,7 +591,7 @@ zaz --stop-on-exit     # stop the daemon when the TUI exits
 
 <!-- END: zaz -->
 
-### zaz task
+### zaz run-tasks
 
 Runs every group's tasks once and exits, except tasks with
 `on_change_only = true`. Tasks are run-to-completion units (as opposed to
@@ -585,7 +610,7 @@ Exits `0` only if every task in every group exits cleanly within its limit;
 `1` if any task fails.
 
 A run that passes its [`run_timeout`](configuration.md#time-limits) is stopped,
-and its task fails. That holds even if the command then exits `0`. `zaz task`
+and its task fails. That holds even if the command then exits `0`. `zaz run-tasks`
 takes no limit flag, and uses the limits in the config. The console prints the
 reason, after the task's silenced lines when it has any:
 
@@ -594,7 +619,7 @@ reason, after the task's silenced lines when it has any:
 ```
 
 A run on `"auto"` that passes 30 minutes prints one warning to the console.
-`zaz task` serves no socket for a `zaz reload` to reach, so the warning ends
+`zaz run-tasks` serves no socket for a `zaz reload` to reach, so the warning ends
 differently: `To bound later runs, set run_timeout to a duration. Press Ctrl-C
 to stop this run.`
 
@@ -616,15 +641,15 @@ or 129. A task stopped this way prints none of its silenced lines. A task
 that had not started yet, such as a dependent released while the others
 stop, does not start.
 
-`zaz task` runs are recorded as a daemon's runs are. See
+`zaz run-tasks` runs are recorded as a daemon's runs are. See
 [Run records](#run-records). A failure to record never changes the exit code.
 
-<!-- BEGIN: zaz task -->
+<!-- BEGIN: zaz run-tasks -->
 This subcommand takes no arguments or flags.
 
-<!-- END: zaz task -->
+<!-- END: zaz run-tasks -->
 
-### zaz daemon
+### zaz run-daemon
 
 Runs the daemon in the foreground. Exits when the user interrupts it
 (Ctrl+C) or the daemon is asked to stop over its socket. This mode never
@@ -658,25 +683,41 @@ output; per-process logs are still recorded for the TUI and the API to read
 back. Lines hidden by [`silence`](configuration.md#silence) stay out of the
 console.
 
-<!-- BEGIN: zaz daemon -->
+<!-- BEGIN: zaz run-daemon -->
 **Flags**
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-q`, `--quiet` | `false` | Suppress process output logging |
 
-<!-- END: zaz daemon -->
+<!-- END: zaz run-daemon -->
 
 ### zaz start
 
 Idempotent-mutating: ensures a daemon is running for the resolved config and
-exits. If a daemon is already running on the resolved socket, exits `0`
-without doing anything. The newly started daemon writes
-`daemon-output.log`; see [Log files and rotation](#log-files-and-rotation).
+exits. The newly started daemon writes `daemon-output.log`; see
+[Log files and rotation](#log-files-and-rotation). To run the daemon in the
+foreground, use [`zaz run-daemon`](#zaz-run-daemon).
+
+A daemon that `start` launches and that fails to load its config is shut down,
+and `start` exits `1`.
+
+A daemon already answering on the resolved socket is never shut down, and no
+second one starts. What `start` does depends on that daemon:
+
+- With its config loaded, `start` exits `0`.
+- While it is still loading its config, `start` waits for it, however long the
+  load takes.
+- With a load error, `start` prints the error and exits `1`. Fix the config and
+  run `zaz reload`, or run `zaz stop`.
+- When it stops answering for 10 s while loading, `start` exits `1`.
 
 With two or more `--config` flags, `zaz start` launches a workspace supervisor
-instead, with one daemon per config. No other public subcommand accepts more
-than one `--config`. See [Workspace supervisor](mcp.md#workspace-supervisor).
+instead, with one daemon per config. When a member fails to start, `start` exits
+`1`, whether it launched the supervisor or found it running. The supervisor and
+the healthy members stay running. Of the other public subcommands, only
+[`zaz restart`](#zaz-restart) accepts more than one `--config`. See
+[Workspace supervisor](mcp.md#workspace-supervisor).
 
 <!-- BEGIN: zaz start -->
 This subcommand takes no arguments or flags.
@@ -689,6 +730,11 @@ Idempotent-mutating: ensures no daemon is running for the resolved socket.
 Exits `0` whether the daemon was running and was stopped, or was already
 absent. Operational errors (socket I/O failure, API error during shutdown)
 still exit `1`.
+
+The daemon stops every service and task it started. A workspace supervisor does
+the same for the member daemons it spawned. A member daemon that was already
+running when the supervisor adopted it keeps running, with its services and
+tasks.
 
 `stop` returns once the daemon has stopped its services and released its
 socket, so a `zaz start` right after it finds the socket free. The wait is bounded by the stop budget the daemon
@@ -813,7 +859,7 @@ The log of each service says when a restart is held, and why the hold ended. See
 
 <!-- END: zaz status -->
 
-### zaz env
+### zaz show-env
 
 Query: shows the environment variable names the running config loaded, and which source each came
 from. The view is labeled as the running config. It shows key names and never a value. When a
@@ -834,19 +880,20 @@ The keys come from the running config, not from the files on disk. An edit that 
 loaded is not shown. When the last refresh of a watched source failed, the view shows the failure
 above the environment the daemon is still running on. Name a group to show only that group.
 
-Against a workspace supervisor, pass `--project` to select one member. A query is always scoped to
-one member.
+Against a workspace supervisor, name one member, as `--project <project>` or as
+`<project>/<group>`. See [Workspace projects](#workspace-projects). A query is always scoped to one
+member.
 
 A daemon started by an older zaz does not know this query. The command exits `1` and says the
-daemon is too old. Restart it with `zaz stop` and `zaz start`.
+daemon is too old. Replace it with [`zaz restart`](#zaz-restart).
 
 | Exit | Meaning |
 |------|---------|
 | `0` | report printed |
-| `1` | operational error (e.g. unknown group, workspace without `--project`, daemon too old) |
+| `1` | operational error (e.g. unknown group or project, workspace with no project named, `--project` outside a workspace, daemon too old) |
 | `3` | daemon not running |
 
-<!-- BEGIN: zaz env -->
+<!-- BEGIN: zaz show-env -->
 **Positional arguments**
 
 | Argument | Required | Description |
@@ -857,16 +904,74 @@ daemon is too old. Restart it with `zaz stop` and `zaz start`.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--project` `<PROJECT>` | — | Workspace project to show (required against a workspace supervisor) |
+| `--project` `<PROJECT>` | — | Workspace project to show. A workspace supervisor needs one, given here or as `project/group` |
 
-<!-- END: zaz env -->
+<!-- END: zaz show-env -->
 
 ### zaz restart
 
-Strict-mutating: tells a running daemon to restart a single group, or every
-group when no name is given. The daemon executes the same startup hook
-chain it ran at boot, so `restart` is the supported way to
-re-run prep tasks without bouncing the daemon itself.
+Idempotent-mutating: stops the running daemon and starts a new one. It does what
+[`zaz stop`](#zaz-stop) followed by [`zaz start`](#zaz-start) does, with the
+same flags, and finds the config and the socket as they do. When no daemon runs,
+it starts one. Use it to replace a daemon, such as one left running by an older
+zaz. To restart groups and leave the daemon running, use
+[`zaz restart-group`](#zaz-restart-group).
+
+`restart` takes no group. `zaz restart web` exits `2`, restarts nothing, and
+names `zaz restart-group web`.
+
+Before it stops anything, `restart` runs the check of
+[`zaz check`](#zaz-check) on every `--config`. A config that fails prints the
+same errors and leaves the old daemon running. A config can pass the check and
+still fail to load, for example when an `env_file` is missing. The old daemon is
+gone by then.
+
+`restart` differs from typing the two commands in these ways:
+
+- It checks every config before it stops anything.
+- A stopped daemon that holds no lock has 5 s to give up its socket. When the
+  socket is still served then, `restart` starts nothing and exits `1`.
+- With two or more `--config` flags, it stops the workspace supervisor.
+  `zaz stop` takes one `--config` at most.
+
+The new daemon, and each service it runs, takes the environment of the shell
+that ran `zaz restart`, as it does after `zaz start`. That shell can be an
+agent's or an SSH session's.
+
+The stop loses the logs the old daemon held in memory and its status times, and
+disconnects its clients.
+
+A daemon that takes no lock, such as one from v2026.7.1, cannot say when it has
+exited. `restart` warns that it may still be stopping its services, and waits up
+to 5 s for it to give up its socket. It then starts the new one. A socket still
+served after 5 s is a failed stop.
+
+With two or more `--config` flags, `restart` replaces the
+[workspace supervisor](mcp.md#workspace-supervisor) at the socket `zaz start`
+would use. A member daemon that the old supervisor adopted keeps running, as it
+does after [`zaz stop`](#zaz-stop). The new supervisor adopts it again, so
+`restart` does not replace that daemon.
+
+Exits `1` when a config fails the check, when the stop fails, or when the new
+daemon does not start. A failed stop starts no new daemon. When a failed start
+leaves nothing running, the error says that no daemon is running.
+
+A workspace member that fails to start also makes `restart` exit `1`, as it does
+[`zaz start`](#zaz-start). The new supervisor and the healthy members stay
+running.
+
+<!-- BEGIN: zaz restart -->
+This subcommand takes no arguments or flags.
+
+<!-- END: zaz restart -->
+
+### zaz restart-group
+
+Strict-mutating: tells a running daemon to restart one group, or every group
+with `--all`. Exactly one of the two is required, and anything else is a usage
+error that exits `2`. The daemon executes the same startup hook chain it ran at
+boot, so `restart-group` is the supported way to re-run prep tasks without
+bouncing the daemon itself.
 
 Restarting one group also restarts the groups behind it through `depends_on`.
 Each restarts once, after every dependency of its own that is restarting is
@@ -875,34 +980,89 @@ Each restarts once, after every dependency of its own that is restarting is
 
 A restart by name skips
 [`restart_hold`](configuration.md#which-restarts-skip-the-hold) for the group
-it names, and `zaz restart` with no group names every group. The restart of a
-group behind a named group can still be held.
+it names, and `--all` names every group. The restart of a group behind a named
+group can still be held.
 
-A running task in the named group, or in any group when none is named, is stopped and rerun. It gets
-SIGTERM, and SIGKILL two seconds later if anything remains. That includes a running `on_change_only`
-task, while an idle one still does not run. The task's log reads `stopped for a restart`. A file
-change, by contrast, queues a rerun behind the run. See
+A running task in the named group, or in any group with `--all`, is stopped and
+rerun. It gets SIGTERM, and SIGKILL two seconds later if anything remains. That
+includes a running `on_change_only` task, while an idle one still does not run.
+The task's log reads `stopped for a restart`. A file change, by contrast, queues
+a rerun behind the run. See
 [Restarting a running task](configuration.md#restarting-a-running-task).
 
-Exits `1` when no daemon is running on the resolved socket, when the named
-group does not exist, or when the daemon API returns an error.
+Against a workspace supervisor, name the group as `<project>/<group>` or with
+`--project`. See [Workspace projects](#workspace-projects). `--all` restarts
+every group of every project, so it takes no `--project`.
 
-<!-- BEGIN: zaz restart -->
+Exits `1` when no daemon is running on the resolved socket, when the named
+group or project does not exist, when `--project` is given outside a workspace,
+or when the daemon API returns an error.
+
+<!-- BEGIN: zaz restart-group -->
+Alias: `rg`
+
 **Positional arguments**
 
 | Argument | Required | Description |
 |----------|----------|-------------|
-| `GROUP` | no | Group name to restart (omit for all) |
+| `GROUP` | no | Group to restart |
 
-<!-- END: zaz restart -->
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--all` | `false` | Restart every group |
+| `--project` `<PROJECT>` | — | Workspace project the group is in. Without it, a workspace supervisor takes the group as `project/group` |
+
+<!-- END: zaz restart-group -->
+
+### zaz restart-process
+
+Strict-mutating: tells a running daemon to restart one task or service of a
+group. A restarted task reruns, and a run of it that is still going is stopped
+first. The services of its group restart once the rerun passes. A restarted
+service restarts without the others of its group, and skips its
+[`restart_hold`](configuration.md#which-restarts-skip-the-hold). Either one also
+restarts the groups behind its group through
+[`depends_on`](configuration.md#dependency-order).
+
+Against a workspace supervisor, name the group as `<project>/<group>` or with
+`--project`. See [Workspace projects](#workspace-projects).
+
+Exits `1` when no daemon is running on the resolved socket, when the project,
+group, or process does not exist, when `--project` is given outside a
+workspace, or when the daemon API returns an error.
+
+<!-- BEGIN: zaz restart-process -->
+Alias: `rp`
+
+**Positional arguments**
+
+| Argument | Required | Description |
+|----------|----------|-------------|
+| `GROUP` | yes | Group the process is in |
+| `PROCESS` | yes | Task or service to restart |
+
+**Flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--project` `<PROJECT>` | — | Workspace project the group is in. Without it, a workspace supervisor takes the group as `project/group` |
+
+<!-- END: zaz restart-process -->
 
 ### zaz reload
 
 Strict-mutating: tells a running daemon to reread its config file, validate
-it, and apply diffs. Reload preserves the daemon process and its socket;
-running daemons stay up if their definitions did not change. Reload runs
-the startup tasks of each group it adds or rebuilds. Use `zaz restart` to
-rerun those of the other groups.
+it, and apply diffs. Reload preserves the daemon process and its socket.
+
+A group keeps running when its definition, its environment, and the variables it
+names are unchanged. A changed group is rebuilt, so all of its services restart.
+A removed group's services stop. A change to any `[settings]` key rebuilds every
+group. A reload does not stop a task that is already running, even in a changed
+or removed group, unless a lowered `run_timeout` applies to it. Reload runs the
+startup tasks of each group it adds or rebuilds. Use `zaz restart-group` to rerun
+those of the other groups.
 
 Reload returns once the services it stopped are gone. A service that ignores
 its stop holds the reload until its `stop_timeout` force kills it. The reply
@@ -1042,7 +1202,7 @@ return an error that says the daemon is not running, and how to start it.
 
 <!-- END: zaz mcp -->
 
-### zaz ignores
+### zaz list-default-ignores
 
 Prints the default ignore patterns. They are compiled into zaz, and they apply
 to every group on top of its own `ignore` list. Common SCM, editor, and build
@@ -1061,10 +1221,10 @@ Current defaults:
 - `**/#*#`
 - `**/.#*`
 
-<!-- BEGIN: zaz ignores -->
+<!-- BEGIN: zaz list-default-ignores -->
 This subcommand takes no arguments or flags.
 
-<!-- END: zaz ignores -->
+<!-- END: zaz list-default-ignores -->
 
 ### zaz completions
 

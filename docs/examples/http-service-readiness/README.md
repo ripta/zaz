@@ -48,7 +48,7 @@ judgement call about what the dependents need.
 zaz check                     # validate the config without running anything
 zaz                           # default mode: TUI with the watcher attached
 zaz status                    # api reads starting, then running
-zaz restart api               # web waits again on the fresh check
+zaz restart-group api         # web waits again on the fresh check
 ```
 
 The API's own log names the check once, then reports either `ready after

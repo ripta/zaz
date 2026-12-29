@@ -1,4 +1,4 @@
-//! The run records a real daemon and a real `zaz task` leave behind.
+//! The run records a real daemon and a real `zaz run-tasks` leave behind.
 
 mod support;
 
@@ -184,6 +184,27 @@ fn zaz_task_records_each_run_with_its_command_as_written() {
     assert_eq!(groups[0].0.spawned.len(), 3);
 }
 
+/// The stored writer is data that older builds read, so renaming the command leaves it alone.
+#[test]
+fn a_run_under_either_command_name_is_recorded_as_a_task_run() {
+    let fixture = Fixture::new(&config(&[("t", "true")]));
+
+    for name in ["run-tasks", "task"] {
+        let output = run_zaz_with_envs(&fixture.path("work"), fixture.envs(), [name]);
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            stderr_string(&output)
+        );
+    }
+
+    let records = fixture.records(RecordKind::Task);
+    assert_eq!(records.len(), 2);
+    assert!(records
+        .iter()
+        .all(|(_, writer)| *writer == WriterKind::Task));
+}
+
 /// The shell is missing, so the task's process is never started.
 #[test]
 fn a_spawn_failure_is_recorded_as_never_spawned() {
@@ -345,7 +366,7 @@ fn a_restarted_run_that_exits_zero_records_the_restart() {
 
     let _daemon = fixture.start();
     eventually("the task to trap SIGTERM", || ready.exists());
-    let restart = fixture.zaz(&["restart", "g"]);
+    let restart = fixture.zaz(&["restart-group", "g"]);
     assert!(restart.status.success(), "{}", stderr_string(&restart));
 
     let tasks = fixture.wait_for_tasks(2);
@@ -627,7 +648,7 @@ fn a_task_renamed_by_a_reload_keeps_its_records_readable() {
     }
 }
 
-/// `zaz task` starts no service, so a group of services alone spawns nothing under it.
+/// `zaz run-tasks` starts no service, so a group of services alone spawns nothing under it.
 #[test]
 fn a_zaz_task_run_of_a_group_of_services_reads_back_as_having_no_duration() {
     let fixture = Fixture::new(

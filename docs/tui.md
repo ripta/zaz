@@ -160,13 +160,12 @@ missed nothing. The marker goes when the mode changes. The status bar cuts a
 long line short, so the full text of the notice is here:
 
 > The log view can miss log lines, because the running daemon is older than this
-> zaz. Run `zaz stop`, then `zaz start`, to replace it. That stops the running
-> services. See "Reduced mode against an older daemon" in docs/tui.md. The
-> reduced mode can miss a line with the same timestamp as the newest one shown,
-> a line that reaches the store after a later-stamped one, and a burst of more
-> than 500 lines between two polls. A SQLite write failure leaves the view still,
-> with no error. A cleared view shows no new lines once retention holds the
-> count flat.
+> zaz. Run `zaz restart` to replace it. That stops the running services. See
+> "Reduced mode against an older daemon" in docs/tui.md. The reduced mode can
+> miss a line with the same timestamp as the newest one shown, a line that
+> reaches the store after a later-stamped one, and a burst of more than 500
+> lines between two polls. A SQLite write failure leaves the view still, with no
+> error. A cleared view shows no new lines once retention holds the count flat.
 
 What reduced mode can miss:
 
@@ -178,8 +177,8 @@ What reduced mode can miss:
 - New lines in a cleared view, once the daemon's retention holds the row count
   flat.
 
-`zaz stop`, then `zaz start`, replaces the daemon with this version. It stops the
-services the daemon runs.
+[`zaz restart`](cli.md#zaz-restart) replaces the daemon with this version. It stops the services
+the daemon runs.
 
 A reconnect that changes the mode, to a daemon that reads by number or to one
 that does not, drops the lines held, the pages, the scroll position, and any

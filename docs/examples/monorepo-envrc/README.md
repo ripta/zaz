@@ -63,7 +63,7 @@ zaz reload
 ```
 
 A watched edit to an `.envrc` makes direnv block it again. zaz keeps the
-running environment and records the failure. `zaz status` and `zaz env` show
+running environment and records the failure. `zaz status` and `zaz show-env` show
 it. Allow the file, then run `zaz reload`.
 
 ## A shared cache
@@ -80,7 +80,7 @@ run can trigger another evaluation.
 ```sh
 zaz check
 zaz start
-zaz env api                   # the names the api group loaded, and from where
+zaz show-env api              # the names the api group loaded, and from where
 ```
 
 ## See also

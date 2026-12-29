@@ -33,8 +33,8 @@ The Complete example at the bottom converts to
 | `@confdir` | `${zaz:root}` |
 | empty pattern (`{ daemon: … }`) | `[[group]]` with `patterns = []` |
 | `modd -f path/to/conf` | `zaz --config path/to/zaz.toml …` |
-| `modd -p` (run preps then exit) | `zaz task` |
-| `modd` (default) | `zaz daemon` (foreground) or `zaz start` (background) |
+| `modd -p` (run preps then exit) | `zaz run-tasks` |
+| `modd` (default) | `zaz run-daemon` (foreground) or `zaz start` (background) |
 
 ## File discovery
 
@@ -199,7 +199,7 @@ directory at a time.
 `silence` accepts a finer split than modd's binary `+silent`: `"stdout"`
 and `"stderr"` hide one stream and show the other. Silenced output is hidden
 from the TUI and the console. It stays in the log store, and the API returns
-it. `zaz task` prints a failing task's silenced lines after it exits. It keeps
+it. `zaz run-tasks` prints a failing task's silenced lines after it exits. It keeps
 a passing task's only with `backend = "sqlite"`, for a paginated read from a
 daemon on the same config. See [`Silence`](../configuration.md#silence).
 
@@ -471,7 +471,7 @@ behavior. The `pty-less-environment` example covers this case.
 modd silently ignores VCS directories (`.git`, `.hg`, `.svn`),
 `.DS_Store`, and editor swap files. zaz ignores those in every group too, and
 also `node_modules/` and `target/`. A modd block that watches a path under
-either of those has no zaz equivalent. Run `zaz ignores` for the full list.
+either of those has no zaz equivalent. Run `zaz list-default-ignores` for the full list.
 
 ### One-shot vs always-on invocation
 
@@ -480,10 +480,10 @@ and `-p` / `--prep` which runs preps and exits. The mapping:
 
 | modd | zaz |
 |------|-----|
-| `modd` (default) | `zaz daemon` (foreground) or `zaz start` (background) |
-| `modd -p` | `zaz task` |
+| `modd` (default) | `zaz run-daemon` (foreground) or `zaz start` (background) |
+| `modd -p` | `zaz run-tasks` |
 
-`zaz daemon` runs in the foreground and never daemonizes; `zaz start`
+`zaz run-daemon` runs in the foreground and never daemonizes; `zaz start`
 launches the daemon as a detached background process suitable for
 service managers. See [../cli.md](../cli.md) for the full subcommand
 list.
@@ -631,6 +631,6 @@ working_dir = "./ui"
 - [foreman.md](foreman.md) — Procfile / foreman / overmind workflow mapping.
 - [../configuration.md](../configuration.md) — full schema reference.
 - [../cli.md](../cli.md) — subcommands referenced above (`zaz check`,
-  `zaz task`, `zaz daemon`, `zaz start`, `zaz reload`).
+  `zaz run-tasks`, `zaz run-daemon`, `zaz start`, `zaz reload`).
 - [../examples/](../examples/README.md) — worked configs to crib from
   once the migration is done.

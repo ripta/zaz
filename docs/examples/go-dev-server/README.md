@@ -19,8 +19,8 @@ starts; if any task fails the service is not (re)started.
 ```sh
 zaz check                     # validate the config without running anything
 zaz                           # default mode: TUI with the watcher attached
-zaz daemon                    # foreground daemon, no TUI
-zaz task                      # run the tasks once and exit
+zaz run-daemon                # foreground daemon, no TUI
+zaz run-tasks                 # run the tasks once and exit
 ```
 
 ## See also

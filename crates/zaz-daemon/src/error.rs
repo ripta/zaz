@@ -92,6 +92,10 @@ pub enum DaemonError {
     #[error("group not found: {0}")]
     GroupNotFound(String),
 
+    /// The group holds no task or service of this name.
+    #[error("process '{process}' not found in group '{group}'")]
+    ProcessNotFound { group: String, process: String },
+
     /// Cyclic dependency detected.
     #[error("cyclic dependency detected involving: {0}")]
     CyclicDependency(String),
@@ -99,10 +103,6 @@ pub enum DaemonError {
     /// Variable expansion error.
     #[error("variable expansion error: {0}")]
     VarExpansion(String),
-
-    /// Task failed.
-    #[error("task '{task}' failed: {error}")]
-    TaskFailed { task: String, error: String },
 
     /// Socket target could not be resolved from the current location.
     #[error("could not resolve daemon socket from {}", start_dir.display())]

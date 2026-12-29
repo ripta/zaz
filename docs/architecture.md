@@ -53,7 +53,7 @@ supports explicit `depends_on` declarations between groups.
 ## Component Architecture
 
 A single daemon serves exactly one config. The TUI, the control commands, and the
-MCP server reach it over a Unix socket. `zaz task` is the exception. It runs the
+MCP server reach it over a Unix socket. `zaz run-tasks` is the exception. It runs the
 tasks in its own process and needs no daemon.
 
 ```text

@@ -18,6 +18,7 @@
 
 use anyhow::Result;
 use std::future::Future;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::ExitStatus;
@@ -475,6 +476,64 @@ pub(crate) async fn wait_for_holder_exit(
     Ok(())
 }
 
+/// The file at a socket's path, which a new daemon replaces with another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SocketFile {
+    device: u64,
+    inode: u64,
+}
+
+impl SocketFile {
+    /// The file at `path`, or `None` when there is none.
+    pub(crate) fn find(path: &Path) -> std::io::Result<Option<Self>> {
+        match std::fs::metadata(path) {
+            Ok(found) => Ok(Some(Self {
+                device: found.dev(),
+                inode: found.ino(),
+            })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Wait for a daemon that was asked to stop to give up its socket, when its lock cannot say that it
+/// has exited.
+///
+/// A v2026.7.1 daemon takes no lock. It replies to `Shutdown` before it removes its socket, and it
+/// removes whatever is at that path by then. A daemon started too soon would be taken for the old
+/// one, or would lose its new socket. `old` is the file found before the daemon was asked to stop.
+pub(crate) async fn wait_for_socket_release(socket_path: &Path, old: SocketFile) -> Result<()> {
+    socket_release(socket_path, old, SHUTDOWN_MARGIN).await
+}
+
+async fn socket_release(socket_path: &Path, old: SocketFile, limit: Duration) -> Result<()> {
+    let deadline = Instant::now() + limit;
+
+    loop {
+        if matches!(SocketFile::find(socket_path), Ok(found) if found != Some(old)) {
+            return Ok(());
+        }
+
+        // A daemon that died without removing its socket leaves a file that nothing serves.
+        if let Err(DaemonError::Connect { source, .. }) = Client::connect(socket_path).await {
+            if source.kind() == std::io::ErrorKind::ConnectionRefused {
+                return Ok(());
+            }
+        }
+
+        if Instant::now() >= deadline {
+            anyhow::bail!(
+                "the old daemon still serves {} {}s after it was asked to stop",
+                socket_path.display(),
+                limit.as_secs()
+            );
+        }
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 /// Wait until `deadline` for a daemon this launcher spawned to exit, then kill it.
 ///
 /// A kill here means the daemon overran the time it asked for. Whatever it had not stopped yet
@@ -851,6 +910,37 @@ mod tests {
                 "{reported:?}"
             );
         }
+    }
+
+    /// Catches a wait that ends while the old daemon still serves, and one that does not end once
+    /// the socket is removed, replaced, or left behind by a daemon that died.
+    #[tokio::test]
+    async fn a_socket_is_released_once_it_is_removed_replaced_or_unserved() {
+        let temp = TempDir::new().unwrap();
+        let socket = temp.path().join("d.sock");
+        let limit = Duration::from_millis(100);
+        let bind = || std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let old = || SocketFile::find(&socket).unwrap().unwrap();
+
+        let serving = bind();
+        let first = old();
+        let held = socket_release(&socket, first, limit).await.unwrap_err();
+        assert!(held.to_string().contains("still serves"), "{held}");
+
+        // The first file keeps its inode, so the new one cannot reuse it.
+        std::fs::rename(&socket, temp.path().join("kept.sock")).unwrap();
+        let _replacement = bind();
+        socket_release(&socket, first, limit).await.unwrap();
+
+        std::fs::remove_file(&socket).unwrap();
+        socket_release(&socket, first, limit).await.unwrap();
+
+        let _ = std::fs::remove_file(temp.path().join("kept.sock"));
+        drop(serving);
+        let dead = bind();
+        let left = old();
+        drop(dead);
+        socket_release(&socket, left, limit).await.unwrap();
     }
 
     #[tokio::test]

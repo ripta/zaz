@@ -184,7 +184,7 @@ fn start_daemon(current_dir: &Path, config_path: &Path, socket_path: &Path) -> C
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("failed to start zaz daemon")
+        .expect("failed to start zaz run-daemon")
 }
 
 fn wait_for_daemon(current_dir: &Path, socket_path: &Path) {
@@ -262,7 +262,7 @@ fn assert_request_matches(actual: &ApiRequest, expected: &ApiRequest) {
 }
 
 #[test]
-fn restart_returns_nonzero_on_api_error() {
+fn restart_group_returns_nonzero_on_api_error() {
     let temp = TempDir::new().unwrap();
     let config_path = temp.path().join("zaz.toml");
     let socket_path = temp.path().join("daemon.sock");
@@ -287,7 +287,7 @@ command = "true"
     let socket = socket_path.to_str().unwrap();
     let output = run_zaz(
         temp.path(),
-        &["--socket", socket, "restart", "missing-group"],
+        &["--socket", socket, "restart-group", "missing-group"],
     );
     let stderr = stderr_string(&output);
 
@@ -565,19 +565,19 @@ command = "cargo build"
 }
 
 #[test]
-fn restart_returns_nonzero_on_unexpected_response() {
+fn restart_group_returns_nonzero_on_unexpected_response() {
     let temp = TempDir::new().unwrap();
     let socket_path = temp.path().join("daemon.sock");
     let server = start_fake_server(&socket_path, ApiRequest::RestartAll, unexpected_response());
 
     let socket = socket_path.to_str().unwrap();
-    let output = run_zaz(temp.path(), &["--socket", socket, "restart"]);
+    let output = run_zaz(temp.path(), &["--socket", socket, "restart-group", "--all"]);
     let stderr = stderr_string(&output);
 
     server.join().expect("fake server thread should finish");
 
     assert_eq!(output.status.code(), Some(1));
-    assert!(stderr.contains("restart returned unexpected response"));
+    assert!(stderr.contains("restart-group returned unexpected response"));
 }
 
 #[test]
@@ -771,7 +771,7 @@ fn start_then_stop_brings_status_back_to_not_running() {
 }
 
 #[test]
-fn start_then_restart_all_succeeds() {
+fn start_then_restart_group_all_succeeds() {
     let temp = TempDir::new().unwrap();
     let config_path = write_lifecycle_config(&temp, "backend");
     let socket_path = temp.path().join("daemon.sock");
@@ -779,7 +779,7 @@ fn start_then_restart_all_succeeds() {
     let _guard = StartedDaemon::launch(temp.path(), &config_path, &socket_path);
 
     let socket = socket_path.to_str().unwrap();
-    let output = run_zaz(temp.path(), &["--socket", socket, "restart"]);
+    let output = run_zaz(temp.path(), &["--socket", socket, "restart-group", "--all"]);
     let stdout = stdout_string(&output);
     let stderr = stderr_string(&output);
 
@@ -788,7 +788,7 @@ fn start_then_restart_all_succeeds() {
 }
 
 #[test]
-fn start_then_restart_named_group_succeeds() {
+fn start_then_restart_group_by_name_succeeds() {
     let temp = TempDir::new().unwrap();
     let config_path = write_lifecycle_config(&temp, "backend");
     let socket_path = temp.path().join("daemon.sock");
@@ -796,7 +796,10 @@ fn start_then_restart_named_group_succeeds() {
     let _guard = StartedDaemon::launch(temp.path(), &config_path, &socket_path);
 
     let socket = socket_path.to_str().unwrap();
-    let output = run_zaz(temp.path(), &["--socket", socket, "restart", "backend"]);
+    let output = run_zaz(
+        temp.path(),
+        &["--socket", socket, "restart-group", "backend"],
+    );
     let stdout = stdout_string(&output);
     let stderr = stderr_string(&output);
 
@@ -1045,6 +1048,440 @@ fn man_help_describes_command_argument() {
     );
 }
 
+/// A socket that records whether anything connected to it, for commands that must send nothing.
+fn untouched_listener(socket_path: &Path) -> UnixListener {
+    let listener = UnixListener::bind(socket_path).expect("failed to bind fake socket");
+    listener
+        .set_nonblocking(true)
+        .expect("failed to set the fake socket nonblocking");
+    listener
+}
+
+/// The request lines are the ones a v2026.12.1 daemon already parses, so the new commands work
+/// against it. Catches a new request type or field, which that daemon would refuse or ignore.
+#[test]
+fn restart_commands_send_requests_the_last_release_parses() {
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["restart-group", "web"],
+            r#"{"type":"restart_group","name":"web"}"#,
+        ),
+        (&["rg", "web"], r#"{"type":"restart_group","name":"web"}"#),
+        (&["restart-group", "--all"], r#"{"type":"restart_all"}"#),
+        (
+            &["restart-group", "web/ui"],
+            r#"{"type":"restart_group","name":"web/ui"}"#,
+        ),
+        (
+            &["restart-process", "web/ui", "vite"],
+            r#"{"type":"restart_process","group":"web/ui","process":"vite"}"#,
+        ),
+        (&["rg", "--all"], r#"{"type":"restart_all"}"#),
+        (
+            &["restart-process", "web", "vite"],
+            r#"{"type":"restart_process","group":"web","process":"vite"}"#,
+        ),
+        (
+            &["rp", "web", "vite"],
+            r#"{"type":"restart_process","group":"web","process":"vite"}"#,
+        ),
+    ];
+
+    for (args, expected) in cases {
+        let temp = TempDir::new().unwrap();
+        let socket_path = temp.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket_path).expect("failed to bind fake socket");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("failed to accept connection");
+            let mut line = String::new();
+            BufReader::new(&stream)
+                .read_line(&mut line)
+                .expect("failed to read request line");
+
+            to_writer(&mut stream, &ApiResponse::ok_with_message("done"))
+                .expect("failed to serialize response");
+            stream.write_all(b"\n").expect("failed to write newline");
+            line
+        });
+
+        let socket = socket_path.to_str().unwrap();
+        let mut full = vec!["--socket", socket];
+        full.extend_from_slice(args);
+        let output = run_zaz(temp.path(), &full);
+        let stderr = stderr_string(&output);
+
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
+        assert_eq!(stdout_string(&output), "done\n", "{args:?}");
+        assert_eq!(
+            server.join().expect("fake server").trim_end(),
+            *expected,
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn an_incomplete_or_contradictory_restart_exits_2_and_sends_nothing() {
+    let cases: &[&[&str]] = &[
+        &["restart-group"],
+        &["rg"],
+        &["restart-group", "web", "--all"],
+        &["rg", "--all", "web"],
+        &["restart-process"],
+        &["rp", "web"],
+    ];
+
+    let temp = TempDir::new().unwrap();
+    let socket_path = temp.path().join("daemon.sock");
+    let listener = untouched_listener(&socket_path);
+    let socket = socket_path.to_str().unwrap();
+
+    for args in cases {
+        let mut full = vec!["--socket", socket];
+        full.extend_from_slice(args);
+        let output = run_zaz(temp.path(), &full);
+        let stderr = stderr_string(&output);
+
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("Usage:"), "{args:?}: {stderr}");
+        assert!(
+            !stderr.contains("unrecognized subcommand"),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(
+            listener.accept().map(|_| ()).map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::WouldBlock),
+            "{args:?} reached the daemon"
+        );
+    }
+}
+
+/// A stand-in daemon for one client. It answers every request with `reply`, and returns the
+/// request lines it read once the client hangs up.
+fn recording_daemon(socket_path: &Path, reply: ApiResponse) -> thread::JoinHandle<Vec<String>> {
+    let _ = std::fs::remove_file(socket_path);
+    let listener = untouched_listener(socket_path);
+
+    thread::spawn(move || {
+        // Bounded, so a client that exits without connecting fails the test and does not hang it.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("no client connected: {e}"),
+            }
+        };
+        // macOS hands the accepted socket the listener's nonblocking mode.
+        stream.set_nonblocking(false).expect("set blocking");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("set read timeout");
+
+        let reader = BufReader::new(stream.try_clone().expect("clone the stream"));
+        let mut lines = Vec::new();
+        for line in reader.lines() {
+            lines.push(line.expect("read a request line"));
+            to_writer(&mut stream, &reply).expect("failed to serialize response");
+            stream.write_all(b"\n").expect("failed to write newline");
+        }
+        lines
+    })
+}
+
+/// Every command that takes `--project`, with the flag given.
+const WITH_A_PROJECT: &[&[&str]] = &[
+    &["show-env", "--project", "p"],
+    &["show-env", "web", "--project", "p"],
+    &["env", "--project", "p"],
+    &["restart-group", "web", "--project", "p"],
+    &["rg", "--project", "p", "web"],
+    &["restart-process", "web", "vite", "--project", "p"],
+    &["rp", "--project", "p", "web", "vite"],
+];
+
+/// Run `args` against a fake that answers with `reply`, and return the output with the lines the
+/// fake read.
+fn run_against(args: &[&str], reply: ApiResponse) -> (std::process::Output, Vec<String>) {
+    let temp = TempDir::new().unwrap();
+    let socket_path = temp.path().join("daemon.sock");
+    let server = recording_daemon(&socket_path, reply);
+
+    let mut full = vec!["--socket", socket_path.to_str().unwrap()];
+    full.extend_from_slice(args);
+    let output = run_zaz(temp.path(), &full);
+
+    (output, server.join().expect("fake daemon"))
+}
+
+/// A daemon outside a workspace ignores the `project` of a request, so the client has to refuse
+/// first. Catches a restart that is sent anyway.
+#[test]
+fn a_project_given_to_a_single_daemon_is_refused_before_anything_is_sent() {
+    for args in WITH_A_PROJECT {
+        let (output, lines) = run_against(
+            args,
+            ApiResponse::Identity {
+                config_path: "/work/app/zaz.toml".to_string(),
+            },
+        );
+        let stderr = stderr_string(&output);
+
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert_eq!(lines, [r#"{"type":"identify"}"#], "{args:?}");
+        // Following the first remedy named must not restart this project's group of the same name.
+        let (first, then) = stderr
+            .split_once("Without --project")
+            .unwrap_or_else(|| panic!("{args:?}: {stderr}"));
+        assert!(first.contains("--socket"), "{args:?}: {stderr}");
+        assert!(
+            then.contains("acts on /work/app/zaz.toml"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
+/// Only the supervisor's own reply means a workspace. Catches a client that reads any failure of
+/// `identify` as one, and restarts through a daemon it could not tell apart.
+#[test]
+fn a_reply_that_does_not_say_what_the_daemon_is_stops_the_command() {
+    let replies = [
+        ("engine unavailable", "engine unavailable"),
+        (
+            "invalid request: unknown variant `identify`, expected one of `status`",
+            "too old",
+        ),
+    ];
+    let slashed: &[&str] = &["show-env", "a/web"];
+
+    for args in WITH_A_PROJECT.iter().copied().chain([slashed]) {
+        for (reply, expected) in replies {
+            let (output, lines) = run_against(args, ApiResponse::error(reply));
+            let stderr = stderr_string(&output);
+
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+            assert_eq!(lines, [r#"{"type":"identify"}"#], "{args:?}");
+            assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        }
+    }
+}
+
+/// `--all` names every group of every project, and its request has no project. An empty project
+/// names none.
+#[test]
+fn a_contradictory_or_empty_project_exits_2_and_sends_nothing() {
+    let cases: &[&[&str]] = &[
+        &["restart-group", "--all", "--project", "p"],
+        &["rg", "--project", "p", "--all"],
+        &["restart-group", "--project", "p"],
+        &["restart-group", "web", "--project", ""],
+        &["restart-process", "web", "vite", "--project", ""],
+        &["show-env", "--project", ""],
+    ];
+
+    let temp = TempDir::new().unwrap();
+    let socket_path = temp.path().join("daemon.sock");
+    let listener = untouched_listener(&socket_path);
+    let socket = socket_path.to_str().unwrap();
+
+    for args in cases {
+        let mut full = vec!["--socket", socket];
+        full.extend_from_slice(args);
+        let output = run_zaz(temp.path(), &full);
+        let stderr = stderr_string(&output);
+
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("--project"), "{args:?}: {stderr}");
+        assert!(
+            !stderr.contains("unexpected argument"),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(
+            listener.accept().map(|_| ()).map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::WouldBlock),
+            "{args:?} reached the daemon"
+        );
+    }
+}
+
+/// The task of a running daemon runs once at startup and once for the restart that names no
+/// project. A refused restart adds no run.
+#[test]
+fn a_refused_project_restarts_nothing_in_a_running_daemon() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    let config_path = dir.join("zaz.toml");
+    std::fs::write(
+        &config_path,
+        r#"
+[[group]]
+name = "backend"
+patterns = []
+
+[[group.task]]
+name = "count"
+command = "echo run >> runs"
+"#,
+    )
+    .unwrap();
+
+    let socket_path = temp.path().join("daemon.sock");
+    let _guard = StartedDaemon::launch(&dir, &config_path, &socket_path);
+    let socket = socket_path.to_str().unwrap();
+    let runs = || std::fs::read_to_string(dir.join("runs")).map_or(0, |text| text.lines().count());
+    let wait_for_runs = |wanted| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while runs() < wanted {
+            assert!(Instant::now() < deadline, "the task ran {} times", runs());
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait_for_runs(1);
+
+    for args in [
+        &["restart-group", "backend", "--project", "p"][..],
+        &["restart-process", "backend", "count", "--project", "p"],
+    ] {
+        let mut full = vec!["--socket", socket];
+        full.extend_from_slice(args);
+        let output = run_zaz(&dir, &full);
+        let stderr = stderr_string(&output);
+
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains("Without --project"), "{args:?}: {stderr}");
+    }
+
+    let output = run_zaz(&dir, &["--socket", socket, "restart-group", "backend"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_string(&output));
+    wait_for_runs(2);
+    assert_eq!(runs(), 2);
+}
+
+#[test]
+fn restart_commands_restart_a_group_or_process_and_exit_1_for_an_unknown_one() {
+    let temp = TempDir::new().unwrap();
+    let config_path = write_lifecycle_config(&temp, "backend");
+    let socket_path = temp.path().join("daemon.sock");
+    let _guard = StartedDaemon::launch(temp.path(), &config_path, &socket_path);
+    let socket = socket_path.to_str().unwrap();
+
+    let cases: &[(&[&str], i32, &str)] = &[
+        (
+            &["restart-group", "backend"],
+            0,
+            "restart initiated for group 'backend'",
+        ),
+        (
+            &["restart-group", "--all"],
+            0,
+            "restart initiated for all groups",
+        ),
+        (
+            &["restart-process", "backend", "noop"],
+            0,
+            "restarted 'noop'",
+        ),
+        (
+            &["restart-group", "nope"],
+            1,
+            "restart-group failed: failed to restart group 'nope': group not found: nope",
+        ),
+        (
+            &["restart-process", "nope", "noop"],
+            1,
+            "group not found: nope",
+        ),
+        (
+            &["restart-process", "backend", "nope"],
+            1,
+            "process 'nope' not found in group 'backend'",
+        ),
+    ];
+
+    for (args, code, expected) in cases {
+        let mut full = vec!["--socket", socket];
+        full.extend_from_slice(args);
+        let output = run_zaz(temp.path(), &full);
+        let text = stdout_string(&output) + &stderr_string(&output);
+
+        assert_eq!(output.status.code(), Some(*code), "{args:?}: {text}");
+        assert!(text.contains(expected), "{args:?}: {text}");
+    }
+}
+
+/// Both commands are strict-mutating: an absent daemon is a failure.
+#[test]
+fn restart_commands_exit_1_when_no_daemon_runs() {
+    let temp = TempDir::new().unwrap();
+    let socket_path = temp.path().join("missing.sock");
+    let socket = socket_path.to_str().unwrap();
+
+    for args in [
+        &["restart-group", "web"][..],
+        &["restart-group", "--all"],
+        &["restart-process", "web", "vite"],
+    ] {
+        let mut full = vec!["--socket", socket];
+        full.extend_from_slice(args);
+        let output = run_zaz(temp.path(), &full);
+        let stderr = stderr_string(&output);
+
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("no daemon running at"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn root_help_shows_the_restart_aliases_and_that_dependents_restart() {
+    let temp = TempDir::new().unwrap();
+    let root = stdout_string(&run_zaz(temp.path(), &["--help"]));
+    assert!(root.contains("[alias: rg]"), "{root}");
+    assert!(root.contains("[alias: rp]"), "{root}");
+
+    let help = stdout_string(&run_zaz(temp.path(), &["restart-group", "--help"]));
+    assert!(help.contains("groups that depend on it"), "{help}");
+}
+
+#[test]
+fn completions_offer_the_restart_aliases() {
+    let temp = TempDir::new().unwrap();
+
+    for (shell, expected) in [
+        ("bash", ["zaz,rg)", "zaz,rp)"]),
+        ("zsh", ["'rg:", "'rp:"]),
+        ("fish", ["-a \"rg\"", "-a \"rp\""]),
+    ] {
+        let script = stdout_string(&run_zaz(temp.path(), &["completions", shell]));
+
+        for offered in expected {
+            assert!(script.contains(offered), "{shell}: {offered}");
+        }
+    }
+}
+
+#[test]
+fn man_titles_a_page_asked_for_by_alias_with_the_commands_name() {
+    let temp = TempDir::new().unwrap();
+
+    for (alias, title) in [("rg", "RESTART-GROUP"), ("rp", "RESTART-PROCESS")] {
+        let output = run_zaz(temp.path(), &["man", alias]);
+        let stdout = stdout_string(&output);
+
+        assert_eq!(output.status.code(), Some(0), "{alias}");
+        assert!(
+            stdout.contains(&format!(".TH ZAZ-{title} ")),
+            "{alias}: {stdout}"
+        );
+    }
+}
+
 trait ChildExt {
     fn wait_timeout(
         &mut self,
@@ -1117,7 +1554,7 @@ command = "touch {}"
     assert!(!dependent_marker.exists(), "the dependent group ran");
 }
 
-/// Runs `zaz task` with the log backend named, and kills it at the deadline. A hang then fails
+/// Runs `zaz run-tasks` with the log backend named, and kills it at the deadline. A hang then fails
 /// the test and cannot stall the suite.
 fn spawn_task_run(temp: &TempDir, backend: &str, command: &str) -> TaskRun {
     let config_path = write_task_config(temp, command);
@@ -1161,7 +1598,7 @@ fn spawn_task_run_with_user_config(
     TaskRun { child, out_path }
 }
 
-/// A `zaz task` child that is ended when the test ends, whether it passes, fails, or panics.
+/// A `zaz run-tasks` child that is ended when the test ends, whether it passes, fails, or panics.
 struct TaskRun {
     child: Child,
     out_path: std::path::PathBuf,
@@ -1206,7 +1643,7 @@ fn assert_noisy_task_completes(backend: &str) {
     let mut run = spawn_task_run(&temp, backend, &format!("seq {LINES}"));
 
     let status = run.child.wait_timeout(Duration::from_secs(30)).unwrap();
-    let status = status.unwrap_or_else(|| panic!("zaz task hung with {backend} logs"));
+    let status = status.unwrap_or_else(|| panic!("zaz run-tasks hung with {backend} logs"));
     let output = run.output();
 
     assert_eq!(
@@ -1267,8 +1704,8 @@ fn task_output_reaches_the_console_before_the_task_exits() {
     );
 }
 
-/// A run past its limit fails `zaz task`, and the console says why after the task's own output.
-/// Catches a limit line that reaches only the stored log, which `zaz task` discards on exit.
+/// A run past its limit fails `zaz run-tasks`, and the console says why after the task's own output.
+/// Catches a limit line that reaches only the stored log, which `zaz run-tasks` discards on exit.
 #[test]
 fn task_stopped_at_its_limit_exits_one_and_the_console_names_the_limit() {
     let temp = TempDir::new().unwrap();
@@ -1304,13 +1741,13 @@ fn write_silenced_config(temp: &TempDir, tasks: &[(&str, &str, &str)]) -> std::p
     path
 }
 
-/// Run `zaz task` to its end, failing the test at the deadline instead of hanging.
+/// Run `zaz run-tasks` to its end, failing the test at the deadline instead of hanging.
 fn finish_task_run(run: &mut TaskRun, what: &str) -> (Option<i32>, String) {
     let status = run
         .child
         .wait_timeout(Duration::from_secs(30))
         .unwrap()
-        .unwrap_or_else(|| panic!("zaz task hung: {what}"));
+        .unwrap_or_else(|| panic!("zaz run-tasks hung: {what}"));
 
     (status.code(), run.output())
 }
@@ -1504,7 +1941,7 @@ fn a_failing_task_past_the_buffer_bound_prints_its_newest_lines_and_counts_the_d
     );
 }
 
-/// A task that dies by a signal `zaz task` did not send is a failure, and prints its lines once.
+/// A task that dies by a signal `zaz run-tasks` did not send is a failure, and prints its lines once.
 #[test]
 fn a_silenced_task_killed_by_another_signal_prints_its_lines_once() {
     let temp = TempDir::new().unwrap();
@@ -1519,7 +1956,7 @@ fn a_silenced_task_killed_by_another_signal_prints_its_lines_once() {
     assert_eq!(output.matches("--- task 'doomed'").count(), 1, "{output}");
 }
 
-/// A task stopped because `zaz task` received a signal prints no silenced lines, though it
+/// A task stopped because `zaz run-tasks` received a signal prints no silenced lines, though it
 /// exits non-zero from that signal. Catches an interrupt that flushes the buffer.
 #[test]
 fn an_interrupted_silenced_task_prints_nothing() {

@@ -651,7 +651,7 @@ impl StateRun {
         for (key, value) in envs {
             command.env(key, value.replace("{home}", &home.display().to_string()));
         }
-        let mut daemon = command.spawn().expect("spawn zaz daemon");
+        let mut daemon = command.spawn().expect("spawn zaz run-daemon");
 
         let client = |subcommand: &str| {
             support::run_zaz(
@@ -675,7 +675,7 @@ impl StateRun {
         }
 
         client("stop");
-        await_child_exit(&mut daemon, "zaz daemon");
+        await_child_exit(&mut daemon, "zaz run-daemon");
 
         let log = std::fs::read_to_string(&log_path).expect("read daemon log");
         Self { temp, log }

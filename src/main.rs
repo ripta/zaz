@@ -1,7 +1,6 @@
 //! zaz - A modern file-watching task runner and process manager.
 
 use anyhow::{bail, Result};
-use clap::Parser;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::OpenOptions;
@@ -15,8 +14,8 @@ use zaz_config::{
 };
 use zaz_daemon::{
     discover_config_upward, resolve_target, resolve_workspace_socket, ApiRequest, ApiResponse,
-    Client, ConfigOrigin, DaemonError, DaemonHost, DaemonState, DaemonTarget, Engine,
-    EngineCommand, EpochMillis, LockHolder, Recorder, RunRecord, Server, WriterKind,
+    Client, ConfigOrigin, DaemonError, DaemonHost, DaemonLock, DaemonState, DaemonTarget, Engine,
+    EngineCommand, EpochMillis, LockHolder, LockProbe, Recorder, RunRecord, Server, WriterKind,
 };
 use zaz_mcp::McpError;
 use zaz_process::{CancelHandle, DaemonLauncher, LaunchHandle, KILL_GRACE, TERMINATE_GRACE};
@@ -24,6 +23,7 @@ use zaz_process::{CancelHandle, DaemonLauncher, LaunchHandle, KILL_GRACE, TERMIN
 mod env_view;
 mod lifeline;
 mod logfmt;
+mod member_target;
 mod signals;
 mod startup;
 mod status_view;
@@ -31,12 +31,14 @@ mod supervisor;
 
 use lifeline::Lifeline;
 use logfmt::{LineFormat, LogFormats, WithPid};
+use member_target::{probe_kind, resolve_member_target, DaemonKind};
 use signals::{ShutdownSignal, ShutdownSignals};
 use startup::{
     busy_note, check_daemon_availability, is_already_running, lock_socket, print_load_error,
-    shut_down_spawned, wait_for_first_reply, wait_for_holder_exit, wait_for_startup,
-    wait_for_winner, wait_on_existing, DaemonAvailability, Existing, FirstReply, StartupOutcome,
-    StartupWait, ALREADY_RUNNING_EXIT, DAEMON_READY_ATTEMPTS, DAEMON_READY_INTERVAL, WINNER_WAIT,
+    shut_down_spawned, wait_for_first_reply, wait_for_holder_exit, wait_for_socket_release,
+    wait_for_startup, wait_for_winner, wait_on_existing, DaemonAvailability, Existing, FirstReply,
+    SocketFile, StartupOutcome, StartupWait, ALREADY_RUNNING_EXIT, DAEMON_READY_ATTEMPTS,
+    DAEMON_READY_INTERVAL, WINNER_WAIT,
 };
 
 /// Effective TUI options after merging CLI flags with user config.
@@ -560,13 +562,13 @@ fn report_error(err: &anyhow::Error) {
 }
 
 async fn try_main() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = Cli::parse_args();
     let current_dir = std::env::current_dir()?;
     let _log_guard;
     let explicit_log_paths = cli.log_file.iter().cloned().collect::<Vec<PathBuf>>();
 
     match cli.command {
-        Some(Commands::Task) => {
+        Some(Commands::RunTasks) => {
             prepare_log_files(&explicit_log_paths)?;
             let config = at_most_one_config(&cli.config)?;
             let config_path = find_config(&config, &current_dir)?;
@@ -579,7 +581,7 @@ async fn try_main() -> Result<()> {
             );
             run_tasks(&config_path).await
         }
-        Some(Commands::Daemon {
+        Some(Commands::RunDaemon {
             quiet,
             exit_when_stdin_closes,
         }) => {
@@ -603,55 +605,9 @@ async fn try_main() -> Result<()> {
             run_daemon(&config_path, target.socket(), quiet, log_format, lifeline).await
         }
         Some(Commands::Start) => {
-            let daemon_log_file =
-                resolve_autostart_daemon_log_file(cli.debug, cli.log_file.as_deref())?;
-            let daemon_output_log = resolve_autostart_daemon_output_log(cli.log_file.as_deref())?;
-
-            let mut log_paths = explicit_log_paths.clone();
-            if let Some(path) = &daemon_log_file {
-                log_paths.push(path.clone());
-            }
-            log_paths.push(daemon_output_log.clone());
-            prepare_log_files(&log_paths)?;
-
-            let log_format = if cli.config.len() >= 2 {
-                shared_log_format(&cli.config)
-            } else {
-                read_log_format(&find_config(
-                    &at_most_one_config(&cli.config)?,
-                    &current_dir,
-                )?)
-            };
-            _log_guard = init_tracing(
-                cli.debug,
-                false,
-                cli.log_file.as_deref(),
-                LogFormats::file_only(log_format),
-            );
-
-            if cli.config.len() >= 2 {
-                let socket_path = resolve_workspace_socket(cli.socket.clone(), &current_dir)?;
-                start_supervisor_command(
-                    &cli.config,
-                    &socket_path,
-                    cli.debug,
-                    daemon_log_file.as_deref(),
-                    &daemon_output_log,
-                )
-                .await
-            } else {
-                let config = at_most_one_config(&cli.config)?;
-                let config_path = find_config(&config, &current_dir)?;
-                let target = resolve_command_target(&config, cli.socket.clone(), &current_dir)?;
-                start_daemon_command(
-                    &config_path,
-                    target.socket(),
-                    cli.debug,
-                    daemon_log_file.as_deref(),
-                    &daemon_output_log,
-                )
-                .await
-            }
+            let (launch, guard) = prepare_launch(&cli, &current_dir)?;
+            _log_guard = guard;
+            launch.start().await
         }
         Some(Commands::Supervisor { quiet }) => {
             prepare_log_files(&explicit_log_paths)?;
@@ -679,7 +635,7 @@ async fn try_main() -> Result<()> {
             )?;
             show_status(&target, timestamps).await
         }
-        Some(Commands::Env { group, project }) => {
+        Some(Commands::ShowEnv { group, project }) => {
             prepare_log_files(&explicit_log_paths)?;
             _log_guard = init_tracing(
                 cli.debug,
@@ -692,9 +648,18 @@ async fn try_main() -> Result<()> {
                 cli.socket.clone(),
                 &current_dir,
             )?;
-            show_env(&target, group.as_deref(), project).await
+            show_env(&target, group, project).await
         }
-        Some(Commands::Restart { group }) => {
+        Some(Commands::Restart) => {
+            let (launch, guard) = prepare_launch(&cli, &current_dir)?;
+            _log_guard = guard;
+            restart_daemon(&launch).await
+        }
+        Some(Commands::RestartGroup {
+            group,
+            all: _,
+            project,
+        }) => {
             prepare_log_files(&explicit_log_paths)?;
             _log_guard = init_tracing(
                 cli.debug,
@@ -707,7 +672,26 @@ async fn try_main() -> Result<()> {
                 cli.socket.clone(),
                 &current_dir,
             )?;
-            restart(&target, group).await
+            restart_group(&target, group, project).await
+        }
+        Some(Commands::RestartProcess {
+            group,
+            process,
+            project,
+        }) => {
+            prepare_log_files(&explicit_log_paths)?;
+            _log_guard = init_tracing(
+                cli.debug,
+                false,
+                cli.log_file.as_deref(),
+                LogFormats::default(),
+            );
+            let target = resolve_command_target(
+                &at_most_one_config(&cli.config)?,
+                cli.socket.clone(),
+                &current_dir,
+            )?;
+            restart_process(&target, group, process, project).await
         }
         Some(Commands::Stop) => {
             prepare_log_files(&explicit_log_paths)?;
@@ -739,7 +723,7 @@ async fn try_main() -> Result<()> {
             )?;
             reload_config(&target).await
         }
-        Some(Commands::Check { config, json }) => {
+        Some(Commands::Check { file, json }) => {
             prepare_log_files(&explicit_log_paths)?;
             _log_guard = init_tracing(
                 cli.debug,
@@ -748,10 +732,10 @@ async fn try_main() -> Result<()> {
                 LogFormats::default(),
             );
             let config_path =
-                find_config(&config.or(at_most_one_config(&cli.config)?), &current_dir)?;
+                find_config(&file.or(at_most_one_config(&cli.config)?), &current_dir)?;
             check_config(&config_path, json)
         }
-        Some(Commands::Ignores) => {
+        Some(Commands::ListDefaultIgnores) => {
             prepare_log_files(&explicit_log_paths)?;
             _log_guard = init_tracing(
                 cli.debug,
@@ -908,6 +892,135 @@ async fn try_main() -> Result<()> {
     }
 }
 
+/// What `zaz start` launches, and where it listens.
+enum Launch {
+    /// One daemon, serving one config.
+    Daemon {
+        config: PathBuf,
+        target: DaemonTarget,
+        logs: LaunchLogs,
+    },
+
+    /// A workspace supervisor, over a daemon for each config.
+    Workspace {
+        configs: Vec<PathBuf>,
+        socket: PathBuf,
+        logs: LaunchLogs,
+    },
+}
+
+/// Where a launched daemon logs, and how much.
+struct LaunchLogs {
+    debug: bool,
+    daemon_log: Option<PathBuf>,
+    output_log: PathBuf,
+}
+
+impl Launch {
+    /// The configs the launch loads.
+    fn configs(&self) -> &[PathBuf] {
+        match self {
+            Self::Daemon { config, .. } => std::slice::from_ref(config),
+            Self::Workspace { configs, .. } => configs,
+        }
+    }
+
+    /// The daemon the launch starts, which is also the one a restart stops.
+    fn target(&self) -> DaemonTarget {
+        match self {
+            Self::Daemon { target, .. } => target.clone(),
+            Self::Workspace { socket, .. } => DaemonTarget::explicit(socket.clone()),
+        }
+    }
+
+    async fn start(&self) -> Result<()> {
+        match self {
+            Self::Daemon {
+                config,
+                target,
+                logs,
+            } => {
+                start_daemon_command(
+                    config,
+                    target.socket(),
+                    logs.debug,
+                    logs.daemon_log.as_deref(),
+                    &logs.output_log,
+                )
+                .await
+            }
+            Self::Workspace {
+                configs,
+                socket,
+                logs,
+            } => {
+                start_supervisor_command(
+                    configs,
+                    socket,
+                    logs.debug,
+                    logs.daemon_log.as_deref(),
+                    &logs.output_log,
+                )
+                .await
+            }
+        }
+    }
+}
+
+/// Everything `zaz start` does before it launches: prepare the log files, start logging, and
+/// resolve the config and the socket. The returned guard has to live as long as the program.
+fn prepare_launch(
+    cli: &Cli,
+    current_dir: &Path,
+) -> Result<(Launch, Option<tracing_appender::non_blocking::WorkerGuard>)> {
+    let daemon_log = resolve_autostart_daemon_log_file(cli.debug, cli.log_file.as_deref())?;
+    let output_log = resolve_autostart_daemon_output_log(cli.log_file.as_deref())?;
+
+    let mut log_paths = cli.log_file.iter().cloned().collect::<Vec<PathBuf>>();
+    if let Some(path) = &daemon_log {
+        log_paths.push(path.clone());
+    }
+    log_paths.push(output_log.clone());
+    prepare_log_files(&log_paths)?;
+
+    let log_format = if cli.config.len() >= 2 {
+        shared_log_format(&cli.config)
+    } else {
+        read_log_format(&find_config(
+            &at_most_one_config(&cli.config)?,
+            current_dir,
+        )?)
+    };
+    let guard = init_tracing(
+        cli.debug,
+        false,
+        cli.log_file.as_deref(),
+        LogFormats::file_only(log_format),
+    );
+
+    let logs = LaunchLogs {
+        debug: cli.debug,
+        daemon_log,
+        output_log,
+    };
+    let launch = if cli.config.len() >= 2 {
+        Launch::Workspace {
+            configs: cli.config.clone(),
+            socket: resolve_workspace_socket(cli.socket.clone(), current_dir)?,
+            logs,
+        }
+    } else {
+        let config = at_most_one_config(&cli.config)?;
+        Launch::Daemon {
+            config: find_config(&config, current_dir)?,
+            target: resolve_command_target(&config, cli.socket.clone(), current_dir)?,
+            logs,
+        }
+    };
+
+    Ok((launch, guard))
+}
+
 #[derive(Debug)]
 struct StatusNotRunning;
 
@@ -1031,20 +1144,19 @@ fn handle_daemon_response(response: ApiResponse, verb: &str, default_ok: &str) -
     }
 }
 
-/// Find the configuration file.
 /// Collapse the repeatable `--config` flag down to the single-config shape every
-/// subcommand except `start`/`supervisor` expects. Zero flags discovers a config
+/// subcommand except `start`/`restart`/`supervisor` expects. Zero flags discovers a config
 /// as before; one flag is the explicit path; 2+ is a workspace invocation that
-/// only `start` (and the internal `supervisor`) accept.
+/// only `start`, `restart`, and the internal `supervisor` accept.
 fn at_most_one_config(configs: &[PathBuf]) -> Result<Option<PathBuf>> {
     match configs {
         [] => Ok(None),
         [one] => Ok(Some(one.clone())),
-        _ => bail!("multiple --config flags are only supported by `zaz start`"),
+        _ => bail!("multiple --config flags are only supported by `zaz start` and `zaz restart`"),
     }
 }
 
-/// Resolve the config a subcommand operates on.
+/// Find the configuration file a subcommand operates on.
 ///
 /// An explicit `--config` is echoed back after an existence check. Otherwise the
 /// search starts at `start_dir` and walks upward, the same route `resolve_target`
@@ -1109,8 +1221,8 @@ fn log_first_reply(socket_path: &Path, state: &DaemonState) {
     }
 }
 
-/// `zaz task` was stopped by a shutdown signal. The process exits with the code a shell reports
-/// for a death by that signal, which is 130 for Ctrl+C.
+/// `zaz run-tasks` was stopped by a shutdown signal. The process exits with the code a shell
+/// reports for a death by that signal, which is 130 for Ctrl+C.
 #[derive(Debug)]
 struct Interrupted(ShutdownSignal);
 
@@ -1735,14 +1847,40 @@ async fn show_status(target: &DaemonTarget, timestamps: bool) -> Result<()> {
 /// Print the key names the running config loaded, never values.
 async fn show_env(
     target: &DaemonTarget,
-    group: Option<&str>,
+    group: Option<String>,
     project: Option<String>,
 ) -> Result<()> {
+    const VERB: &str = "show-env request";
+
     let mut client = connect_for_query(target, "").await?;
+
+    // Only these two forms read differently in a workspace. Any other is sent as typed, so a daemon
+    // too old to say what it is still answers it.
+    let slashed = group.as_deref().is_some_and(|name| name.contains('/'));
+    let (project, group) = if project.is_some() || slashed {
+        match probe_kind(&mut client).await? {
+            DaemonKind::Single { config_path } => {
+                if project.is_some() {
+                    return Err(project_outside_workspace(target, &config_path, VERB));
+                }
+                (None, group)
+            }
+            DaemonKind::Supervisor => match group {
+                Some(name) => {
+                    let (project, name) = resolve_member_target(project, name)
+                        .map_err(|message| anyhow::anyhow!("{VERB} failed: {message}"))?;
+                    (Some(project), Some(name))
+                }
+                None => (project, None),
+            },
+        }
+    } else {
+        (project, group)
+    };
 
     match client.request(&ApiRequest::GetEnv { project }).await? {
         ApiResponse::Env { report } => {
-            print!("{}", env_view::render(&report, group)?);
+            print!("{}", env_view::render(&report, group.as_deref())?);
             Ok(())
         }
         ApiResponse::Error { message }
@@ -1753,35 +1891,105 @@ async fn show_env(
             }
             .into())
         }
-        other => handle_daemon_response(other, "env request", ""),
+        other => handle_daemon_response(other, VERB, ""),
     }
 }
 
-async fn restart(target: &DaemonTarget, group: Option<String>) -> Result<()> {
-    let mut client = connect_or_no_daemon(target).await?;
+/// A `group` of `None` stands for `--all`. clap requires exactly one of the two, and takes no
+/// `project` with `--all`.
+async fn restart_group(
+    target: &DaemonTarget,
+    group: Option<String>,
+    project: Option<String>,
+) -> Result<()> {
+    let scoped = project.is_some();
+    let request = group_restart_request(group, project);
+    send_restart(target, request, scoped, "restart-group").await
+}
 
-    let request = match group {
-        Some(name) => ApiRequest::RestartGroup {
-            name,
-            project: None,
-        },
-        None => ApiRequest::RestartAll,
+async fn restart_process(
+    target: &DaemonTarget,
+    group: String,
+    process: String,
+    project: Option<String>,
+) -> Result<()> {
+    let scoped = project.is_some();
+    let request = ApiRequest::RestartProcess {
+        group,
+        process,
+        project,
     };
+    send_restart(target, request, scoped, "restart-process").await
+}
+
+/// The request that restarts `group`, or every group when there is none.
+fn group_restart_request(group: Option<String>, project: Option<String>) -> ApiRequest {
+    match group {
+        Some(name) => ApiRequest::RestartGroup { name, project },
+        None => ApiRequest::RestartAll,
+    }
+}
+
+/// `scoped` says that `request` names a project. A daemon outside a workspace ignores that field
+/// and would restart its own group of the same name, so such a request is refused before it is sent.
+async fn send_restart(
+    target: &DaemonTarget,
+    request: ApiRequest,
+    scoped: bool,
+    verb: &str,
+) -> Result<()> {
+    let mut client = connect_or_no_daemon(target).await?;
+    if scoped {
+        if let DaemonKind::Single { config_path } = probe_kind(&mut client).await? {
+            return Err(project_outside_workspace(target, &config_path, verb));
+        }
+    }
 
     let response = client.request(&request).await?;
-    handle_daemon_response(response, "restart", "OK")
+    handle_daemon_response(response, verb, "OK")
+}
+
+fn project_outside_workspace(
+    target: &DaemonTarget,
+    config_path: &str,
+    verb: &str,
+) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{verb} failed: --project names a project of a workspace, and the daemon at {} serves only \
+         {config_path}; pass the workspace's socket with --socket. Without --project, this command \
+         acts on {config_path}",
+        target.socket().display()
+    )
+}
+
+/// What a stop found at a socket.
+enum StopOutcome {
+    /// Nothing answered there.
+    NotRunning,
+
+    /// A daemon was stopped. `lock` is what its socket's lock read while it still answered.
+    Stopped { lock: LockProbe },
 }
 
 async fn stop_daemon(target: &DaemonTarget) -> Result<()> {
+    if matches!(stop_running(target).await?, StopOutcome::NotRunning) {
+        // Idempotent: a stop that finds no daemon exits 0.
+        print_no_daemon(&NoDaemon::new(target), NoDaemonHint::Omit);
+    }
+
+    Ok(())
+}
+
+/// Ask the daemon at `target` to shut down, and wait for one that holds its lock to exit.
+async fn stop_running(target: &DaemonTarget) -> Result<StopOutcome> {
     let mut client = match Client::connect(target.socket()).await {
         Ok(c) => c,
         Err(e) if e.is_refusal() => return Err(e.into()),
-        Err(_) => {
-            // Idempotent: a stop that finds no daemon exits 0.
-            print_no_daemon(&NoDaemon::new(target), NoDaemonHint::Omit);
-            return Ok(());
-        }
+        Err(_) => return Ok(StopOutcome::NotRunning),
     };
+
+    // A daemon that answers while its lock is free takes none.
+    let lock = DaemonLock::probe(target.socket());
 
     // Read before the request. Once the daemon exits, the next one may already hold the lock.
     let holder = LockHolder::read(target.socket());
@@ -1799,10 +2007,122 @@ async fn stop_daemon(target: &DaemonTarget) -> Result<()> {
 
     // The daemon holds its socket's lock until it exits, so a start right after a stop has to
     // wait that long anyway. Waiting here makes the stop mean the daemon is gone.
-    match holder {
-        Some(holder) => wait_for_holder_exit(target.socket(), holder, stop_budget).await,
-        None => Ok(()),
+    if let Some(holder) = holder {
+        wait_for_holder_exit(target.socket(), holder, stop_budget).await?;
     }
+
+    Ok(StopOutcome::Stopped { lock })
+}
+
+/// A restart that failed, with what it left behind. It keeps the chain of its cause, so the error
+/// printer still finds that error's hint.
+#[derive(Debug)]
+struct RestartFailed {
+    cause: anyhow::Error,
+    outcome: &'static str,
+}
+
+impl fmt::Display for RestartFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}; {}", self.cause, self.outcome)
+    }
+}
+
+impl std::error::Error for RestartFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.cause.as_ref())
+    }
+}
+
+/// `zaz restart`: `zaz stop` followed by `zaz start`, with these differences.
+///
+/// - Every config has to pass `zaz check` before anything stops.
+/// - A stopped daemon that holds no lock has to give up its socket in time, or nothing starts.
+/// - With two or more configs it stops the workspace socket, where `zaz stop` takes one config.
+async fn restart_daemon(launch: &Launch) -> Result<()> {
+    check_before_restart(launch.configs())?;
+
+    let lock = stop_for_restart(&launch.target())
+        .await
+        .map_err(|cause| RestartFailed {
+            cause,
+            outcome: "no new daemon was started",
+        })?;
+
+    if let Err(cause) = launch.start().await {
+        if !confirm_no_daemon(launch.target().socket()).await {
+            return Err(cause);
+        }
+
+        let outcome = if lock == Some(LockProbe::Free) {
+            "no daemon is running, though the old one may still be stopping its services"
+        } else {
+            "no daemon is running"
+        };
+        return Err(RestartFailed { cause, outcome }.into());
+    }
+
+    Ok(())
+}
+
+/// Run the check of `zaz check` on every config, and report each one that fails it.
+fn check_before_restart(configs: &[PathBuf]) -> Result<()> {
+    let mut failed = false;
+    for config in configs {
+        let check = ConfigCheck::run(config)?;
+        if !check.is_valid() {
+            check.print_text();
+            failed = true;
+        }
+    }
+
+    if failed {
+        bail!("configuration validation failed; no daemon was stopped or started");
+    }
+
+    Ok(())
+}
+
+/// Stop the daemon a restart replaces, and leave its socket free for the next one. Returns what its
+/// lock read, or `None` when no daemon ran.
+async fn stop_for_restart(target: &DaemonTarget) -> Result<Option<LockProbe>> {
+    // Found before the request, so a file that replaces it reads as a new one.
+    let old_socket = SocketFile::find(target.socket());
+
+    let StopOutcome::Stopped { lock } = stop_running(target).await? else {
+        return Ok(None);
+    };
+
+    if lock == LockProbe::Free {
+        eprintln!(
+            "warning: the daemon that was asked to stop held no lock, as one from an older zaz does; \
+             it may still be stopping its services"
+        );
+    }
+
+    // The stop has already waited for a daemon that holds its lock.
+    if lock != LockProbe::Held {
+        if let Some(old_socket) = old_socket? {
+            wait_for_socket_release(target.socket(), old_socket).await?;
+        }
+    }
+
+    Ok(Some(lock))
+}
+
+/// Whether nothing serves `socket_path` and no daemon holds its lock. A start that failed has often
+/// just killed its daemon, which takes a moment to exit, so this looks for up to a second.
+async fn confirm_no_daemon(socket_path: &Path) -> bool {
+    for _ in 0..40 {
+        let unserved = matches!(Client::connect(socket_path).await, Err(e) if !e.is_refusal());
+        if unserved && DaemonLock::probe(socket_path) == LockProbe::Free {
+            return true;
+        }
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    false
 }
 
 async fn reload_config(target: &DaemonTarget) -> Result<()> {
@@ -1811,289 +2131,313 @@ async fn reload_config(target: &DaemonTarget) -> Result<()> {
     handle_daemon_response(response, "reload", "Configuration reloaded")
 }
 
-fn check_config(config_path: &Path, json_output: bool) -> Result<()> {
-    use serde::Serialize;
-    use zaz_config::{ConfigError, ValidationErrors};
+/// What `zaz check` found in one config file.
+struct ConfigCheck {
+    /// The config's absolute path, which every message names.
+    path: PathBuf,
+    loaded: Result<LoadedCheck, ConfigError>,
+}
 
-    #[derive(Serialize)]
-    struct CheckResult {
-        valid: bool,
-        path: String,
-        errors: Vec<CheckError>,
-        /// Sources check did not evaluate. They are never errors.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        not_evaluated: Option<NotEvaluated>,
-    }
+/// What `zaz check` looked at beyond the load of a config that loads.
+struct LoadedCheck {
+    env_files: EnvFileCheck,
 
-    #[derive(Serialize)]
-    struct NotEvaluated {
-        /// `env_file`s that do not exist, which check cannot tell from a mistyped path.
-        missing: Vec<MissingSource>,
-        /// `env_file`s that check leaves unopened, since opening them has side effects.
-        not_read: Vec<NotReadSource>,
-        /// `env_command`s that check never runs, since running them has side effects.
-        not_run: Vec<NotRunSource>,
-    }
+    /// The `env_command`s the config declares, which check never runs.
+    not_run: Vec<zaz_config::EnvCommandSource>,
+}
 
-    #[derive(Serialize)]
-    struct NotRunSource {
-        field: String,
-        command: String,
-    }
-
-    #[derive(Serialize)]
-    struct MissingSource {
-        field: String,
-        path: String,
-    }
-
-    #[derive(Serialize)]
-    struct NotReadSource {
-        field: String,
-        path: String,
-        reason: String,
-    }
-
-    #[derive(Serialize)]
-    struct CheckError {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        line: Option<usize>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        column: Option<usize>,
-        message: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        hint: Option<String>,
-        code: String,
-    }
-
-    // Helper to convert validation errors to CheckErrors
-    fn validation_errors_to_check_errors(errors: &ValidationErrors) -> Vec<CheckError> {
-        errors
-            .iter()
-            .map(|e| CheckError {
-                line: e.span.as_ref().map(|s| s.line),
-                column: e.span.as_ref().map(|s| s.column),
-                message: e.kind.to_string(),
-                hint: e.hint.clone(),
-                code: e.code().to_string(),
-            })
-            .collect()
-    }
-
-    fn check_failed(message: &str) -> Result<()> {
-        anyhow::bail!(message.to_string())
-    }
-
-    let config_path = &zaz_config::absolute_config_path(config_path)?;
-    let result = zaz_config::load(config_path);
-    match result {
-        Ok(config) => {
-            use yansi::Paint;
-
-            let env_files = check_env_files(&config, config_path);
-            let valid = env_files.errors.is_empty();
-            let not_run = zaz_config::env_command_sources(
+impl ConfigCheck {
+    fn run(config_path: &Path) -> Result<Self> {
+        let path = zaz_config::absolute_config_path(config_path)?;
+        let loaded = zaz_config::load(&path).map(|config| LoadedCheck {
+            env_files: check_env_files(&config, &path),
+            not_run: zaz_config::env_command_sources(
                 &config,
-                config_path.parent().unwrap_or(Path::new(".")),
-            );
+                path.parent().unwrap_or(Path::new(".")),
+            ),
+        });
 
-            if json_output {
-                let result = CheckResult {
-                    valid,
-                    path: config_path.display().to_string(),
-                    errors: env_files
-                        .errors
-                        .iter()
-                        .map(|e| CheckError {
-                            line: None,
-                            column: None,
-                            message: e.message(),
-                            hint: e.hint().map(str::to_string),
-                            code: e.code().to_string(),
-                        })
-                        .collect(),
-                    not_evaluated: Some(NotEvaluated {
-                        missing: env_files
-                            .missing
-                            .iter()
-                            .map(|e| MissingSource {
-                                field: e.field.clone(),
-                                path: e.path.display().to_string(),
-                            })
-                            .collect(),
-                        not_read: env_files
-                            .not_read
-                            .iter()
-                            .map(|n| NotReadSource {
-                                field: n.field.clone(),
-                                path: n.path.display().to_string(),
-                                reason: n.reason.to_string(),
-                            })
-                            .collect(),
-                        not_run: not_run
-                            .iter()
-                            .map(|source| NotRunSource {
-                                field: source.field.clone(),
-                                command: source.command.clone(),
-                            })
-                            .collect(),
-                    }),
-                };
+        Ok(Self { path, loaded })
+    }
 
-                println!("{}", serde_json::to_string(&result)?);
-                return if valid {
-                    Ok(())
+    fn is_valid(&self) -> bool {
+        matches!(&self.loaded, Ok(loaded) if loaded.env_files.errors.is_empty())
+    }
+
+    /// The error a failed check ends with.
+    fn failure(&self) -> &'static str {
+        match &self.loaded {
+            Ok(_) | Err(ConfigError::Validation(_)) => "configuration validation failed",
+            Err(_) => "configuration parse failed",
+        }
+    }
+
+    /// Print the findings for a reader: `OK` or each error, then what was not evaluated.
+    fn print_text(&self) {
+        use yansi::Paint;
+
+        let config_path = &self.path;
+        let valid = self.is_valid();
+
+        match &self.loaded {
+            Ok(LoadedCheck { env_files, not_run }) => {
+                if valid {
+                    println!("{}: {}", config_path.display(), "OK".green().bold());
                 } else {
-                    check_failed("configuration validation failed")
-                };
+                    for error in &env_files.errors {
+                        eprintln!(
+                            "{}: {}: {}",
+                            config_path.display().bold(),
+                            "error".red().bold(),
+                            error.message()
+                        );
+
+                        if let Some(hint) = error.hint() {
+                            eprintln!("               {}: {}", "hint".cyan().bold(), hint);
+                        }
+                        eprintln!();
+                    }
+
+                    let count = env_files.errors.len();
+                    let plural = if count == 1 { "error" } else { "errors" };
+                    eprintln!(
+                        "{} {} {} in {}",
+                        "Found".red().bold(),
+                        count.red().bold(),
+                        plural.red().bold(),
+                        config_path.display().bold()
+                    );
+                }
+
+                if !env_files.missing.is_empty() {
+                    let missing: Vec<String> = env_files
+                        .missing
+                        .iter()
+                        .map(|e| format!("{} {}", e.field, e.path.display()))
+                        .collect();
+                    eprintln!("note: not evaluated, file missing: {}", missing.join(", "));
+                }
+
+                if !env_files.not_read.is_empty() {
+                    let not_read: Vec<String> = env_files
+                        .not_read
+                        .iter()
+                        .map(|n| format!("{} {} ({})", n.field, n.path.display(), n.reason))
+                        .collect();
+                    eprintln!("note: not evaluated, not read: {}", not_read.join(", "));
+                }
+
+                if !not_run.is_empty() {
+                    let not_run: Vec<String> = not_run
+                        .iter()
+                        .map(|source| format!("{} `{}`", source.field, source.command))
+                        .collect();
+                    eprintln!("note: not evaluated, not run: {}", not_run.join(", "));
+                }
             }
 
-            if valid {
-                println!("{}: {}", config_path.display(), "OK".green().bold());
-            } else {
-                for error in &env_files.errors {
-                    eprintln!(
-                        "{}: {}: {}",
-                        config_path.display().bold(),
-                        "error".red().bold(),
-                        error.message()
-                    );
+            Err(ConfigError::Validation(validation_errors)) => {
+                let error_count = validation_errors.len();
 
-                    if let Some(hint) = error.hint() {
+                // Pretty print each error with colors
+                for error in validation_errors.iter() {
+                    // Format: "path:line:column: error: message" or "path: error: message"
+                    if let Some(span) = &error.span {
+                        eprint!(
+                            "{}:{}:{}: ",
+                            config_path.display().bold(),
+                            span.line.cyan(),
+                            span.column.cyan()
+                        );
+                    } else {
+                        eprint!("{}: ", config_path.display().bold());
+                    }
+                    eprintln!("{}: {}", "error".red().bold(), error.kind);
+
+                    if let Some(hint) = &error.hint {
                         eprintln!("               {}: {}", "hint".cyan().bold(), hint);
                     }
                     eprintln!();
                 }
 
-                let count = env_files.errors.len();
-                let plural = if count == 1 { "error" } else { "errors" };
+                let plural = if error_count == 1 { "error" } else { "errors" };
                 eprintln!(
                     "{} {} {} in {}",
                     "Found".red().bold(),
-                    count.red().bold(),
+                    error_count.red().bold(),
                     plural.red().bold(),
                     config_path.display().bold()
                 );
             }
 
-            if !env_files.missing.is_empty() {
-                let missing: Vec<String> = env_files
-                    .missing
-                    .iter()
-                    .map(|e| format!("{} {}", e.field, e.path.display()))
-                    .collect();
-                eprintln!("note: not evaluated, file missing: {}", missing.join(", "));
+            Err(e) => {
+                // Non-validation errors (parse errors, IO errors, etc.)
+                eprintln!(
+                    "{}: {}: {}",
+                    config_path.display().bold(),
+                    "error".red().bold(),
+                    e
+                );
+                eprintln!(
+                    "\n{} in {}",
+                    "Found 1 error".red().bold(),
+                    config_path.display().bold()
+                );
             }
-
-            if !env_files.not_read.is_empty() {
-                let not_read: Vec<String> = env_files
-                    .not_read
-                    .iter()
-                    .map(|n| format!("{} {} ({})", n.field, n.path.display(), n.reason))
-                    .collect();
-                eprintln!("note: not evaluated, not read: {}", not_read.join(", "));
-            }
-
-            if !not_run.is_empty() {
-                let not_run: Vec<String> = not_run
-                    .iter()
-                    .map(|source| format!("{} `{}`", source.field, source.command))
-                    .collect();
-                eprintln!("note: not evaluated, not run: {}", not_run.join(", "));
-            }
-
-            if valid {
-                Ok(())
-            } else {
-                check_failed("configuration validation failed")
-            }
-        }
-
-        Err(ConfigError::Validation(ref validation_errors)) => {
-            use yansi::Paint;
-
-            let error_count = validation_errors.len();
-
-            if json_output {
-                let result = CheckResult {
-                    valid: false,
-                    path: config_path.display().to_string(),
-                    errors: validation_errors_to_check_errors(validation_errors),
-                    not_evaluated: None,
-                };
-
-                println!("{}", serde_json::to_string(&result)?);
-                return check_failed("configuration validation failed");
-            }
-
-            // Pretty print each error with colors
-            for error in validation_errors.iter() {
-                // Format: "path:line:column: error: message" or "path: error: message"
-                if let Some(span) = &error.span {
-                    eprint!(
-                        "{}:{}:{}: ",
-                        config_path.display().bold(),
-                        span.line.cyan(),
-                        span.column.cyan()
-                    );
-                } else {
-                    eprint!("{}: ", config_path.display().bold());
-                }
-                eprintln!("{}: {}", "error".red().bold(), error.kind);
-
-                if let Some(hint) = &error.hint {
-                    eprintln!("               {}: {}", "hint".cyan().bold(), hint);
-                }
-                eprintln!();
-            }
-
-            let plural = if error_count == 1 { "error" } else { "errors" };
-            eprintln!(
-                "{} {} {} in {}",
-                "Found".red().bold(),
-                error_count.red().bold(),
-                plural.red().bold(),
-                config_path.display().bold()
-            );
-            check_failed("configuration validation failed")
-        }
-
-        Err(e) => {
-            use yansi::Paint;
-
-            // Non-validation errors (parse errors, IO errors, etc.)
-            if json_output {
-                let result = CheckResult {
-                    valid: false,
-                    path: config_path.display().to_string(),
-                    errors: vec![CheckError {
-                        line: None,
-                        column: None,
-                        message: e.to_string(),
-                        hint: None,
-                        code: e.code().to_string(),
-                    }],
-                    not_evaluated: None,
-                };
-
-                println!("{}", serde_json::to_string(&result)?);
-                return check_failed("configuration parse failed");
-            }
-
-            eprintln!(
-                "{}: {}: {}",
-                config_path.display().bold(),
-                "error".red().bold(),
-                e
-            );
-            eprintln!(
-                "\n{} in {}",
-                "Found 1 error".red().bold(),
-                config_path.display().bold()
-            );
-            check_failed("configuration parse failed")
         }
     }
+
+    /// Print the findings as one JSON object, for tooling.
+    fn print_json(&self) -> Result<()> {
+        use serde::Serialize;
+        use zaz_config::ValidationErrors;
+
+        #[derive(Serialize)]
+        struct CheckResult {
+            valid: bool,
+            path: String,
+            errors: Vec<CheckError>,
+            /// Sources check did not evaluate. They are never errors.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            not_evaluated: Option<NotEvaluated>,
+        }
+
+        #[derive(Serialize)]
+        struct NotEvaluated {
+            /// `env_file`s that do not exist, which check cannot tell from a mistyped path.
+            missing: Vec<MissingSource>,
+            /// `env_file`s that check leaves unopened, since opening them has side effects.
+            not_read: Vec<NotReadSource>,
+            /// `env_command`s that check never runs, since running them has side effects.
+            not_run: Vec<NotRunSource>,
+        }
+
+        #[derive(Serialize)]
+        struct NotRunSource {
+            field: String,
+            command: String,
+        }
+
+        #[derive(Serialize)]
+        struct MissingSource {
+            field: String,
+            path: String,
+        }
+
+        #[derive(Serialize)]
+        struct NotReadSource {
+            field: String,
+            path: String,
+            reason: String,
+        }
+
+        #[derive(Serialize)]
+        struct CheckError {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            line: Option<usize>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            column: Option<usize>,
+            message: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            hint: Option<String>,
+            code: String,
+        }
+
+        // Helper to convert validation errors to CheckErrors
+        fn validation_errors_to_check_errors(errors: &ValidationErrors) -> Vec<CheckError> {
+            errors
+                .iter()
+                .map(|e| CheckError {
+                    line: e.span.as_ref().map(|s| s.line),
+                    column: e.span.as_ref().map(|s| s.column),
+                    message: e.kind.to_string(),
+                    hint: e.hint.clone(),
+                    code: e.code().to_string(),
+                })
+                .collect()
+        }
+
+        let path = self.path.display().to_string();
+        let result = match &self.loaded {
+            Ok(LoadedCheck { env_files, not_run }) => CheckResult {
+                valid: self.is_valid(),
+                path,
+                errors: env_files
+                    .errors
+                    .iter()
+                    .map(|e| CheckError {
+                        line: None,
+                        column: None,
+                        message: e.message(),
+                        hint: e.hint().map(str::to_string),
+                        code: e.code().to_string(),
+                    })
+                    .collect(),
+                not_evaluated: Some(NotEvaluated {
+                    missing: env_files
+                        .missing
+                        .iter()
+                        .map(|e| MissingSource {
+                            field: e.field.clone(),
+                            path: e.path.display().to_string(),
+                        })
+                        .collect(),
+                    not_read: env_files
+                        .not_read
+                        .iter()
+                        .map(|n| NotReadSource {
+                            field: n.field.clone(),
+                            path: n.path.display().to_string(),
+                            reason: n.reason.to_string(),
+                        })
+                        .collect(),
+                    not_run: not_run
+                        .iter()
+                        .map(|source| NotRunSource {
+                            field: source.field.clone(),
+                            command: source.command.clone(),
+                        })
+                        .collect(),
+                }),
+            },
+            Err(ConfigError::Validation(validation_errors)) => CheckResult {
+                valid: false,
+                path,
+                errors: validation_errors_to_check_errors(validation_errors),
+                not_evaluated: None,
+            },
+            Err(e) => CheckResult {
+                valid: false,
+                path,
+                errors: vec![CheckError {
+                    line: None,
+                    column: None,
+                    message: e.to_string(),
+                    hint: None,
+                    code: e.code().to_string(),
+                }],
+                not_evaluated: None,
+            },
+        };
+
+        println!("{}", serde_json::to_string(&result)?);
+        Ok(())
+    }
+}
+
+fn check_config(config_path: &Path, json_output: bool) -> Result<()> {
+    let check = ConfigCheck::run(config_path)?;
+    if json_output {
+        check.print_json()?;
+    } else {
+        check.print_text();
+    }
+
+    if !check.is_valid() {
+        bail!(check.failure());
+    }
+
+    Ok(())
 }
 
 /// What `zaz check` found in the `env_file`s a config declares.
@@ -2158,10 +2502,11 @@ fn generate_man(command: Option<&str>) -> Result<()> {
     let (cmd, title) = match command {
         None => (root, bin_name),
         Some(name) => {
-            let title = format!("{bin_name}-{name}");
             let Some(sub) = root.find_subcommand(name) else {
                 bail!("unknown subcommand: {name}");
             };
+            // `name` may be an alias. The page is titled for the command itself.
+            let title = format!("{bin_name}-{}", sub.get_name());
             (sub.clone(), title)
         }
     };
@@ -2231,6 +2576,8 @@ pub(crate) fn build_daemon_args(
         })?));
     }
 
+    // The old name of `run-daemon`. A supervisor or client can launch a binary of another version
+    // than its own, in either direction, and every version knows this one.
     args.push(OsString::from("daemon"));
     args.push(OsString::from("--quiet"));
 
@@ -2483,6 +2830,7 @@ async fn run_tui(
 mod tests {
     use super::*;
     use anyhow::Result;
+    use clap::Parser;
     use std::path::PathBuf;
     use std::time::Duration;
     use tempfile::TempDir;
@@ -2549,7 +2897,9 @@ mod tests {
     fn at_most_one_config_rejects_multiple() {
         let configs = vec![PathBuf::from("a/zaz.toml"), PathBuf::from("b/zaz.toml")];
         let err = at_most_one_config(&configs).unwrap_err();
-        assert!(err.to_string().contains("only supported by `zaz start`"));
+        assert!(err
+            .to_string()
+            .contains("only supported by `zaz start` and `zaz restart`"));
     }
 
     #[test]
@@ -3011,7 +3361,7 @@ mod tests {
         Ok(())
     }
 
-    /// `zaz`, `zaz task`, `zaz daemon`, `zaz start`, `zaz check`, and
+    /// `zaz`, `zaz run-tasks`, `zaz run-daemon`, `zaz start`, `zaz check`, and
     /// `zaz mcp --autostart` all route their config through this one call.
     ///
     /// Bare `zaz` opens a TUI and never terminates on its own, so this is the

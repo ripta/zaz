@@ -182,7 +182,7 @@ pub struct App {
 ///
 /// It follows the MCP server's too-old-daemon text. The status line cuts it short, so it leads
 /// with the risk and the fix, then points to `docs/tui.md`, which holds the same text.
-pub const LEGACY_NOTICE: &str = "The log view can miss log lines, because the running daemon is older than this zaz. Run `zaz stop`, then `zaz start`, to replace it. That stops the running services. See \"Reduced mode against an older daemon\" in docs/tui.md. The reduced mode can miss a line with the same timestamp as the newest one shown, a line that reaches the store after a later-stamped one, and a burst of more than 500 lines between two polls. A SQLite write failure leaves the view still, with no error. A cleared view shows no new lines once retention holds the count flat.";
+pub const LEGACY_NOTICE: &str = "The log view can miss log lines, because the running daemon is older than this zaz. Run `zaz restart` to replace it. That stops the running services. See \"Reduced mode against an older daemon\" in docs/tui.md. The reduced mode can miss a line with the same timestamp as the newest one shown, a line that reaches the store after a later-stamped one, and a burst of more than 500 lines between two polls. A SQLite write failure leaves the view still, with no error. A cleared view shows no new lines once retention holds the count flat.";
 
 /// The status bar's lasting mark of legacy mode. The notice expires, and this does not.
 pub const LEGACY_MARKER: &str = "reduced log mode: older daemon";
@@ -1638,7 +1638,7 @@ mod tests {
             "more than 500 lines between two polls",
             "SQLite write failure leaves the view still, with no error",
             "cleared view shows no new lines once retention holds the count flat",
-            "`zaz stop`, then `zaz start`",
+            "Run `zaz restart` to replace it",
             "stops the running services",
         ] {
             assert!(LEGACY_NOTICE.contains(part), "the notice lacks: {part}");

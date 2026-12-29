@@ -89,7 +89,7 @@ fn spawned_by(group: &zaz_config::Group, kind: RunKind) -> Vec<SpawnedProcess> {
             name: task.name().to_string(),
             command: task.command.clone(),
         });
-    // `zaz task` starts no service.
+    // `zaz run-tasks` starts no service.
     let services = group
         .services
         .iter()
@@ -716,7 +716,7 @@ mod tests {
         );
     }
 
-    /// A group of services spawns nothing under `zaz task`.
+    /// A group of services spawns nothing under `zaz run-tasks`.
     #[test]
     fn a_run_that_spawned_nothing_has_no_duration() {
         let config = group(&[], &[("web", "web")]);
@@ -734,7 +734,7 @@ mod tests {
     }
 
     /// The newest daemon run failed before its service spawned. Catches its own shorter set
-    /// standing for the daemon runs, which would then merge with the `zaz task` set.
+    /// standing for the daemon runs, which would then merge with the `zaz run-tasks` set.
     #[test]
     fn with_no_current_definition_each_kind_takes_its_newest_whole_set() {
         use RunEnd::{Failed, Ready};

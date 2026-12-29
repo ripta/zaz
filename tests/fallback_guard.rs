@@ -100,11 +100,15 @@ fn assert_refused(what: &str, output: &Output, dir: &Path) {
 
 const COMMANDS: &[&[&str]] = &[
     &["status"],
+    &["show-env"],
     &["env"],
     &["restart"],
+    &["restart-group", "--all"],
+    &["restart-process", "g", "p"],
     &["reload"],
     &["stop"],
     &["start"],
+    &["run-daemon"],
     &["daemon"],
     &["mcp", "--autostart"],
     &[],
@@ -260,12 +264,18 @@ fn a_missing_socket_is_still_no_daemon() {
         let socket = fixture.fallback.join("x.sock");
         let socket = socket.to_str().unwrap();
 
-        for (command, code) in [("status", 3), ("stop", 0), ("restart", 1)] {
-            let output = fixture.run_with_home(&["--socket", socket, command]);
+        for (command, code) in [
+            (&["status"][..], 3),
+            (&["stop"], 0),
+            (&["restart-group", "--all"], 1),
+        ] {
+            let mut args = vec!["--socket", socket];
+            args.extend_from_slice(command);
+            let output = fixture.run_with_home(&args);
             let text = stdout_string(&output) + &stderr_string(&output);
 
-            assert_eq!(output.status.code(), Some(code), "{command}: {text}");
-            assert!(text.contains("no daemon running"), "{command}: {text}");
+            assert_eq!(output.status.code(), Some(code), "{command:?}: {text}");
+            assert!(text.contains("no daemon running"), "{command:?}: {text}");
         }
     }
 }

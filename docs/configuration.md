@@ -79,7 +79,7 @@ Global settings that apply to the whole config.
 | `shell` | string | unset | Shell used to run task/service commands. Falls back to `$SHELL` when unset. `env_command` falls back to `/bin/sh` instead. |
 | `debounce` | duration | `100ms` | File-change batching window. Alias: `debounce_ms`. |
 | `log_format` | enum | `pretty` | Log output format. See [`log_format`](#log_format) below. |
-| `name` | string | the config directory's name | The project's name in a [workspace](mcp.md#workspace-supervisor), as in `project/group`. Must be non-empty, hold no `/`, and be unique in the workspace. Only a workspace uses it. |
+| `name` | string | the config directory's name | The project's name in a [workspace](mcp.md#workspace-supervisor), as in `project/group` or [`--project`](cli.md#workspace-projects). Must be non-empty, hold no `/`, and be unique in the workspace. Only a workspace uses it. |
 | `env_file` | string | unset | `KEY=VALUE` file loaded into every process. See [Environment loading](#environment-loading). |
 | `env_command` | string | unset | Command whose JSON output is loaded into every process. |
 | `env_watch` | array of string | empty | Files whose changes re-run `env_command`. Requires `env_command`. |
@@ -142,7 +142,7 @@ is left out, even when both were saved together.
 
 A run that no file change started has no changed files. The three then cover
 every file that the group's `patterns` and `ignore` select. That holds at
-startup, in `zaz task`, and on a reload, a change to a watched environment
+startup, in `zaz run-tasks`, and on a reload, a change to a watched environment
 source, a manual restart, or a restart that a dependency causes. So
 `go test ${zaz:dirs}` tests every directory with Go files at startup, and the
 changed directories after a save. The exception is a rerun of a task that a
@@ -202,7 +202,7 @@ should react when those files change.
 |-------|------|---------|-------|
 | `name` | string | required | Unique within the config; non-empty. |
 | `patterns` | array of glob | empty | Globs that select files to watch. |
-| `ignore` | array of glob | empty | Globs that exclude files from `patterns`, on top of the [default ignores](cli.md#zaz-ignores). |
+| `ignore` | array of glob | empty | Globs that exclude files from `patterns`, on top of the [default ignores](cli.md#zaz-list-default-ignores). |
 | `depends_on` | array of string | empty | Names of other groups that must be `Ready` before this one starts or restarts. See [Dependency order](#dependency-order). |
 | `working_dir` | string | unset | CWD for tasks/services; defaults to the config file's directory. A relative path resolves against the config directory. |
 | `env` | table | empty | Environment variables merged into every task and service in the group. |
@@ -225,7 +225,7 @@ config directory, so a pattern for a file outside it never fires.
 A group's `ignore` narrows only its own `patterns`. Another group whose
 `patterns` match the file still runs.
 
-The [default ignores](cli.md#zaz-ignores) apply to every group as well. They
+The [default ignores](cli.md#zaz-list-default-ignores) apply to every group as well. They
 cover version control directories, `node_modules/`, `target/`, and editor swap
 and backup files. A pattern that names such a file still never fires. They are
 tested only against the path below the config directory, so a project may itself
@@ -249,7 +249,7 @@ env = { GOFLAGS = "-mod=readonly" }
 `depends_on` orders a restart the way it orders a start. A group behind a
 restarting group restarts once. It does so after every dependency of its own
 that is restarting is `Ready` again. That holds for a file change, for
-`zaz restart <group>`, and for a restart of one service. It holds with or
+`zaz restart-group <group>`, and for a restart of one service. It holds with or
 without tasks or a `ready_check`.
 
 Say `b` depends on `a`, and `c` depends on both. A save restarts `a`. `b`
@@ -257,17 +257,17 @@ restarts once `a` is `Ready`. `c` restarts once, after `b` is `Ready`. A build
 task in `b` does not change that order.
 
 A dependency counts as restarting from the trigger, such as a save or a
-`zaz restart`. So does every group behind it. A group that has not started does
+`zaz restart-group`. So does every group behind it. A group that has not started does
 not start while a group it lists is restarting.
 
-A restart by name is different. `zaz restart <group>` acts at once, whatever
+A restart by name is different. `zaz restart-group <group>` acts at once, whatever
 state the dependencies are in. So does a restart of one service, once its group
 has started its services.
 
 A restart reaches every group that has begun, whatever its status. A group has
 begun once one of its tasks has run or its services have been started. A group
 with neither tasks nor services begins once it reads `Ready`. A restart also
-reaches a group that `zaz restart` with no group skipped while its services
+reaches a group that `zaz restart-group --all` skipped while its services
 still run. A group that was skipped at startup stays skipped.
 
 A restarted group runs its startup tasks and then restarts its services. It
@@ -300,7 +300,7 @@ save that matches a group and a group behind it works the same way.
 
 A dependency can fail to come back. Its tasks fail, its `ready_check` times
 out, or its service cannot spawn. A group that has begun and waits for it is
-not skipped, except under `zaz restart` with no group. That command makes
+not skipped, except under `zaz restart-group --all`. That command makes
 dependent groups wait as at startup, so the failure marks them `Skipped`. Their
 old services keep running, and their restarts stay waiting.
 
@@ -311,17 +311,17 @@ named with the group that failed behind it, as in
 only `which was skipped` once no group behind it is failed.
 
 The restart goes out once the dependency is `Ready` again. A save that fixes
-`b`, a `zaz restart`, or a reload that rebuilds `b` can get it there. If
+`b`, a `zaz restart-group`, or a reload that rebuilds `b` can get it there. If
 `b` reads `Failed` from a task run, its tasks have to pass. Restarting its
 service is not enough.
 
 Once no other dependency is restarting, the waiting group holds up no group
 behind it. A change that was waiting runs then, and later changes run at once.
 
-To restart a waiting group sooner, run `zaz restart <group>`, call the
+To restart a waiting group sooner, run `zaz restart-group <group>`, call the
 `zaz_restart_group` MCP tool, or press `r` on the group in the TUI's Full
-style. For one service, call the `zaz_restart_process` MCP tool, or press `r`
-on the process in the TUI. The CLI has no command for one service. None of
+style. For one service, run `zaz restart-process <group> <service>`, call the
+`zaz_restart_process` MCP tool, or press `r` on the process in the TUI. None of
 these cancels what waits. The waiting restart and any waiting change still
 follow.
 
@@ -345,7 +345,7 @@ Tasks run to completion. Each task lives inside a group.
 | `command` | string | required | Shell command to run; non-empty. |
 | `on_change_only` | bool | `false` | When `true`, the task does not run on initial startup or on a group restart. A file change runs it, and so does a restart of the task itself. A [manual restart](#restarting-a-running-task) that stops a running one reruns it. |
 | `run_timeout` | string or duration | inherits | Time limit of a run. Takes `"auto"` or a duration. Unset takes the `[settings]` value. See [Time limits](#time-limits). |
-| `silence` | enum | `none` | Which output streams to hide from displays. Hidden lines stay in the log store, and the API returns them. `zaz task` prints them if the task fails. See [`Silence`](#silence). |
+| `silence` | enum | `none` | Which output streams to hide from displays. Hidden lines stay in the log store, and the API returns them. `zaz run-tasks` prints them if the task fails. See [`Silence`](#silence). |
 | `working_dir` | string | inherits | Overrides the group's `working_dir` for this task. A relative path resolves against the config directory. |
 | `env` | table | empty | Per-task variables; merged on top of the group's `env`. |
 | `env_file` | string | unset | `KEY=VALUE` file loaded into this task. |
@@ -440,7 +440,7 @@ the run ends or is stopped at its limit. A
 [manual restart](#restarting-a-running-task) does stop a run. Run time counts
 only while the machine is awake.
 
-[`zaz task`](cli.md#zaz-task) applies the same limits.
+[`zaz run-tasks`](cli.md#zaz-run-tasks) applies the same limits.
 
 #### Changing the limit of a run in flight
 
@@ -484,9 +484,9 @@ change stops nothing. It queues one rerun behind the run.
 
 | Restart | Task runs it stops |
 |---------|--------------------|
-| `zaz restart <group>`, `zaz_restart_group`, or `r` on the group in the TUI's Full style | Every run in that group. |
-| `zaz restart`, `zaz_restart_all`, or `R` | Every run. |
-| `zaz_restart_process`, or `r` on the task in the TUI | That task's run. |
+| `zaz restart-group <group>`, `zaz_restart_group`, or `r` on the group in the TUI's Full style | Every run in that group. |
+| `zaz restart-group --all`, `zaz_restart_all`, or `R` | Every run. |
+| `zaz restart-process`, `zaz_restart_process`, or `r` on the task in the TUI | That task's run. |
 
 That includes a running `on_change_only` task. An idle one still does not run
 on a restart of its group or of every group. The groups behind a restarted
@@ -507,7 +507,7 @@ duration. The group does not settle on the stopped run. It settles when the reru
 services start or restart after that. The rerun's `${zaz:files}` names the
 files of the stopped run, and of any rerun that was queued behind it.
 
-`zaz restart` with no group, `zaz_restart_all`, and `R` stop every run at once.
+`zaz restart-group --all`, `zaz_restart_all`, and `R` stop every run at once.
 A group with a `depends_on` then waits for its dependencies, and reruns its
 stopped tasks when it is released. When the group is skipped instead, such a
 task stays `Pending` until it runs again. A reload that keeps the task keeps
@@ -587,11 +587,11 @@ service spawns when the hook ends. The hook has no timeout. A hook that hangs
 holds its service, and every service chained after it in the same apply, until
 the hook ends. The service's own log says what a held start waits on, for
 example `waiting to start: 'db' in group 'app' is running its cleanup
-command`. A hung hook ends when its start is replaced. `zaz restart <group>`
+command`. A hung hook ends when its start is replaced. `zaz restart-group <group>`
 replaces the starts of every service in the group, which kills the hung hook
 and runs it again. If the hook is still hung, the chain waits behind it again.
-The `zaz_restart_process` MCP tool, and `r` on the selected process in the
-TUI, restart one service. That kills only that service's hook and frees the
+`zaz restart-process`, the `zaz_restart_process` MCP tool, and `r` on the
+selected process in the TUI restart one service. That kills only that service's hook and frees the
 starts chained behind it. A stop, a reload that rebuilds the group, and a
 daemon shutdown also kill the hook.
 
@@ -745,7 +745,7 @@ work. A check that runs out its window makes its group `Failed` and every group
 waiting behind it `Skipped`, unless an owed restart holds that result back, as
 described below. A crash respawn after the group reached `Ready` is covered
 below. A running group that waits to restart behind a
-failed group is not skipped, except under `zaz restart` with no group. That
+failed group is not skipped, except under `zaz restart-group --all`. That
 command marks it `Skipped` while its old services keep running, and its restart
 stays waiting.
 
@@ -906,13 +906,16 @@ ask for by name.
 
 | Restart | CLI | MCP tool | TUI |
 |---------|-----|----------|-----|
-| One group | `zaz restart <group>` | `zaz_restart_group` | `r` on the group, in the Full style |
-| Every group | `zaz restart` | `zaz_restart_all` | `R` |
-| One service | none | `zaz_restart_process` | `r` on the service |
+| One group | `zaz restart-group <group>` | `zaz_restart_group` | `r` on the group, in the Full style |
+| Every group | `zaz restart-group --all` | `zaz_restart_all` | `R` |
+| One service | `zaz restart-process <group> <service>` | `zaz_restart_process` | `r` on the service |
 
-The CLI has no command for one service. A group restart runs the group's startup
-tasks first, with any [rerun it owes](#restarting-a-running-task). The service
-restarts once they pass, without a hold.
+In a workspace, the CLI names the project as `<project>/<group>` or with
+[`--project`](cli.md#workspace-projects).
+
+A group restart runs the group's startup tasks first, with any
+[rerun it owes](#restarting-a-running-task). The service restarts once they
+pass, without a hold.
 
 These are held: a restart from a file change, a restart that a dependency
 caused, and the service restart that follows a restart of one task. Restarting a
@@ -988,9 +991,9 @@ See [Relative `working_dir`](#relative-working_dir) and [Schema validation polic
 The hook commands run in their service's environment. Those are `ready_check`, `stop_command`, `kill_command`, and
 `cleanup_command`. They need no field of their own.
 
-`zaz env` and the `zaz_env` MCP tool show which variable names the running config loaded and from which source. They
-never show values. See [cli.md](cli.md#zaz-env) and [mcp.md](mcp.md). During a reload or a start, they show the
-environment as the apply began, since the new one takes effect once it commits.
+`zaz show-env` and the `zaz_env` MCP tool show which variable names the running config loaded and from which source.
+They never show values. See [cli.md](cli.md#zaz-show-env) and [mcp.md](mcp.md). During a reload or a start, they show
+the environment as the apply began, since the new one takes effect once it commits.
 
 ### When sources load
 
@@ -1063,7 +1066,7 @@ The base keeps these variables from the daemon's environment:
 
 Every other inherited variable is dropped at a level that uses `env_command`. That includes `KUBECONFIG` and
 `AWS_PROFILE` from the shell that launched the daemon. zaz logs the dropped names at info level, once per load and
-per level. It never logs values. `zaz env` lists them too.
+per level. It never logs values. `zaz show-env` lists them too.
 
 `env_passthrough` in `[settings]` adds names to the base. An entry is a variable name or a `PREFIX_*` pattern.
 
@@ -1217,7 +1220,7 @@ that rewrote the same bytes, or a bare `touch` leaves the environment alone and 
 an evaluation still covers every variable.
 
 When a watched refresh fails, the running environment stays in place. The failure shows as `env_refresh_error` in
-`zaz status`, the TUI, and `zaz env`, until a refresh succeeds. A save of code files in the same batch still runs
+`zaz status`, the TUI, and `zaz show-env`, until a refresh succeeds. A save of code files in the same batch still runs
 against the running environment.
 
 ### Things to know
@@ -1237,7 +1240,7 @@ against the running environment.
   own. Two members that share an `.envrc` can write the same `.direnv/` cache at once. So can your shell and zaz.
   zaz serializes only the evaluations inside one daemon.
 - **A missing `.envrc` reads as an empty environment.** `direnv export json` in a directory with no `.envrc` exits 0
-  with no output. A typo in `working_dir` therefore loads nothing. `zaz env` lists the source with `produced no
+  with no output. A typo in `working_dir` therefore loads nothing. `zaz show-env` lists the source with `produced no
   keys`. That is the signal to look for.
 - **An MCP reload can outlast the host's tool timeout.** `zaz_reload_config` waits for the evaluation. A cold Nix run
   can exceed a host's limit, so the agent sees a failed call for a reload that went through. `zaz_status` and `zaz_env`
@@ -1304,7 +1307,7 @@ not make the daemon busy.
 
 Controls which output streams a process hides from displays. A silenced line is
 still kept in the log store with a `silenced` mark, and the API returns it. The
-TUI and a foreground daemon's console leave it out. So does `zaz task`, unless
+TUI and a foreground daemon's console leave it out. So does `zaz run-tasks`, unless
 the task fails. See [Silenced lines](cli.md#silenced-lines) for how API readers
 see the mark.
 
@@ -1326,16 +1329,16 @@ footer of a hook, and every line the daemon writes itself, are never silenced.
 A reload that changes only `silence` applies to a running service's later
 lines. A running task keeps the value it started with.
 
-A task under `zaz task` that fails prints its silenced lines after it exits,
+A task under `zaz run-tasks` that fails prints its silenced lines after it exits,
 under a header naming the task and its group. The lines are the newest ones that
 fit under [`hot_memory_limit`](user-configuration.md#log_storage), and the
 header says how many older lines were dropped. A task that passes, or one stopped
-because `zaz task` received a signal, prints none of its silenced lines.
+because `zaz run-tasks` received a signal, prints none of its silenced lines.
 
-With `backend = "sqlite"`, the silenced lines of a passing `zaz task` run stay
+With `backend = "sqlite"`, the silenced lines of a passing `zaz run-tasks` run stay
 in the log store. Read them with a paginated read, one that sets `offset`,
 `limit`, or `search`, from a daemon on the same config. With the default
-`memory` backend they are gone when `zaz task` exits.
+`memory` backend they are gone when `zaz run-tasks` exits.
 
 ### `Signal`
 
@@ -1360,7 +1363,7 @@ is `SIGTERM`.
 | `plain` | Plain-text log lines without structured fields. |
 | `json` | Newline-delimited JSON; one event per line. |
 
-The format covers the console of `zaz daemon` and `zaz task`, and their
+The format covers the console of `zaz run-daemon` and `zaz run-tasks`, and their
 `--log-file`. It also covers the `--log-file` of the TUI and of `zaz start`.
 Every other command logs as `pretty`.
 

@@ -285,7 +285,7 @@ fn a_zaz_toml_typo_leaves_the_daemon_up_and_a_fix_plus_reload_recovers_it() {
     let status = project.wait_status("Load error:", Duration::from_secs(10));
     assert!(status.contains("parse_error"), "{status}");
 
-    let restart = project.run(&["restart"]);
+    let restart = project.run(&["restart-group", "--all"]);
     assert_ne!(restart.status.code(), Some(0));
     assert!(
         stderr_string(&restart).contains("first_load_failed"),
@@ -331,7 +331,7 @@ fn requests_during_starting_answer_or_say_why_not() {
     let start = project.spawn(&["start"]);
     project.wait_status("Daemon Status: Starting", Duration::from_secs(10));
 
-    let restart = project.run(&["restart"]);
+    let restart = project.run(&["restart-group", "--all"]);
     assert_ne!(restart.status.code(), Some(0));
     assert!(
         stderr_string(&restart).contains("daemon_starting"),
@@ -339,7 +339,7 @@ fn requests_during_starting_answer_or_say_why_not() {
         stderr_string(&restart)
     );
 
-    let restart_group = project.run(&["restart", "app"]);
+    let restart_group = project.run(&["restart-group", "app"]);
     assert!(stderr_string(&restart_group).contains("daemon_starting"));
 
     project.feed("A=1\n");

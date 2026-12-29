@@ -58,6 +58,14 @@ fn regenerate(original: &str) -> Result<String> {
 fn render_command(cmd: &Command, is_root: bool) -> String {
     let mut out = String::new();
 
+    let aliases: Vec<String> = cmd
+        .get_visible_aliases()
+        .map(|alias| format!("`{alias}`"))
+        .collect();
+    if !aliases.is_empty() {
+        out.push_str(&format!("Alias: {}\n\n", aliases.join(", ")));
+    }
+
     let positionals: Vec<&Arg> = cmd.get_positionals().collect();
     let options: Vec<&Arg> = cmd
         .get_arguments()
@@ -258,6 +266,20 @@ mod tests {
         assert!(body.contains("**Positional arguments**"));
         assert!(body.contains("`GROUP`"));
         assert!(body.contains("group name"));
+    }
+
+    /// A command with no arguments returns early, and must still name its alias.
+    #[test]
+    fn render_command_names_visible_aliases_only() {
+        let bare = Command::new("demo").visible_alias("d").alias("old");
+        let with_argument = bare.clone().arg(Arg::new("group").value_name("GROUP"));
+
+        for cmd in [bare, with_argument] {
+            let body = render_command(&cmd, false);
+
+            assert!(body.starts_with("Alias: `d`\n\n"), "{body}");
+            assert!(!body.contains("old"), "{body}");
+        }
     }
 
     #[test]

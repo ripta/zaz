@@ -228,7 +228,7 @@ mod tests {
         assert_eq!(titles(&shown), ["zaz: Ready"]);
     }
 
-    /// `zaz task` has no tick, so the wait for its tasks has to send it.
+    /// `zaz run-tasks` has no tick, so the wait for its tasks has to send it.
     #[tokio::test]
     async fn a_task_only_run_sends_one_ready_notification() {
         let mut engine = create_test_task_only_engine(slow_and_quick());

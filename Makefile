@@ -109,7 +109,7 @@ deps:
 	rustup component add clippy rustfmt
 
 run-debug-daemon: build
-	./target/debug/zaz --debug daemon
+	./target/debug/zaz --debug run-daemon
 
 run-debug-tui: build
 	./target/debug/zaz

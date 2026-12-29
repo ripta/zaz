@@ -149,11 +149,15 @@ fn every_command_refuses_a_socket_another_user_serves_and_leaves_it() {
     let own = format!("runs as uid {}", own_uid());
     let commands: &[&[&str]] = &[
         &["status"],
+        &["show-env"],
         &["env"],
         &["restart"],
+        &["restart-group", "--all"],
+        &["restart-process", "g", "p"],
         &["reload"],
         &["stop"],
         &["start"],
+        &["run-daemon"],
         &["daemon"],
         &["mcp", "--autostart"],
         &[],
@@ -191,11 +195,15 @@ async fn every_command_leaves_a_server_too_busy_to_accept() {
     let inode = std::fs::metadata(&socket).unwrap().ino();
     let commands: &[&[&str]] = &[
         &["status"],
+        &["show-env"],
         &["env"],
         &["restart"],
+        &["restart-group", "--all"],
+        &["restart-process", "g", "p"],
         &["reload"],
         &["stop"],
         &["start"],
+        &["run-daemon"],
         &["daemon"],
         &["mcp", "--autostart"],
         &[],
@@ -293,7 +301,10 @@ fn a_socket_the_system_denies_is_refused() {
         &["status"][..],
         &["stop"],
         &["restart"],
+        &["restart-group", "--all"],
+        &["restart-process", "g", "p"],
         &["start"],
+        &["run-daemon"],
         &["daemon"],
     ] {
         let output = fixture.run(&listener.socket, args);

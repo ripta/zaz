@@ -61,7 +61,7 @@ zaz check                     # validate the config without running anything
 zaz                           # default mode: TUI with the watcher attached
 zaz status                    # api reads starting until the container is healthy
                               # a save during the boot adds "restart owed" once built
-zaz restart api               # stop, clean up, run, then wait on the check again
+zaz restart-group api         # stop, clean up, run, then wait on the check again
 ```
 
 ## See also

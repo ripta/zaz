@@ -896,11 +896,7 @@ fn mcp_workspace_restart_process_routes_qualified_name() {
 
     assert_not_error(&response);
     let report: MutationReport = parse_structured(&response);
-    assert!(
-        report.message.contains("a/") && report.message.contains('d'),
-        "qualified restart_process should name the project and process, got: {}",
-        report.message
-    );
+    assert_eq!(report.message, "restarted 'd' in group 'a/g'");
 }
 
 #[test]
@@ -963,11 +959,7 @@ fn mcp_workspace_restart_process_with_project_field() {
 
     assert_not_error(&response);
     let report: MutationReport = parse_structured(&response);
-    assert!(
-        report.message.contains("a/") && report.message.contains('d'),
-        "structured project field should name the project and process, got: {}",
-        report.message
-    );
+    assert_eq!(report.message, "restarted 'd' in group 'a/g'");
 }
 
 #[test]
