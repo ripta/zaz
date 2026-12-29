@@ -80,8 +80,8 @@ pub(crate) struct Source {
     /// The source path in normal form. The last component is never resolved.
     pub(crate) key: PathBuf,
 
-    /// The resolved target while the source is a symlink, or its real path while its directory has
-    /// become one.
+    /// While the source is a symlink, the file it leads to, which may not exist yet. While its
+    /// directory has become one, its real path.
     ///
     /// notify reports an edit made through a link under the target's own entry, so the target
     /// is a second key for the same source.
@@ -528,7 +528,9 @@ impl Watcher {
                     resync = true;
                 }
 
+                // A target can itself be made as a link, which moves the second key one further.
                 if is_structural && source.is_some() {
+                    resync = true;
                     self.note_change(at);
                 }
 
@@ -743,12 +745,18 @@ mod tests {
     /// the file that `replace` left and a later save of it fire.
     fn assert_fires_after(source: &Path, replace: impl FnOnce()) {
         let tree = tempfile::tempdir().unwrap();
+
+        assert_fires_in(tree.path(), source, |_| replace());
+    }
+
+    /// [`assert_fires_after`] with `tree` as the watched tree.
+    fn assert_fires_in(tree: &Path, source: &Path, replace: impl FnOnce(&mut Watcher)) {
         let mut watcher = watcher();
-        watcher.watch(tree.path()).unwrap();
+        watcher.watch(tree).unwrap();
         watcher.set_sources(&[source.to_path_buf()]);
         drain(&mut watcher, &all_files());
 
-        replace();
+        replace(&mut watcher);
         wait_for(&mut watcher, &all_files(), |events| {
             events
                 .iter()
@@ -857,6 +865,100 @@ mod tests {
 
             wait_for_source(&mut watcher, &source, FileEventKind::Deleted);
         }
+    }
+
+    /// Make `app.env` in a new temp dir a link to `target`. Returns the temp dir and the link.
+    fn link_in_its_own_dir(target: &Path) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().canonicalize().unwrap().join("app.env");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+
+        (dir, link)
+    }
+
+    /// Catches a dangling link whose target is never registered.
+    #[test]
+    fn a_link_source_fires_once_its_missing_target_is_made() {
+        let outside = tempfile::tempdir().unwrap();
+        let dir = outside.path().canonicalize().unwrap();
+        let (_links, link) = link_in_its_own_dir(&dir.join("app.env"));
+
+        assert_fires_after(&link, || {
+            make_source(&dir);
+        });
+    }
+
+    /// Catches a missing target whose directory is never looked for.
+    #[test]
+    fn a_link_source_fires_once_the_missing_directory_of_its_target_appears() {
+        let outside = tempfile::tempdir().unwrap();
+        let dir = outside.path().canonicalize().unwrap().join("up/dir");
+        let (_links, link) = link_in_its_own_dir(&dir.join("app.env"));
+
+        assert_fires_after(&link, || {
+            make_source(&dir);
+        });
+    }
+
+    /// Catches a missing target under a watched tree, which needs its key and no watch of its own.
+    #[test]
+    fn a_link_source_fires_once_its_missing_target_is_made_in_the_watched_tree() {
+        let tree = tempfile::tempdir().unwrap();
+        let dir = tree.path().canonicalize().unwrap();
+        let (_links, link) = link_in_its_own_dir(&dir.join("app.env"));
+
+        assert_fires_in(&dir, &link, |_| {
+            make_source(&dir);
+        });
+    }
+
+    /// Catches a target that is dropped while its directory is gone.
+    #[test]
+    fn a_link_source_fires_after_the_directory_of_its_target_is_deleted_and_made_again() {
+        let tree = tempfile::tempdir().unwrap();
+        let (_outside, dir, target) = source_in_its_own_dir();
+        let (_links, link) = link_in_its_own_dir(&target);
+
+        assert_fires_in(tree.path(), &link, |watcher| {
+            // The watcher has to look while the directory is gone.
+            std::fs::remove_dir_all(&dir).unwrap();
+            drain(watcher, &all_files());
+            watcher.dirs_checked_at = Instant::now() - DIR_CHECK_CADENCE;
+            watcher.poll();
+
+            make_source(&dir);
+        });
+    }
+
+    /// Catches a target that appears as a link and is not followed one link further.
+    #[test]
+    fn a_link_source_follows_a_target_that_is_made_as_a_link() {
+        let outside = tempfile::tempdir().unwrap();
+        let base = outside.path().canonicalize().unwrap();
+        let target = base.join("first/app.env");
+        std::fs::create_dir(base.join("first")).unwrap();
+        let (_links, link) = link_in_its_own_dir(&target);
+
+        assert_fires_after(&link, || {
+            let real = make_source(&base.join("second"));
+            std::os::unix::fs::symlink(real, &target).unwrap();
+        });
+    }
+
+    /// Catches a target that leaves with its directory while nothing says so.
+    #[test]
+    fn a_link_source_is_deleted_when_the_directory_of_its_target_is_moved_away() {
+        let tree = tempfile::tempdir().unwrap();
+        let (_outside, dir, target) = source_in_its_own_dir();
+        let (_links, link) = link_in_its_own_dir(&target);
+        let mut watcher = watcher();
+        watcher.watch(tree.path()).unwrap();
+        assert!(watcher.set_sources(std::slice::from_ref(&link)).is_empty());
+        drain(&mut watcher, &all_files());
+
+        std::fs::rename(&dir, dir.with_file_name("old")).unwrap();
+
+        wait_for_source(&mut watcher, &link, FileEventKind::Deleted);
     }
 
     /// Catches a check that reports a source again on every pass.
