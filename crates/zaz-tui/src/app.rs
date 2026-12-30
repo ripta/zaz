@@ -92,8 +92,8 @@ pub struct App {
     // === Core ===
     /// Config file name (e.g., "zaz.toml").
     pub config_name: String,
-    /// The command that reloads this daemon, in backticks, with the flags the TUI was started with.
-    pub reload_command: String,
+    /// The commands that messages suggest.
+    pub commands: SuggestedCommands,
     /// Current display style.
     pub style: TuiStyle,
     /// Daemon state (updated periodically).
@@ -190,10 +190,34 @@ pub struct App {
 ///
 /// It follows the MCP server's too-old-daemon text. The status line cuts it short, so it leads
 /// with the risk and the fix, then points to `docs/tui.md`, which holds the same text.
-pub const LEGACY_NOTICE: &str = "The log view can miss log lines, because the running daemon is older than this zaz. Run `zaz restart` to replace it. That stops the running services. See \"Reduced mode against an older daemon\" in docs/tui.md. The reduced mode can miss a line with the same timestamp as the newest one shown, a line that reaches the store after a later-stamped one, and a burst of more than 500 lines between two polls. A SQLite write failure leaves the view still, with no error. A cleared view shows no new lines once retention holds the count flat.";
+///
+/// `restart` is [`SuggestedCommands::restart`].
+fn legacy_notice(restart: &str) -> String {
+    format!("The log view can miss log lines, because the running daemon is older than this zaz. To replace it, run {restart}. That stops the running services. See \"Reduced mode against an older daemon\" in docs/tui.md. The reduced mode can miss a line with the same timestamp as the newest one shown, a line that reaches the store after a later-stamped one, and a burst of more than 500 lines between two polls. A SQLite write failure leaves the view still, with no error. A cleared view shows no new lines once retention holds the count flat.")
+}
 
 /// The status bar's lasting mark of legacy mode. The notice expires, and this does not.
 pub const LEGACY_MARKER: &str = "reduced log mode: older daemon";
+
+/// Commands for the user to type, in backticks, that reach the daemon the TUI is attached to.
+#[derive(Debug, Clone)]
+pub struct SuggestedCommands {
+    /// Reloads the daemon's config.
+    pub reload: String,
+
+    /// Replaces the daemon with one of this version.
+    pub restart: String,
+}
+
+impl Default for SuggestedCommands {
+    /// The commands for a TUI that was given no flags.
+    fn default() -> Self {
+        Self {
+            reload: "`zaz reload`".to_string(),
+            restart: "`zaz restart`".to_string(),
+        }
+    }
+}
 
 /// A transient status message that auto-expires.
 #[derive(Debug, Clone)]
@@ -243,16 +267,15 @@ impl TransientMessage {
 
 impl App {
     /// Create a new application with the given style, user config, and config file name.
-    /// `reload_command` is [`Self::reload_command`].
     pub fn new(
         style: TuiStyle,
         user_config: UserConfig,
         config_name: String,
-        reload_command: String,
+        commands: SuggestedCommands,
     ) -> Self {
         Self {
             config_name,
-            reload_command,
+            commands,
             style,
             state: DaemonState::default(),
             daemon: None,
@@ -588,7 +611,7 @@ impl App {
                 }
                 self.logs.set_mode(mode);
                 if mode == ReadMode::Legacy {
-                    self.set_error(LEGACY_NOTICE);
+                    self.set_error(legacy_notice(&self.commands.restart));
                 }
             }
             LogEvent::LegacyFollow { lines, total_count } => {
@@ -1056,7 +1079,7 @@ impl Default for App {
             TuiStyle::Full,
             UserConfig::default(),
             "zaz.toml".to_string(),
-            "`zaz reload`".to_string(),
+            SuggestedCommands::default(),
         )
     }
 }
@@ -1087,7 +1110,7 @@ mod tests {
             TuiStyle::Full,
             UserConfig::default(),
             "test.toml".to_string(),
-            "`zaz reload`".to_string(),
+            SuggestedCommands::default(),
         );
         assert_eq!(app.style, TuiStyle::Full);
         assert_eq!(app.quit, None);
@@ -1679,6 +1702,8 @@ mod tests {
 
     #[test]
     fn the_legacy_notice_names_what_the_reduced_mode_can_miss_and_how_to_replace_the_daemon() {
+        let notice = legacy_notice("`zaz restart --config b.toml`");
+
         for part in [
             "can miss log lines",
             "older than this zaz",
@@ -1689,10 +1714,10 @@ mod tests {
             "more than 500 lines between two polls",
             "SQLite write failure leaves the view still, with no error",
             "cleared view shows no new lines once retention holds the count flat",
-            "Run `zaz restart` to replace it",
+            "To replace it, run `zaz restart --config b.toml`.",
             "stops the running services",
         ] {
-            assert!(LEGACY_NOTICE.contains(part), "the notice lacks: {part}");
+            assert!(notice.contains(part), "the notice lacks: {part}");
         }
     }
 
@@ -1706,7 +1731,7 @@ mod tests {
         assert_eq!(app.logs.mode(), ReadMode::Legacy);
         let message = app.active_transient_message().expect("a notice");
         assert!(message.is_error);
-        assert_eq!(message.text, LEGACY_NOTICE);
+        assert_eq!(message.text, legacy_notice("`zaz restart`"));
     }
 
     #[test]

@@ -165,12 +165,17 @@ missed nothing. The marker goes when the mode changes. The status bar cuts a
 long line short, so the full text of the notice is here:
 
 > The log view can miss log lines, because the running daemon is older than this
-> zaz. Run `zaz restart` to replace it. That stops the running services. See
+> zaz. To replace it, run `zaz restart`. That stops the running services. See
 > "Reduced mode against an older daemon" in docs/tui.md. The reduced mode can
 > miss a line with the same timestamp as the newest one shown, a line that
 > reaches the store after a later-stamped one, and a burst of more than 500
 > lines between two polls. A SQLite write failure leaves the view still, with no
 > error. A cleared view shows no new lines once retention holds the count flat.
+
+The command in the notice carries the `--socket` and `--config` that the TUI was
+given. With `--socket` alone, it also names the config that the daemon serves,
+since [`zaz restart`](cli.md#zaz-restart) would otherwise load the one it finds
+from the current directory. A daemon too old to say leaves that to you.
 
 What reduced mode can miss:
 

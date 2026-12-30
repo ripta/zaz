@@ -1030,7 +1030,9 @@ Against a workspace supervisor, name one member, as `--project <project>` or as
 member.
 
 A daemon started by an older zaz does not know this query. The command exits `1` and says the
-daemon is too old. Replace it with [`zaz restart`](#zaz-restart).
+daemon is too old. Replace it with [`zaz restart`](#zaz-restart). The hint repeats the flags you
+gave. With `--socket` alone, it also names the config that the daemon serves, when the daemon can
+say.
 
 | Exit | Meaning |
 |------|---------|

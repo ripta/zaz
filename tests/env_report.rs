@@ -5,14 +5,14 @@
 
 mod support;
 
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 use support::{run_zaz, stderr_string, stdout_string, StartedDaemon};
 use tempfile::TempDir;
-use zaz_daemon::ApiResponse;
+use zaz_daemon::{ApiResponse, NOT_IN_WORKSPACE_MODE};
 
 const CONFIG: &str = r#"
 [settings]
@@ -181,58 +181,81 @@ fn env_without_a_daemon_exits_3_on_stdout() {
     assert!(stdout_string(&output).contains("no daemon running"));
 }
 
-fn fake_older_daemon(socket: &Path) -> thread::JoinHandle<()> {
-    let listener = UnixListener::bind(socket).expect("bind fake socket");
-
-    // Bounded, so a client that exits without connecting fails the test and does not hang it.
-    listener.set_nonblocking(true).expect("set nonblocking");
-
+/// Answer each request to `socket` as a daemon that predates `get_env`, and `identify` with
+/// `identity`.
+fn serve_old_daemon(socket: &Path, identity: ApiResponse) {
+    let listener = UnixListener::bind(socket).unwrap();
     thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(20));
+        for stream in listener.incoming().map_while(Result::ok) {
+            let mut writer = stream.try_clone().unwrap();
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                let reply = if line.contains("identify") {
+                    identity.clone()
+                } else {
+                    ApiResponse::error("invalid request: unknown variant `get_env`")
+                };
+                let reply = serde_json::to_string(&reply).unwrap();
+                if writeln!(writer, "{reply}").is_err() {
+                    break;
                 }
-                Err(e) => panic!("no client connected: {e}"),
             }
-        };
-        // macOS hands the accepted socket the listener's nonblocking mode.
-        stream.set_nonblocking(false).expect("set blocking");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .expect("set read timeout");
-
-        let mut line = String::new();
-        BufReader::new(stream.try_clone().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        assert!(line.contains("get_env"), "{line}");
-
-        let answer = ApiResponse::error(
-            "invalid request: unknown variant `get_env`, expected one of `status`, `subscribe`",
-        );
-        serde_json::to_writer(&mut stream, &answer).unwrap();
-        stream.write_all(b"\n").unwrap();
-    })
+        }
+    });
 }
 
+/// Catches advice that replaces the wrong daemon. `zaz restart` takes its config from the current
+/// directory unless it is given one, so a `--socket` alone would load the config found there.
 #[test]
-fn env_reports_an_older_daemon_as_too_old() {
+fn the_advice_to_replace_an_older_daemon_names_its_socket_and_its_config() {
     let temp = TempDir::new().unwrap();
-    let socket = temp.path().join("old.sock");
+    let dir = temp.path().canonicalize().unwrap();
+    std::fs::write(dir.join("zaz.toml"), "").unwrap();
+    std::fs::write(dir.join("other.toml"), "").unwrap();
 
-    let server = fake_older_daemon(&socket);
+    let single = ApiResponse::Identity {
+        config_path: "/b dir/zaz.toml".to_string(),
+    };
+    let supervisor = ApiResponse::error(NOT_IN_WORKSPACE_MODE);
+    let unknown = ApiResponse::error("invalid request: unknown variant `identify`");
+    let socket_and = |config: &str| format!("run `zaz restart --socket old.sock {config}`");
 
-    let output = run_zaz(
-        temp.path(),
-        &["--socket", socket.to_str().unwrap(), "show-env"],
-    );
+    for (name, identity, flags, advice) in [
+        (
+            "single",
+            &single,
+            &["--socket"][..],
+            socket_and("--config '/b dir/zaz.toml'"),
+        ),
+        (
+            "given",
+            &single,
+            &["--config", "other.toml", "--socket"],
+            socket_and("--config other.toml"),
+        ),
+        (
+            "unknown",
+            &unknown,
+            &["--socket"],
+            "run `zaz restart --socket old.sock` with the `--config` of its project".to_string(),
+        ),
+        (
+            "supervisor",
+            &supervisor,
+            &["--socket"],
+            "run `zaz restart --socket old.sock` with a `--config` for each of its projects"
+                .to_string(),
+        ),
+    ] {
+        let run_dir = dir.join(name);
+        std::fs::create_dir(&run_dir).unwrap();
+        std::fs::write(run_dir.join("other.toml"), "").unwrap();
+        serve_old_daemon(&run_dir.join("old.sock"), identity.clone());
 
-    server.join().unwrap();
-    let stderr = stderr_string(&output);
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("too old"), "{stderr}");
-    assert!(stderr.contains("zaz restart"), "{stderr}");
+        let output = run_zaz(&run_dir, &[flags, &["old.sock", "show-env"]].concat());
+        let stderr = stderr_string(&output);
+
+        assert_eq!(output.status.code(), Some(1), "{name}: {stderr}");
+        assert!(stderr.contains("too old"), "{name}: {stderr}");
+        assert!(stderr.trim_end().ends_with(&advice), "{name}: {stderr}");
+    }
 }

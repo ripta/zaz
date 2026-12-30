@@ -250,7 +250,7 @@ mod tests {
             style,
             user_config,
             "zaz.toml".to_string(),
-            "`zaz reload`".to_string(),
+            crate::SuggestedCommands::default(),
         );
         app.state.groups.insert(
             "g".to_string(),
@@ -356,7 +356,7 @@ mod tests {
             style,
             user_config,
             "zaz.toml".to_string(),
-            "`zaz reload`".to_string(),
+            crate::SuggestedCommands::default(),
         );
         app.state.groups.insert(
             "g".to_string(),
