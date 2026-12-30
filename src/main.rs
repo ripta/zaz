@@ -201,6 +201,7 @@ fn init_tracing_stderr(
 
     let filter = if debug { "debug,globset=info" } else { "info" };
     let env_filter = tracing_subscriber::EnvFilter::new(filter);
+    let color = color_for(std::io::stderr());
 
     match log_file {
         Some(path) => {
@@ -217,6 +218,7 @@ fn init_tracing_stderr(
 
             let stderr_layer = tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
+                .with_ansi(color)
                 .with_target(false)
                 .log_internal_errors(false);
 
@@ -231,6 +233,7 @@ fn init_tracing_stderr(
             tracing_subscriber::fmt()
                 .with_env_filter(env_filter)
                 .with_writer(std::io::stderr)
+                .with_ansi(color)
                 .with_target(false)
                 .log_internal_errors(false)
                 .init();

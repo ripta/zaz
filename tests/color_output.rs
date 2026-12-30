@@ -3,8 +3,9 @@
 //! A stream carries color codes only when it is a terminal and `NO_COLOR` is unset or empty. The
 //! terminal cases run `zaz` on a real pty.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -270,4 +271,40 @@ fn status_with_no_daemon_on_a_terminal_honors_no_color() {
     let plain = run_on_pty(&project, Some("1"), &args, "");
     assert_eq!(plain.exit_code, 3, "{:?}", plain.output);
     assert_plain("status", &plain.output, &["hint: "]);
+}
+
+/// Catches color codes in the log that an MCP client keeps of the server's stderr. The server logs
+/// in color only once a client has connected, so each run has to send a request.
+#[test]
+fn mcp_writes_no_color_to_a_piped_stderr() {
+    const INITIALIZE: &str = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","#,
+        r#""capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#,
+        "\n"
+    );
+
+    for log_file in [&[][..], &["--log-file", "mcp.log"]] {
+        let project = project(&VALID);
+
+        let mut server = zaz_command()
+            .current_dir(&project.dir)
+            .env_remove("NO_COLOR")
+            .args(["--config", "zaz.toml", "--socket", "daemon.sock"])
+            .args(log_file)
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        server
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(INITIALIZE.as_bytes())
+            .unwrap();
+        let output = server.wait_with_output().unwrap();
+
+        assert_plain(&format!("{log_file:?}"), &stderr_string(&output), &["INFO"]);
+    }
 }
