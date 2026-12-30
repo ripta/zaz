@@ -879,6 +879,12 @@ impl Watcher {
         self.rule.sets = sets.into();
     }
 
+    /// Replace the debounce duration. It also applies to a batch that is already waiting, from the
+    /// batch's first event on.
+    pub fn set_debounce(&mut self, debounce: Duration) {
+        self.config.debounce = debounce;
+    }
+
     /// Take what happened to the watched files, as of the events [`Watcher::poll`] has read.
     pub fn take_changes(&mut self) -> TreeChanges {
         std::mem::take(&mut self.changes)
@@ -1595,6 +1601,23 @@ mod tests {
         }
 
         assert!(silent.is_empty(), "saves that fired nothing: {silent:?}");
+    }
+
+    /// Catches a waiting batch that keeps the deadline of the old duration.
+    #[test]
+    fn a_new_debounce_applies_to_a_batch_that_waits() {
+        let mut watcher = watcher();
+        watcher.set_debounce(Duration::from_secs(3600));
+        watcher.batch.add(FileEvent {
+            path: PathBuf::from("saved.txt"),
+            kind: FileEventKind::Modified,
+            source: None,
+        });
+        assert!(watcher.poll().is_none());
+
+        watcher.set_debounce(Duration::ZERO);
+
+        assert_eq!(watcher.poll().map(|events| events.len()), Some(1));
     }
 
     /// Catches one unreadable directory that fails the watch of the whole tree.

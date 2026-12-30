@@ -10,7 +10,7 @@ mod support;
 
 use std::path::PathBuf;
 use std::time::Duration;
-use support::{await_log_lines, get_logs, StartedDaemon};
+use support::{await_log_lines, get_logs, run_zaz, stderr_string, StartedDaemon};
 use tempfile::TempDir;
 
 fn write_config(temp: &TempDir) -> PathBuf {
@@ -183,5 +183,33 @@ fn file_change_triggers_on_change_only_task() {
             .iter()
             .any(|l| l.content.contains("TRIGGERED-BY-WATCHER")),
         "watcher-triggered task output missing: {lines:?}"
+    );
+}
+
+/// Catches a reload that leaves the watcher with the `debounce` it started with.
+#[test]
+fn a_reload_applies_a_changed_debounce() {
+    let temp = TempDir::new().unwrap();
+    let config_path = write_config(&temp);
+    let fast = std::fs::read_to_string(&config_path).unwrap();
+    let slow = fast.replace("debounce = \"20ms\"", "debounce = \"1h\"");
+    assert_ne!(slow, fast);
+    std::fs::write(&config_path, slow).unwrap();
+    let socket_path = temp.path().join("daemon.sock");
+
+    let _guard = StartedDaemon::launch(temp.path(), &config_path, &socket_path);
+
+    std::fs::write(&config_path, fast).unwrap();
+    let reload = run_zaz(temp.path(), &["--socket", "daemon.sock", "reload"]);
+    assert!(reload.status.success(), "{}", stderr_string(&reload));
+
+    std::fs::write(temp.path().join("watched.txt"), "changed\n").unwrap();
+    await_log_lines(
+        &socket_path,
+        None,
+        "*",
+        "TRIGGERED-BY-WATCHER",
+        1,
+        Duration::from_secs(10),
     );
 }
