@@ -1,7 +1,7 @@
 //! File system watcher implementation.
 
 use crate::backend::{stops_everything, Backend, Command, Delivery, Done};
-use crate::paths::{normalize, normalize_cached};
+use crate::paths::{follow_links, normalize, normalize_cached};
 use crate::rule::{Root, Rule};
 use crate::spelling;
 use crate::{EventBatch, PatternSet, WalkPlan, WatchError};
@@ -97,14 +97,34 @@ pub(crate) struct Source {
     /// notify reports an edit made through a link under the target's own entry, so the target
     /// is a second key for the same source.
     pub(crate) target: Option<PathBuf>,
+
+    /// The links between the source and its target. Repointing one changes what the source reads,
+    /// and only an event on that link says so, so each is a key too.
+    middle: Vec<PathBuf>,
 }
 
 impl Source {
+    /// The source `key`, with the links it leads through as they are now.
+    fn new(key: PathBuf) -> Self {
+        let chain = follow_links(&key);
+
+        Self {
+            key,
+            target: chain.target,
+            middle: chain.middle,
+        }
+    }
+
+    /// Every path whose events name the source.
+    fn keys(&self) -> impl Iterator<Item = &PathBuf> {
+        std::iter::once(&self.key)
+            .chain(&self.middle)
+            .chain(&self.target)
+    }
+
     /// The directory of each key, which is where the source has to be watched.
     fn dirs(&self) -> impl Iterator<Item = &Path> {
-        std::iter::once(&self.key)
-            .chain(self.target.as_ref())
-            .filter_map(|key| key.parent())
+        self.keys().filter_map(|key| key.parent())
     }
 }
 
@@ -365,7 +385,7 @@ pub struct Watcher {
     appeared: HashSet<PathBuf>,
 }
 
-/// One key of a source: the source path itself, or its second key.
+/// One key of a source: the source path itself, a link it leads through, or its target.
 #[derive(Debug, Clone)]
 struct SourceName {
     path: PathBuf,
@@ -789,8 +809,8 @@ impl Watcher {
     /// A source inside a recursively watched directory needs no watch of its own. Any other
     /// source is watched through its parent directory, non-recursively, and filtered by path. That
     /// survives an editor's write-and-rename, and it sees a file that does not exist yet. A source
-    /// that is a symlink also registers its target, and the target's parent is watched the same way
-    /// when it lies outside the watched trees.
+    /// that is a symlink also registers its target and every link on the way there. The parent of
+    /// each is watched the same way when it lies outside the watched trees.
     ///
     /// The filter changes at once, so every event read from here on is judged by the new sources.
     /// The watches follow. See [`Watcher::ticket`] for when they are live. A source saved before its
@@ -803,9 +823,8 @@ impl Watcher {
 
         for path in paths {
             let key = normalize(path);
-            let target = crate::paths::link_target(&key);
 
-            self.sources.insert(key.clone(), Source { key, target });
+            self.sources.insert(key.clone(), Source::new(key));
         }
 
         self.reindex();
@@ -818,7 +837,7 @@ impl Watcher {
         let mut keys = HashSet::new();
 
         for source in self.sources.values() {
-            for key in std::iter::once(&source.key).chain(source.target.as_ref()) {
+            for key in source.keys() {
                 if let Some(name) = key.file_name() {
                     self.names.insert(spelling::fold(name));
                 }
@@ -1039,7 +1058,7 @@ impl Watcher {
         self.changes.changed = self.changes.changed.max(Some(at));
     }
 
-    /// The sources that `path`, in normal form, names by either key.
+    /// The sources that `path`, in normal form, names by any key.
     ///
     /// A key that is not `path` itself names it when the file system says both are one file, or
     /// when its file was last seen under `path`.
@@ -1175,14 +1194,14 @@ impl Watcher {
                     Vec::new()
                 };
 
-                // An event on a source's own path, under any spelling, can move its second key.
+                // An event on a source's own path, under any spelling, can move its other keys.
                 if sources.iter().any(|source| {
                     spelling::fold(source.as_os_str()) == spelling::fold(normal.as_os_str())
                 }) {
                     resync = true;
                 }
 
-                // A target can itself be made as a link, which moves the second key one further.
+                // A target can itself be made as a link, which moves the end of the chain one further.
                 if is_structural && !sources.is_empty() {
                     resync = true;
                     self.appeared.extend(sources.iter().cloned());
@@ -1226,16 +1245,18 @@ impl Watcher {
         }
     }
 
-    /// Recompute the target of every source after an event on a link or a change of a directory.
+    /// Follow the links of every source again after an event on a link or a change of a directory.
     ///
-    /// A link can be created, deleted, or repointed, so its second key follows it. A directory can
+    /// A link can be created, deleted, or repointed, so the other keys follow it. A directory can
     /// come back as a link, and events then name the files in it by their real path.
     fn resync_targets(&mut self) {
         for source in self.sources.values_mut() {
-            source.target = crate::paths::link_target(&source.key).or_else(|| {
+            *source = Source::new(source.key.clone());
+
+            if source.target.is_none() {
                 let real = normalize(&source.key);
-                (real != source.key).then_some(real)
-            });
+                source.target = (real != source.key).then_some(real);
+            }
         }
 
         self.reindex();
@@ -1667,6 +1688,34 @@ mod tests {
             let real = make_source(&base.join("second"));
             std::os::unix::fs::symlink(real, &target).unwrap();
         });
+    }
+
+    /// Catches a link in the middle of a chain that no key names. Each link and file has a directory
+    /// of its own, so each directory needs its own watch.
+    #[test]
+    fn a_link_source_follows_a_middle_link_that_is_repointed() {
+        let (_first, _, first) = source_in_its_own_dir();
+        let (_second, _, second) = source_in_its_own_dir();
+        let (_middle, middle) = link_in_its_own_dir(&first);
+        let (_links, link) = link_in_its_own_dir(&middle);
+
+        assert_fires_after(&link, || repoint(&middle, &second));
+    }
+
+    /// Catches a loop of links that is dropped whole, so that nothing sees its repair.
+    #[test]
+    fn a_link_source_fires_once_its_loop_of_links_is_repaired() {
+        let (_outside, _, target) = source_in_its_own_dir();
+        let (_middle, middle) = link_in_its_own_dir(Path::new("missing"));
+        let (_links, link) = link_in_its_own_dir(&middle);
+        repoint(&middle, &link);
+
+        assert_fires_after(&link, || repoint(&middle, &target));
+    }
+
+    fn repoint(link: &Path, target: &Path) {
+        std::fs::remove_file(link).unwrap();
+        std::os::unix::fs::symlink(target, link).unwrap();
     }
 
     /// Catches a target that leaves with its directory while nothing says so.
