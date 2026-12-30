@@ -1537,7 +1537,9 @@ mod tests {
         .unwrap()
     }
 
-    /// Poll until some batch satisfies `found`, or fail after a generous wait.
+    /// Poll until some batch satisfies `found`, or fail after a generous wait. The failure names the
+    /// line of the caller, since one test can wait more than once.
+    #[track_caller]
     fn wait_for(
         watcher: &mut Watcher,
         patterns: &PatternSet,
@@ -1546,18 +1548,21 @@ mod tests {
         watcher.set_patterns(vec![patterns.clone()]);
 
         let deadline = Instant::now() + Duration::from_secs(15);
+        let mut others = Vec::new();
 
         while Instant::now() < deadline {
             if let Some(events) = watcher.poll() {
                 if found(&events) {
                     return;
                 }
+                others.extend(events);
             }
 
             std::thread::sleep(Duration::from_millis(25));
         }
 
-        panic!("the expected event never arrived");
+        let changes = watcher.take_changes();
+        panic!("the expected event never arrived, only {others:?} with {changes:?}");
     }
 
     fn drain(watcher: &mut Watcher, patterns: &PatternSet) {
