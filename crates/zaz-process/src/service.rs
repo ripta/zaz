@@ -2508,7 +2508,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_a_failing_probe_waits_out_the_interval_before_the_next_one() {
-        let mut service = ready_service(Some("false"), Some(500), None);
+        // The interval runs from the start of the probe, which a busy machine can make slow.
+        let mut service = ready_service(Some("false"), Some(60_000), Some(600_000));
         service.arm_readiness();
 
         probe(&mut service, "false").await;
@@ -2516,7 +2517,7 @@ mod tests {
         let now = Instant::now();
         assert_eq!(service.poll_readiness(now), ReadyPoll::Waiting);
         assert_eq!(
-            service.poll_readiness(now + Duration::from_millis(500)),
+            service.poll_readiness(now + Duration::from_secs(60)),
             ReadyPoll::Due { first: false },
             "only the first probe of a window names the check in the log"
         );
