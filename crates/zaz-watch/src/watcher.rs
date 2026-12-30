@@ -1,11 +1,12 @@
 //! File system watcher implementation.
 
 use crate::backend::{stops_everything, Backend, Command, Delivery, Done, NewDir};
+use crate::known::{KnownFiles, WalkedFiles};
 use crate::paths::{follow_links, normalize, normalize_cached, source_key, LinkChain};
 use crate::rule::{Root, Rule};
 use crate::spelling;
 use crate::{EventBatch, PatternSet, WalkPlan, WatchError};
-use notify::event::ModifyKind;
+use notify::event::{ModifyKind, RemoveKind};
 use notify::{ErrorKind, EventKind};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -395,6 +396,9 @@ pub struct Watcher {
     /// The pattern sets, and the directories watched recursively.
     rule: Rule,
 
+    /// The names of the files that the patterns select.
+    known: KnownFiles,
+
     /// What the next [`Watcher::take_changes`] reports.
     changes: TreeChanges,
 
@@ -505,6 +509,7 @@ impl Watcher {
             config,
             batch: EventBatch::new(),
             rule: Rule::default(),
+            known: KnownFiles::default(),
             changes: TreeChanges::default(),
             sent: VecDeque::new(),
             sent_count: 0,
@@ -882,6 +887,21 @@ impl Watcher {
         std::mem::take(&mut self.changes)
     }
 
+    /// The plan of a walk that begins now, whose files go to [`Watcher::remember`].
+    pub fn begin_walk(&mut self) -> WalkPlan {
+        self.known.begin_walk();
+
+        self.walk_plan()
+    }
+
+    /// Take the files that the walk of the last [`Watcher::begin_walk`] found.
+    ///
+    /// When a directory is moved away, the ones in it are reported as deleted. A directory that is
+    /// moved before the first walk ends takes its files along unseen.
+    pub fn remember(&mut self, files: WalkedFiles) {
+        self.known.replace(files);
+    }
+
     /// What a count of the watched files needs, as of now.
     pub fn walk_plan(&self) -> WalkPlan {
         WalkPlan {
@@ -1256,7 +1276,10 @@ impl Watcher {
         let mut new_dirs: Vec<NewDir> = Vec::new();
         let mut parents: HashMap<PathBuf, PathBuf> = HashMap::new();
 
-        while let Ok((at, result)) = self.receiver.try_recv() {
+        // Made up for the files of a directory that was moved away, which have none of their own.
+        let mut left: VecDeque<Delivery> = VecDeque::new();
+
+        while let Some((at, result)) = left.pop_front().or_else(|| self.receiver.try_recv().ok()) {
             let event = match result {
                 Ok(event) => event,
                 Err(error) => {
@@ -1305,6 +1328,14 @@ impl Watcher {
                     self.ended_dirs.insert(path.clone());
                 }
 
+                if matches!(event.kind, EventKind::Modify(ModifyKind::Name(_))) {
+                    left.extend(self.known.gone_from(&path).into_iter().map(|file| {
+                        let gone = EventKind::Remove(RemoveKind::File);
+
+                        (at, Ok(notify::Event::new(gone).add_path(file)))
+                    }));
+                }
+
                 if is_structural {
                     let dir = self.new_dir(event.kind, &path);
                     new_dirs.extend(dir.filter(|dir| !new_dirs.contains(dir)));
@@ -1347,6 +1378,9 @@ impl Watcher {
                 }
 
                 let by_pattern = by_pattern && self.rule.admits(&normal);
+                if by_pattern {
+                    self.known.note(&path);
+                }
 
                 if sources.is_empty() {
                     if by_pattern {
@@ -1492,6 +1526,7 @@ mod tests {
     use crate::testing::{Call, Gate};
     use crate::{volume, PatternSet};
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
     use std::time::Instant;
 
     fn watcher() -> Watcher {
@@ -1679,6 +1714,44 @@ mod tests {
             if is_moved {
                 std::fs::rename(&made_at, &up).unwrap();
             }
+
+            let mut missing = HashSet::from([up.join("app.env"), up.join("deep/er/app.env")]);
+            wait_for(&mut watcher, &patterns, |events| {
+                for event in events {
+                    assert!(event.path.ends_with("app.env"), "{event:?}");
+                    missing.remove(&event.path);
+                }
+                missing.is_empty()
+            });
+        }
+    }
+
+    /// Catches a directory that takes its files along unseen. The system tells of the directory alone,
+    /// and by then its files cannot be listed.
+    #[test]
+    fn the_files_that_leave_with_a_directory_fire() {
+        for stays_in_tree in [false, true] {
+            let tree = tempfile::tempdir().unwrap();
+            let root = tree.path().canonicalize().unwrap();
+            let elsewhere = tempfile::tempdir().unwrap();
+            let up = root.join("src/up");
+            std::fs::create_dir_all(up.join("deep/er")).unwrap();
+            for file in ["app.env", "notes.txt", "deep/er/app.env"] {
+                std::fs::write(up.join(file), "A=1\n").unwrap();
+            }
+            let patterns = PatternSet::new(&["src/**/*.env".to_string()], &[], &root).unwrap();
+            let mut watcher = watcher();
+            watcher.watch(&root).unwrap();
+            drain(&mut watcher, &patterns);
+            let (_, files) = watcher.begin_walk().walk(&AtomicBool::new(false)).unwrap();
+            watcher.remember(files);
+
+            let gone_to = if stays_in_tree {
+                root.join("old")
+            } else {
+                elsewhere.path().join("up")
+            };
+            std::fs::rename(&up, gone_to).unwrap();
 
             let mut missing = HashSet::from([up.join("app.env"), up.join("deep/er/app.env")]);
             wait_for(&mut watcher, &patterns, |events| {

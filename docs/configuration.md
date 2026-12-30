@@ -228,6 +228,11 @@ zaz does not watch through a symlink to a directory. When `web` links to
 the real directory in `patterns` and `ignore`. The config directory itself may
 be reached through a symlink.
 
+A deleted file counts as a change. So does each file in a directory that is
+moved out of the config directory, or renamed so that the patterns no longer
+match. zaz needs its first count of the watched files for that, so it misses
+a move in the first moments after a start.
+
 A group's `ignore` narrows only its own `patterns`. Another group whose
 `patterns` match the file still runs.
 

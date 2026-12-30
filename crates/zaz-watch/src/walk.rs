@@ -1,5 +1,6 @@
 //! Counting the files a watcher watches, by walking its trees.
 
+use crate::known::WalkedFiles;
 use crate::rule::{Root, Rule};
 use crate::spelling;
 use crate::watcher::Source;
@@ -31,6 +32,18 @@ impl WalkPlan {
         self.visit(cancel, &mut |_| count += 1)?;
 
         Ok(count)
+    }
+
+    /// What [`WalkPlan::count`] counts, and the names for [`Watcher::remember`](crate::Watcher::remember).
+    pub fn walk(&self, cancel: &AtomicBool) -> Result<(usize, WalkedFiles), WalkError> {
+        let mut count = 0;
+        let mut files = WalkedFiles::default();
+        self.visit(cancel, &mut |file| {
+            count += 1;
+            files.0.insert(file.to_path_buf());
+        })?;
+
+        Ok((count, files))
     }
 
     /// The same trees, with `set` as the only thing that selects a file in them.

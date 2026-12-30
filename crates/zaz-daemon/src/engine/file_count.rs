@@ -12,16 +12,18 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
 use zaz_config::Config;
-use zaz_watch::{TreeChanges, WalkError, WalkPlan};
+use zaz_watch::{TreeChanges, WalkError, WalkPlan, WalkedFiles};
 
-/// How a plan is counted. Tests swap in a walk they control.
-pub(super) type WalkFn =
-    Arc<dyn Fn(&WalkPlan, &AtomicBool) -> Result<usize, WalkError> + Send + Sync>;
+/// The number of watched files, and their names.
+type Walked = Result<(usize, WalkedFiles), WalkError>;
+
+/// How a plan is walked. Tests swap in a walk they control.
+pub(super) type WalkFn = Arc<dyn Fn(&WalkPlan, &AtomicBool) -> Walked + Send + Sync>;
 
 struct WalkDone {
     generation: u64,
     ended: Instant,
-    result: Result<Result<usize, WalkError>, DetachedError>,
+    result: Result<Walked, DetachedError>,
 }
 
 pub(super) struct FileCount {
@@ -52,7 +54,7 @@ impl FileCount {
             cancel: Arc::new(AtomicBool::new(false)),
             done_tx,
             done_rx,
-            walk: Arc::new(|plan: &WalkPlan, cancel: &AtomicBool| plan.count(cancel)),
+            walk: Arc::new(|plan: &WalkPlan, cancel: &AtomicBool| plan.walk(cancel)),
             failure: None,
             clock: Arc::new(Instant::now),
         }
@@ -134,7 +136,11 @@ impl Engine {
             }
 
             let count = match done.result {
-                Ok(Ok(count)) => Ok(count),
+                Ok(Ok((count, files))) => {
+                    self.watcher.remember(files);
+
+                    Ok(count)
+                }
                 Ok(Err(WalkError::Cancelled)) => continue,
                 Ok(Err(error)) => Err(format!("cannot count the watched files: {error}")),
                 Err(DetachedError::Panicked) => {
@@ -171,7 +177,7 @@ impl Engine {
         }
 
         if let Some(generation) = self.file_count.schedule.begin(now) {
-            let plan = self.watcher.walk_plan();
+            let plan = self.watcher.begin_walk();
             self.file_count.start(generation, plan);
         }
     }
@@ -299,6 +305,7 @@ pub(super) mod tests {
                     .unwrap()
                     .recv()
                     .unwrap_or(Err(WalkError::Cancelled))
+                    .map(|count| (count, WalkedFiles::default()))
             });
 
             Self { started, release }
@@ -765,7 +772,7 @@ pub(super) mod tests {
         let seen = Arc::clone(&walks);
         counted.engine.file_count.walk = Arc::new(move |_, _| {
             seen.fetch_add(1, Ordering::SeqCst);
-            Ok(0)
+            Ok((0, WalkedFiles::default()))
         });
 
         counted.engine.startup().await.unwrap();
