@@ -224,7 +224,7 @@ async fn read_pipe(
             }
         };
 
-        let line = piece.and_then(|piece| service_line(&process, &group, kind, &silence, piece));
+        let line = piece.map(|piece| service_line(&process, &group, kind, &silence, piece));
         if let Some(line) = line.filter(|_| storing) {
             storing = log_tx.send(line).await.is_ok();
         }
@@ -268,8 +268,8 @@ fn read_pty(
             }
         };
 
-        let line = piece
-            .and_then(|piece| service_line(process, group, OutputKind::Combined, silence, piece));
+        let line =
+            piece.map(|piece| service_line(process, group, OutputKind::Combined, silence, piece));
         if line.is_some_and(|line| log_tx.blocking_send(line).is_err()) {
             break;
         }
@@ -280,29 +280,26 @@ fn read_pty(
 
 /// The log line for a line of a service's output, marked by the service's silence now.
 ///
-/// A blank line gives none, and the space at the end of a line is dropped. A piece of a split line
-/// is kept as printed, since the space at its end may be in the middle of the line.
+/// The line is kept as printed, as a task's is. A PTY puts a carriage return in front of each
+/// newline, so a service that ends its lines with one leaves two there. The assembler drops one, and
+/// the other is dropped here.
 fn service_line(
     process: &str,
     group: &str,
     kind: OutputKind,
     silence: &LiveSilence,
     mut piece: LinePiece,
-) -> Option<LogLine> {
-    if piece.split.is_none() {
-        piece.text.truncate(piece.text.trim_end().len());
-        if piece.text.is_empty() {
-            return None;
-        }
+) -> LogLine {
+    let ends_line = piece.split.is_none_or(|split| split.last);
+    if kind == OutputKind::Combined && ends_line && piece.text.ends_with('\r') {
+        piece.text.pop();
     }
 
-    let line = LogLine::process(process, String::new())
+    LogLine::process(process, String::new())
         .with_output_kind(kind)
         .with_group(group)
         .with_silenced(is_silenced(silence.get(), kind))
-        .with_piece(piece);
-
-    Some(line)
+        .with_piece(piece)
 }
 
 /// Whether `silence` hides a line of `kind`.
@@ -13302,6 +13299,35 @@ silence = "{silence}"
     const EVERY_KIND: [OutputKind; 3] =
         [OutputKind::Stdout, OutputKind::Stderr, OutputKind::Combined];
 
+    /// Catches a reader that drops a blank line or the space at the end of a line, both of which the
+    /// log of a task keeps.
+    #[tokio::test]
+    async fn a_service_line_is_stored_as_printed() {
+        for kind in EVERY_KIND {
+            let lines = stored(kind, zaz_config::Silence::None, b"a  \n\n \n\tb\t\n\n").await;
+
+            let lines: Vec<&str> = lines.iter().map(|line| line.content.as_str()).collect();
+            assert_eq!(lines, ["a  ", "", " ", "\tb\t", ""], "{kind:?}");
+        }
+    }
+
+    /// Catches a carriage return left at the end of a line, once a service that ends its lines with
+    /// one runs under a PTY. The PTY puts another in front of each newline.
+    #[tokio::test]
+    async fn the_carriage_return_a_pty_adds_is_not_stored() {
+        let long = "a".repeat(zaz_process::MAX_LINE_BYTES + 1);
+        let printed = format!("a\r\r\n\r\r\n{long}\r\r\nb\r\n");
+        let lines = stored(
+            OutputKind::Combined,
+            zaz_config::Silence::None,
+            printed.as_bytes(),
+        )
+        .await;
+
+        let lines: Vec<&str> = lines.iter().map(|line| line.content.as_str()).collect();
+        assert_eq!(lines, ["a", "", &long[1..], "a", "b"]);
+    }
+
     /// Catches a reader that stores a long line whole, one that trims the space at a cut, and one
     /// that loses the mark.
     #[tokio::test]
@@ -13315,13 +13341,14 @@ silence = "{silence}"
             let lines = stored(kind, zaz_config::Silence::None, printed.as_bytes()).await;
 
             let marks: Vec<bool> = lines.iter().map(|line| line.continued).collect();
-            assert_eq!(marks, [false, false, true, false], "{kind:?}");
-            assert_eq!(lines[0].content, "before", "{kind:?}");
+            assert_eq!(marks, [false, false, false, true, false], "{kind:?}");
+            assert_eq!(lines[0].content, "before ", "{kind:?}");
+            assert_eq!(lines[1].content, "", "{kind:?}");
             assert!(
-                lines[1].content.clone() + &lines[2].content == line,
+                lines[2].content.clone() + &lines[3].content == line,
                 "{kind:?}"
             );
-            assert_eq!(lines[3].content, "after", "{kind:?}");
+            assert_eq!(lines[4].content, "after", "{kind:?}");
             for line in &lines {
                 assert_eq!(line.group.as_deref(), Some("g"), "{kind:?}");
                 assert_eq!(line.output_kind, kind);
