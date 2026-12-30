@@ -822,7 +822,7 @@ still exit `1`.
 The daemon stops every service and task it started. A workspace supervisor does
 the same for the member daemons it spawned. A member daemon that was already
 running when the supervisor adopted it keeps running, with its services and
-tasks.
+tasks. So does one that you started yourself after a member's daemon crashed.
 
 A supervisor sends SIGTERM to a member that it cannot reach on its socket, or
 that does not answer. The member then stops its services as usual. When it is

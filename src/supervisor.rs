@@ -35,8 +35,8 @@ use crate::member_target::resolve_member_target;
 use crate::signals::{ShutdownSignal, ShutdownSignals};
 use crate::startup::{
     ask_spawned_to_stop, busy_note, check_daemon_availability, find_daemon, lock_socket,
-    reap_spawned, request_shutdown, shut_down_spawned, wait_for_first_reply, wait_for_winner,
-    DaemonAvailability, FirstReply, SpawnedStop, DAEMON_READY_ATTEMPTS, DAEMON_READY_INTERVAL,
+    reap_spawned, shut_down_spawned, wait_for_first_reply, wait_for_winner, DaemonAvailability,
+    FirstReply, SpawnedStop, DAEMON_READY_ATTEMPTS, DAEMON_READY_INTERVAL,
 };
 
 /// How long the aggregate waits for one member's `Status`. Control verbs are not bounded.
@@ -48,14 +48,15 @@ const MEMBER_STATUS_BOUND: Duration = Duration::from_millis(2500);
 /// never answers keeps one task and one socket for every retry.
 const MEMBER_RECORDS_BOUND: Duration = Duration::from_secs(10);
 
-/// A member of the working set. `handle` is `Some` only for children the
-/// supervisor spawned; an adopted member's daemon predates the supervisor and is
-/// left running on teardown.
+/// A member of the working set.
 struct Member {
     config_path: PathBuf,
     socket_path: PathBuf,
+
+    /// The daemon the supervisor spawned, until it exits. Only this daemon is the supervisor's to
+    /// stop. Without a handle, whatever answers on the socket was started by someone else. It is
+    /// adopted, and left running.
     handle: Option<LaunchHandle>,
-    adopted: bool,
 
     /// Whether the supervisor has a daemon for this member. False when attaching it failed, and
     /// after its daemon was shut down because the member lost its token.
@@ -85,7 +86,6 @@ impl Member {
             config_path,
             socket_path,
             handle: None,
-            adopted: false,
             attached: false,
             token: String::new(),
             provisional: false,
@@ -395,7 +395,6 @@ impl Supervisor {
                     config_path: canonical,
                     socket_path: socket,
                     handle: Some(handle),
-                    adopted: false,
                     attached: true,
                     token,
                     provisional,
@@ -458,7 +457,8 @@ impl Supervisor {
     }
 
     /// Mark a member failed. With `shutdown_daemon`, also stop its daemon, which has already
-    /// loaded and started services. A daemon the supervisor adopted is left running.
+    /// loaded and started services. A daemon the supervisor did not spawn is left running, and its
+    /// member stays attached.
     async fn fail_member(&mut self, index: usize, error: LoadError, shutdown_daemon: bool) {
         tracing::error!(
             member = %self.members[index].config_path.display(),
@@ -466,54 +466,45 @@ impl Supervisor {
             "workspace member failed"
         );
 
+        self.reap_children();
         let member = &mut self.members[index];
         member.failure = Some(error);
 
-        if !shutdown_daemon || !member.attached || member.adopted {
+        if !shutdown_daemon {
             return;
         }
 
-        let socket = member.socket_path.clone();
-        match member.handle.take() {
-            Some(mut handle) => {
-                shut_down_spawned(&socket, &mut handle).await;
-            }
-            None => {
-                request_shutdown(&socket).await;
-            }
+        if let Some(mut handle) = member.handle.take() {
+            shut_down_spawned(&member.socket_path, &mut handle).await;
+            member.attached = false;
         }
-
-        self.members[index].attached = false;
     }
 
-    /// Ask every spawned child to stop; adopted members are dropped without stopping.
-    /// A spawned child is stopped cleanly; an adopted member's daemon is left
-    /// running, honoring adopt's "don't kill" intent.
+    /// Ask every spawned child that still runs to stop. Any other daemon on a member's socket is
+    /// left running.
     ///
     /// The members are asked all at once, so they stop side by side and one that does not answer
     /// delays the rest by nothing. Only the first call asks. Every call returns how long waiting for
     /// the members may still take.
     async fn ask_members_to_stop(&mut self) -> Duration {
         if self.stopping.is_none() {
+            // A child can have exited since the last tick, with another daemon on its socket now.
+            self.reap_children();
+
             let asks: Vec<_> = std::mem::take(&mut self.members)
                 .into_iter()
-                .filter(|member| !member.adopted && member.attached)
-                .map(|member| {
+                .filter_map(|member| Some((member.socket_path, member.handle?)))
+                .map(|(socket_path, mut handle)| {
                     tokio::spawn(async move {
-                        let Some(mut handle) = member.handle else {
-                            request_shutdown(&member.socket_path).await;
-                            return None;
-                        };
-
-                        let stop = ask_spawned_to_stop(&member.socket_path, &mut handle).await;
-                        Some((member.socket_path, handle, stop))
+                        let stop = ask_spawned_to_stop(&socket_path, &mut handle).await;
+                        (socket_path, handle, stop)
                     })
                 })
                 .collect();
 
             let mut spawned = Vec::new();
             for ask in asks {
-                if let Ok(Some(asked)) = ask.await {
+                if let Ok(asked) = ask.await {
                     spawned.push(asked);
                 }
             }
@@ -555,7 +546,8 @@ impl Supervisor {
     }
 
     /// Log children that have exited so a crashed member is visible without
-    /// taking down the rest of the set.
+    /// taking down the rest of the set. Such a member stays attached, so a daemon started for it
+    /// since is reached as an adopted one is.
     fn reap_children(&mut self) {
         for member in &mut self.members {
             if let Some(handle) = member.handle.as_mut() {
@@ -1403,7 +1395,6 @@ async fn adopt_live(
                 config_path: canonical,
                 socket_path: socket,
                 handle: None,
-                adopted: true,
                 attached: true,
                 token,
                 provisional,
@@ -1706,7 +1697,6 @@ mod tests {
             config_path: PathBuf::from(config),
             socket_path: PathBuf::from(format!("/tmp/{}.sock", token)),
             handle: None,
-            adopted: true,
             attached: true,
             token: token.to_string(),
             provisional: false,
@@ -2040,7 +2030,6 @@ mod tests {
         let mut sup = test_supervisor();
         let mut api = member("api", "/repo/api/zaz.toml");
         api.socket_path = socket;
-        api.adopted = false;
         api.handle = Some(spawned_process(temp.path()));
         sup.members.push(api);
 
@@ -2073,7 +2062,6 @@ mod tests {
 
             let mut spawned = member(token, "/repo/zaz.toml");
             spawned.socket_path = socket;
-            spawned.adopted = false;
             spawned.handle = Some(spawned_process(temp.path()));
             sup.members.push(spawned);
         }
@@ -2092,8 +2080,7 @@ mod tests {
     }
 
     /// A reload finishes while the member is being asked to stop. Catches a supervisor that goes on
-    /// to settle it, which starts a daemon again for a member that was just told to stop. The member
-    /// has no handle, so it is asked and nothing is waited for.
+    /// to settle it, which starts a daemon again for a member that was just told to stop.
     #[tokio::test]
     async fn a_reload_that_finishes_after_a_shutdown_request_is_not_settled() {
         let temp = tempfile::tempdir().unwrap();
@@ -2115,7 +2102,7 @@ mod tests {
         let mut sup = test_supervisor();
         let mut api = member("api", "/repo/api/zaz.toml");
         api.socket_path = socket;
-        api.adopted = false;
+        api.handle = Some(spawned_process(temp.path()));
         sup.members.push(api);
 
         let (command_tx, mut command_rx) = mpsc::channel(1);
@@ -2140,11 +2127,12 @@ mod tests {
         )
         .await
         .expect("a shutdown request ends the serving");
+        kill_stopping(&mut sup);
 
         assert!(matches!(
             response.await.unwrap(),
             ApiResponse::Ok {
-                stop_budget_ms: Some(0),
+                stop_budget_ms: Some(60_000..),
                 ..
             }
         ));
