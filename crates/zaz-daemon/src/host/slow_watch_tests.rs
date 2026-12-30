@@ -355,7 +355,9 @@ fn a_first_watch_that_fails_is_a_load_error_and_a_reload_recovers() {
     assert_eq!(error.code, "watch_error");
     assert!(error.message.contains("failed to watch path"), "{error:?}");
 
-    let reply = live.ask(ApiRequest::ReloadConfig);
+    // The reply waits for a real event stream, which the system can take seconds to start.
+    let mut reload = live.send(ApiRequest::ReloadConfig);
+    let reply = answered(&mut reload, WAIT).expect("the reload does not end");
     assert!(matches!(reply, ApiResponse::Ok { .. }), "{reply:?}");
     live.wait_until_ready();
     live.shut_down();

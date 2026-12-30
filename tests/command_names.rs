@@ -73,8 +73,8 @@ impl Project {
 
         (
             output.status.code(),
-            without_numbers(&stdout_string(&output)),
-            without_numbers(&stderr_string(&output)),
+            comparable(&stdout_string(&output)),
+            comparable(&stderr_string(&output)),
         )
     }
 
@@ -92,6 +92,19 @@ impl Project {
 
         new
     }
+}
+
+/// What two runs of one command have in common, however fast the system sets up a file watch.
+fn comparable(text: &str) -> String {
+    let is_about_speed = |line: &&str| {
+        line.contains("the system is slow to set up a file watch")
+            || line.contains("the system has finished setting up the file watches")
+    };
+
+    text.split_inclusive('\n')
+        .filter(|line| !is_about_speed(line))
+        .map(without_numbers)
+        .collect()
 }
 
 /// Blank the times, durations, and pids that differ from run to run.
