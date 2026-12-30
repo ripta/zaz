@@ -1,6 +1,6 @@
 //! File system watcher implementation.
 
-use crate::backend::{stops_everything, Backend, Command, Delivery, Done};
+use crate::backend::{stops_everything, Backend, Command, Delivery, Done, NewDir};
 use crate::paths::{follow_links, normalize, normalize_cached, LinkChain};
 use crate::rule::{Root, Rule};
 use crate::spelling;
@@ -22,6 +22,10 @@ const DIR_CHECK_CADENCE: Duration = Duration::from_secs(1);
 /// Whether a watch stays on a path, whatever directory is there. An inotify watch stays on the
 /// directory instead. It ends when that is deleted, and it follows a move.
 const WATCH_STAYS_ON_PATH: bool = cfg!(target_os = "macos");
+
+/// Whether the backend tells of a file that was written before its new directory was watched.
+/// FSEvents watches a whole tree at once. inotify needs a watch for each directory.
+const REPORTS_FILES_OF_NEW_DIRS: bool = cfg!(target_os = "macos");
 
 /// How long a change of the watches may take before the log says so.
 const SLOW_AFTER: Duration = Duration::from_secs(5);
@@ -203,13 +207,14 @@ enum Action {
     WatchDir(PathBuf),
     Unwatch(PathBuf),
     Restore(Vec<PathBuf>),
+    List(Vec<NewDir>),
 }
 
 impl Action {
     fn is_about(&self, dir: &Path) -> bool {
         match self {
             Self::WatchDir(own) | Self::Unwatch(own) => own == dir,
-            Self::Create | Self::WatchTree(_) | Self::Restore(_) => false,
+            Self::Create | Self::WatchTree(_) | Self::Restore(_) | Self::List(_) => false,
         }
     }
 }
@@ -524,6 +529,10 @@ impl Watcher {
                 trees: self.trees(),
                 dirs: dirs.clone(),
             },
+            Action::List(dirs) => Command::List {
+                dirs: dirs.clone(),
+                rule: self.rule.clone(),
+            },
         };
 
         self.expect(action);
@@ -554,7 +563,7 @@ impl Watcher {
 
         for sent in &self.sent {
             let (dirs, is_ending) = match &sent.action {
-                Action::Create => (Vec::new(), false),
+                Action::Create | Action::List(_) => (Vec::new(), false),
                 Action::Unwatch(dir) => (vec![dir.clone()], true),
                 Action::WatchTree(dir) | Action::WatchDir(dir) => (vec![dir.clone()], false),
                 Action::Restore(_) => (self.trees(), false),
@@ -621,12 +630,14 @@ impl Watcher {
         // A command that succeeds started the stream, with every watch that notify holds. A restore
         // then only has to confirm them.
         if let (Ok(_), Some(outage)) = (&done, self.outage.as_mut()) {
-            outage.retry_at = Instant::now();
+            if !matches!(sent.action, Action::List(_)) {
+                outage.retry_at = Instant::now();
+            }
         }
 
         let mut issues = Vec::new();
         match (sent.action, done) {
-            (Action::Create | Action::WatchTree(_), Ok(_)) => {}
+            (Action::Create | Action::WatchTree(_), Ok(_)) | (Action::List(_), _) => {}
             (Action::Create, Err(error)) => {
                 self.abandon_backend();
                 self.lose(&error);
@@ -815,7 +826,8 @@ impl Watcher {
             return;
         };
         let waited = now.saturating_duration_since(oldest.at);
-        if self.slow_since.is_some() || waited < SLOW_AFTER {
+        let is_list = matches!(oldest.action, Action::List(_));
+        if self.slow_since.is_some() || waited < SLOW_AFTER || is_list {
             return;
         }
 
@@ -1180,6 +1192,8 @@ impl Watcher {
     /// What the events say about the set of watched files is kept for [`Watcher::take_changes`],
     /// whether or not they pass.
     ///
+    /// The files of a directory that has just arrived come with a later call, once they are listed.
+    ///
     /// A source directory that was replaced or has appeared since the last look is watched here.
     ///
     /// What the backend finished is taken in as well, and lost watches are set up again when their
@@ -1194,6 +1208,7 @@ impl Watcher {
         self.retry_lost(now);
 
         let mut resync = false;
+        let mut new_dirs: Vec<NewDir> = Vec::new();
         let mut parents: HashMap<PathBuf, PathBuf> = HashMap::new();
 
         while let Ok((at, result)) = self.receiver.try_recv() {
@@ -1243,6 +1258,11 @@ impl Watcher {
                 );
                 if !WATCH_STAYS_ON_PATH && is_ended && self.requested_dirs.contains(&path) {
                     self.ended_dirs.insert(path.clone());
+                }
+
+                if is_structural {
+                    let dir = self.new_dir(event.kind, &path);
+                    new_dirs.extend(dir.filter(|dir| !new_dirs.contains(dir)));
                 }
 
                 let by_pattern = self.rule.matches(&path);
@@ -1304,6 +1324,9 @@ impl Watcher {
             }
         }
 
+        if !new_dirs.is_empty() && !self.is_backend_gone {
+            self.send(Action::List(new_dirs));
+        }
         if resync {
             self.resync_targets();
         }
@@ -1316,6 +1339,25 @@ impl Watcher {
         } else {
             None
         }
+    }
+
+    /// The directory at `path` when it has just arrived with files that no event tells of, and a
+    /// group could match one.
+    fn new_dir(&self, kind: EventKind, path: &Path) -> Option<NewDir> {
+        let is_moved = matches!(kind, EventKind::Modify(ModifyKind::Name(_)));
+        let is_told = matches!(kind, EventKind::Create(_)) && REPORTS_FILES_OF_NEW_DIRS;
+
+        if is_told || matches!(kind, EventKind::Remove(_)) || !self.rule.could_match_under(path) {
+            return None;
+        }
+
+        // The old name of a moved directory has nothing left behind it.
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.is_dir())
+            .then(|| NewDir {
+                path: path.to_path_buf(),
+                is_moved,
+            })
     }
 
     /// Follow the links of every source again after an event on a link or a change of a directory.
@@ -1543,6 +1585,71 @@ mod tests {
         drain(&mut watcher, &patterns);
 
         assert_every_readable_directory_fires(&mut watcher, &moved);
+    }
+
+    /// Catches files that send no event of their own, since they arrive with their directory. The
+    /// system tells of a moved directory alone, and Linux watches a new one only after the fact.
+    #[test]
+    fn the_files_that_arrive_with_a_directory_fire() {
+        for is_moved in [false, true] {
+            let tree = tempfile::tempdir().unwrap();
+            let root = tree.path().canonicalize().unwrap();
+            let elsewhere = tempfile::tempdir().unwrap();
+            let up = root.join("up");
+            let made_at = if is_moved {
+                elsewhere.path().join("up")
+            } else {
+                up.clone()
+            };
+            let patterns = PatternSet::new(&["**/*.env".to_string()], &[], &root).unwrap();
+            let mut watcher = watcher();
+            watcher.watch(&root).unwrap();
+            drain(&mut watcher, &patterns);
+
+            std::fs::create_dir_all(made_at.join("deep/er")).unwrap();
+            for file in ["app.env", "notes.txt", "deep/er/app.env"] {
+                std::fs::write(made_at.join(file), "A=1\n").unwrap();
+            }
+            if is_moved {
+                std::fs::rename(&made_at, &up).unwrap();
+            }
+
+            let mut missing = HashSet::from([up.join("app.env"), up.join("deep/er/app.env")]);
+            wait_for(&mut watcher, &patterns, |events| {
+                for event in events {
+                    assert!(event.path.ends_with("app.env"), "{event:?}");
+                    missing.remove(&event.path);
+                }
+                missing.is_empty()
+            });
+        }
+    }
+
+    /// Catches a build or an install that has every directory it makes listed for nothing.
+    #[test]
+    fn a_directory_that_every_group_ignores_is_not_listed() {
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path().canonicalize().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let mut watcher = watcher();
+        watcher.watch(&root).unwrap();
+        watcher.set_patterns(vec![
+            PatternSet::new(&["**/*".to_string()], &[], &root).unwrap()
+        ]);
+
+        for (name, is_listed) in [("target", false), ("src", true)] {
+            let made_at = elsewhere.path().join(name);
+            make_source(&made_at);
+            std::fs::rename(&made_at, root.join(name)).unwrap();
+
+            let before = watcher.sent_count;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                watcher.poll();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(watcher.sent_count > before, is_listed, "{name}");
+        }
     }
 
     /// Poll until an event of `kind` names `source`, or fail after a generous wait.

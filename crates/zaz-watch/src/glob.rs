@@ -87,6 +87,15 @@ impl PatternSet {
         hit(&self.include) && !hit(&self.exclude) && !ignored_by_default
     }
 
+    /// Whether the default ignores cover everything under `dir`, so that no file there can match.
+    pub(crate) fn ignores_all_under(&self, dir: &Path) -> bool {
+        // Every default ignore that covers one plain name in a directory covers them all.
+        self.bases
+            .iter()
+            .find_map(|base| dir.strip_prefix(base).ok())
+            .is_some_and(|relative| DEFAULT_EXCLUDE.is_match(relative.join("file")))
+    }
+
     /// Check if this pattern set has any include patterns.
     pub fn is_empty(&self) -> bool {
         self.include.is_empty()

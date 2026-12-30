@@ -49,6 +49,17 @@ impl Rule {
         self.sets.iter().any(|set| set.matches(reported))
     }
 
+    /// Whether any set could select a file under `dir`, which is in the watched form.
+    pub(crate) fn could_match_under(&self, dir: &Path) -> bool {
+        self.roots
+            .iter()
+            .any(|root| dir.starts_with(&root.reported))
+            && self
+                .sets
+                .iter()
+                .any(|set| !set.is_empty() && !set.ignores_all_under(dir))
+    }
+
     /// Whether a matched file, by its real path, lies where patterns apply. With no root watched
     /// every path does.
     pub(crate) fn admits(&self, real: &Path) -> bool {
