@@ -1,7 +1,7 @@
 //! Color in the text output of `zaz`, decided for each stream on its own.
 //!
-//! A stream carries color codes only when it is a terminal and `NO_COLOR` is unset or empty. The
-//! terminal cases run `zaz` on a real pty.
+//! A stream carries color codes only when it is a terminal, `NO_COLOR` is unset or empty, and
+//! `TERM` is not `dumb`. The terminal cases run `zaz` on a real pty.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -122,6 +122,17 @@ struct PtyRun {
 
 /// Run `zaz` with `args` on a new pty, through a shell that applies `redirect` to it.
 fn run_on_pty(project: &Project, no_color: Option<&str>, args: &[&str], redirect: &str) -> PtyRun {
+    run_on_pty_of(Some("xterm"), project, no_color, args, redirect)
+}
+
+/// [`run_on_pty`], with `TERM` set to `term`.
+fn run_on_pty_of(
+    term: Option<&str>,
+    project: &Project,
+    no_color: Option<&str>,
+    args: &[&str],
+    redirect: &str,
+) -> PtyRun {
     const EXIT_MARK: &str = "zaz-exit=";
 
     let pair = native_pty_system()
@@ -154,7 +165,10 @@ fn run_on_pty(project: &Project, no_color: Option<&str>, args: &[&str], redirect
     cmd.arg(zaz_bin());
     cmd.args(args);
     cmd.cwd(&project.dir);
-    cmd.env("TERM", "xterm");
+    match term {
+        Some(term) => cmd.env("TERM", term),
+        None => cmd.env_remove("TERM"),
+    }
     cmd.env("XDG_STATE_HOME", test_state_home());
     cmd.env("XDG_CONFIG_HOME", project.dir.join("config"));
     match no_color {
@@ -271,6 +285,30 @@ fn status_with_no_daemon_on_a_terminal_honors_no_color() {
     let plain = run_on_pty(&project, Some("1"), &args, "");
     assert_eq!(plain.exit_code, 3, "{:?}", plain.output);
     assert_plain("status", &plain.output, &["hint: "]);
+}
+
+/// Catches a command that decides on color without asking what the terminal can show. `run-tasks`
+/// logs to the console, which has its own setup.
+#[test]
+fn a_dumb_terminal_gets_no_color() {
+    let project = project(&VALID);
+
+    for (args, expected) in [
+        (&["check", "zaz.toml"][..], "zaz.toml: OK"),
+        (&["--socket", "daemon.sock", "status"], "hint: "),
+        (&["--socket", "daemon.sock", "reload"], "hint: "),
+        (&["run-tasks"], "INFO"),
+    ] {
+        let dumb = run_on_pty_of(Some("dumb"), &project, None, args, "");
+        assert_plain(&format!("{args:?}"), &dumb.output, &[expected]);
+
+        let unset = run_on_pty_of(None, &project, None, args, "");
+        assert!(
+            unset.output.contains(ESC),
+            "{args:?}: no color with TERM unset: {:?}",
+            unset.output
+        );
+    }
 }
 
 /// Catches color codes in the log that an MCP client keeps of the server's stderr. The server logs

@@ -94,12 +94,12 @@ so operators always know where the recovery suggestion lives.
   the error carries, then a `hint: <recovery>` line when a variant in the
   chain exposes one. Every label right-aligns to the same colon, so a
   block with three annotations reads as one paragraph. ANSI coloring needs
-  stderr to be a terminal and `NO_COLOR` to be unset or empty, so non-TTY
-  consumers see plain text and substring matchers stay stable. A block printed
-  on stdout follows the same rule for stdout. `zaz check`'s validation printer
-  does too, deciding for each stream it writes. It also puts the message first
-  and `hint:` on its own line beneath, but at its own indent rather than in
-  this column.
+  stderr to be a terminal, `NO_COLOR` to be unset or empty, and `TERM` not to
+  be `dumb`. So non-TTY consumers see plain text, and substring matchers stay
+  stable. A block printed on stdout follows the same rule for stdout.
+  `zaz check`'s validation printer does too, deciding for each stream it writes.
+  It also puts the message first and `hint:` on its own line beneath, but at its
+  own indent rather than in this column.
 - **Daemon-API verbs share wording.** The verbs that talk to a running
   daemon (`status`, `show-env`, `restart-group`, `restart-process`, `stop`,
   `reload`) render the daemon's reply through `handle_daemon_response` in

@@ -113,7 +113,7 @@ fn init_tracing(
     // A console that is not a terminal is a log file, usually the one every daemon shares. Lines
     // there carry the pid and no color codes.
     let console_is_terminal = std::io::stdout().is_terminal();
-    let console_color = color_allowed(console_is_terminal, std::env::var_os("NO_COLOR").as_deref());
+    let console_color = color_for(std::io::stdout());
     let console_format = || {
         let pretty = WithPid::when(
             !console_is_terminal,
@@ -577,12 +577,14 @@ fn color_for(stream: impl std::io::IsTerminal) -> bool {
     color_allowed(
         stream.is_terminal(),
         std::env::var_os("NO_COLOR").as_deref(),
+        std::env::var_os("TERM").as_deref(),
     )
 }
 
-/// The rule of [`color_for`]: a terminal gets color unless `NO_COLOR` is set and not empty.
-fn color_allowed(is_terminal: bool, no_color: Option<&OsStr>) -> bool {
-    is_terminal && no_color.is_none_or(|v| v.is_empty())
+/// The rule of [`color_for`]: a terminal gets color unless `NO_COLOR` is set and not empty, or `TERM`
+/// is `dumb`.
+fn color_allowed(is_terminal: bool, no_color: Option<&OsStr>, term: Option<&OsStr>) -> bool {
+    is_terminal && no_color.is_none_or(|v| v.is_empty()) && term.is_none_or(|v| v != "dumb")
 }
 
 /// Width of the label column in an operator-facing error block.
@@ -610,7 +612,7 @@ fn labeled_line(label: &str, value: &str, colored: bool) -> String {
 /// `check_config`'s validation printer: an `Error: <message>` line, any labeled
 /// annotation lines the error carries, and a `       hint: <recovery>` line
 /// underneath when the underlying error type provides one. Labels are styled
-/// when stderr is a TTY and `NO_COLOR` is unset or empty, and emitted as plain
+/// when [`color_for`] allows color on stderr, and emitted as plain
 /// text otherwise so the output remains substring-searchable for scripted
 /// consumers.
 fn report_error(err: &anyhow::Error, given: &GivenFlags) {
@@ -3099,20 +3101,24 @@ mod tests {
 
     /// Catches a change to who gets color, such as an empty `NO_COLOR` turning it off.
     #[test]
-    fn color_is_for_a_terminal_unless_no_color_has_a_value() {
-        for (is_terminal, no_color, expected) in [
-            (true, None, true),
-            (true, Some(""), true),
-            (true, Some("1"), false),
-            (true, Some("0"), false),
-            (false, None, false),
-            (false, Some(""), false),
-            (false, Some("1"), false),
+    fn color_is_for_a_terminal_unless_no_color_has_a_value_or_the_terminal_is_dumb() {
+        for (is_terminal, no_color, term, expected) in [
+            (true, None, Some("xterm"), true),
+            (true, None, None, true),
+            (true, None, Some(""), true),
+            (true, None, Some("dumb"), false),
+            (true, Some(""), Some("dumb"), false),
+            (true, Some(""), Some("xterm"), true),
+            (true, Some("1"), Some("xterm"), false),
+            (true, Some("0"), Some("xterm"), false),
+            (false, None, Some("xterm"), false),
+            (false, Some(""), Some("xterm"), false),
+            (false, Some("1"), Some("xterm"), false),
         ] {
             assert_eq!(
-                color_allowed(is_terminal, no_color.map(OsStr::new)),
+                color_allowed(is_terminal, no_color.map(OsStr::new), term.map(OsStr::new)),
                 expected,
-                "is_terminal={is_terminal} NO_COLOR={no_color:?}"
+                "is_terminal={is_terminal} NO_COLOR={no_color:?} TERM={term:?}"
             );
         }
     }
