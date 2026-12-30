@@ -42,7 +42,7 @@ pub(crate) fn command_watch_paths(
     by_level
 }
 
-/// Every watched source of a config, keyed by its path in the watcher's normal form.
+/// Every watched source of a config, by the key the watcher knows it by.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SourceIndex {
     by_key: BTreeMap<PathBuf, Vec<EnvFileLevel>>,
@@ -151,7 +151,7 @@ impl SourceIndex {
             field: field.to_string(),
             path: path.to_path_buf(),
             configured,
-            key: zaz_watch::normalize(path),
+            key: zaz_watch::source_key(path),
         });
     }
 
@@ -190,7 +190,7 @@ impl SourceIndex {
     }
 
     fn add(&mut self, level: EnvFileLevel, path: PathBuf) {
-        let key = zaz_watch::normalize(&path);
+        let key = zaz_watch::source_key(&path);
         let levels = self.by_key.entry(key).or_default();
 
         if !levels.contains(&level) {

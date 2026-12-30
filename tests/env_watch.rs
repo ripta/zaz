@@ -393,6 +393,52 @@ fn a_source_outside_the_config_directory_is_watched_through_its_parent() {
     assert_eq!(lines, ["V=1 W=one", "V=2 W=one", "V=2 W=two"]);
 }
 
+/// Catches a watcher and a daemon that know a source by where its directory led at the load, or that
+/// disagree on its key once that has changed.
+#[test]
+fn sources_behind_a_directory_link_follow_the_link_when_it_is_repointed() {
+    let mut project = Project::new();
+    let outside = TempDir::new().unwrap();
+    let base = outside.path();
+    for (release, value) in [("release-1", "1"), ("release-2", "2")] {
+        std::fs::create_dir(base.join(release)).unwrap();
+        std::fs::write(base.join(release).join("app.env"), format!("V={value}\n")).unwrap();
+        std::fs::write(base.join(release).join("lock"), value).unwrap();
+    }
+    let current = base.join("current");
+    std::os::unix::fs::symlink("release-1", &current).unwrap();
+
+    let path = current.display();
+    let stub = project.stub(
+        "envcmd",
+        &format!("printf '{{\"V\":\"%s\"}}' \"$(cat {path}/lock)\""),
+    );
+    project.start(&format!(
+        "{FAST}\n[[group]]\nname = \"file\"\nenv_file = \"{path}/app.env\"\n{}\n\
+         [[group]]\nname = \"command\"\nenv_command = '{stub}'\nenv_watch = [\"{path}/lock\"]\n{}",
+        task("file.log"),
+        task("command.log")
+    ));
+    project.wait_for_lines("file.log", 1);
+    project.wait_for_lines("command.log", 1);
+
+    std::fs::remove_file(&current).unwrap();
+    std::os::unix::fs::symlink("release-2", &current).unwrap();
+    for log in ["file.log", "command.log"] {
+        assert_eq!(project.wait_for_lines(log, 2), ["V=1", "V=2"], "{log}");
+    }
+
+    std::fs::write(base.join("release-2/app.env"), "V=3\n").unwrap();
+    std::fs::write(base.join("release-2/lock"), "3").unwrap();
+    for log in ["file.log", "command.log"] {
+        assert_eq!(
+            project.wait_for_lines(log, 3),
+            ["V=1", "V=2", "V=3"],
+            "{log}"
+        );
+    }
+}
+
 #[test]
 fn a_config_directory_reached_through_a_symlink_sees_edits_and_new_sources() {
     let real = TempDir::new().unwrap();

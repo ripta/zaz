@@ -1236,7 +1236,8 @@ env_watch = [".envrc", "flake.nix", "flake.lock"]
 ```
 
 A watched file and its directory may be missing at load. zaz finds the file when it appears. It also finds a directory
-that was deleted, moved, or replaced, within about a second. The system can take longer to set up the watch of such a
+that was deleted, moved, or replaced, within about a second. That includes a link in the path, such as `current` in
+`current/app.env`, that is pointed at another directory. The system can take longer to set up the watch of such a
 directory. [`zaz status`](cli.md#zaz-status) says so then, and a save made meanwhile is noticed once the watch is set
 up.
 

@@ -140,7 +140,7 @@ impl WalkPlan {
     /// That needs a file that still resolves to where it did when its watches were made. A dangling
     /// link has none, and neither does a link that was repointed since.
     fn source_file(&self, source: &Source) -> Option<PathBuf> {
-        let registered = source.target.as_ref().unwrap_or(&source.key);
+        let registered = source.target.as_ref().unwrap_or(&source.real);
         let file = source.key.canonicalize().ok()?;
 
         // The same file under another spelling of the same name still fires.
@@ -160,7 +160,7 @@ impl WalkPlan {
                 .is_some_and(|dir| self.rule.under_a_root(dir) || self.source_dirs.contains(dir))
         };
 
-        (is_watched(&source.key) && is_watched(registered)).then_some(file)
+        (is_watched(&source.real) && is_watched(registered)).then_some(file)
     }
 }
 

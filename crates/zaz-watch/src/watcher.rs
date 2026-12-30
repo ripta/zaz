@@ -1,7 +1,7 @@
 //! File system watcher implementation.
 
 use crate::backend::{stops_everything, Backend, Command, Delivery, Done, NewDir};
-use crate::paths::{follow_links, normalize, normalize_cached, LinkChain};
+use crate::paths::{follow_links, normalize, normalize_cached, source_key, LinkChain};
 use crate::rule::{Root, Rule};
 use crate::spelling;
 use crate::{EventBatch, PatternSet, WalkPlan, WatchError};
@@ -71,7 +71,7 @@ pub struct FileEvent {
     /// The kind of change.
     pub kind: FileEventKind,
 
-    /// The registered source this event concerns, as [`Watcher::set_sources`] normalized it.
+    /// The registered source this event concerns, by its [`source_key`].
     ///
     /// An event on a source symlink and an event on the file the link points at both name the
     /// link. It is `None` for an event that only the group patterns matched.
@@ -92,11 +92,14 @@ pub enum FileEventKind {
 /// One watched source and the keys that name it.
 #[derive(Debug, Clone)]
 pub(crate) struct Source {
-    /// The source path in normal form. The last component is never resolved.
+    /// What the source is known by, whatever its links lead to. See [`source_key`].
     pub(crate) key: PathBuf,
 
-    /// While the source is a symlink, the file it leads to, which may not exist yet. While its
-    /// directory has become one, its real path.
+    /// The source path in normal form, as its directory resolves now. The last component is never
+    /// resolved.
+    pub(crate) real: PathBuf,
+
+    /// While the source is a symlink, the file it leads to, which may not exist yet.
     ///
     /// notify reports an edit made through a link under the target's own entry, so the target
     /// is a second key for the same source.
@@ -110,31 +113,20 @@ pub(crate) struct Source {
 impl Source {
     /// The source `key`, with the links it leads through as they are now.
     fn new(key: PathBuf) -> Self {
-        let LinkChain { mut middle, target } = follow_links(&key);
         let real = normalize(&key);
-
-        // The directory became a link after the key was made, and events name the files in it by
-        // their real path.
-        let target = match target {
-            Some(target) => {
-                if real != key {
-                    middle.insert(0, real);
-                }
-                Some(target)
-            }
-            None => (real != key).then_some(real),
-        };
+        let LinkChain { middle, target } = follow_links(&real);
 
         Self {
             key,
+            real,
             target,
             middle,
         }
     }
 
-    /// Every path whose events name the source.
+    /// Every path whose events name the source. Events name a file by its real path.
     fn keys(&self) -> impl Iterator<Item = &PathBuf> {
-        std::iter::once(&self.key)
+        std::iter::once(&self.real)
             .chain(&self.middle)
             .chain(&self.target)
     }
@@ -281,7 +273,7 @@ impl SourcePrints {
     /// Look at each source now. The paths are the ones [`Watcher::set_sources`] takes.
     pub fn of(paths: &[PathBuf]) -> Self {
         let prints = paths.iter().map(|path| {
-            let key = normalize(path);
+            let key = source_key(path);
             let print = Print::of(&key);
 
             (key, print)
@@ -917,7 +909,7 @@ impl Watcher {
         self.sources.clear();
 
         for path in paths {
-            let key = normalize(path);
+            let key = source_key(path);
 
             self.sources.insert(key.clone(), Source::new(key));
         }
@@ -986,8 +978,7 @@ impl Watcher {
         }
     }
 
-    /// The sources whose file may have appeared since the last call, as
-    /// [`Watcher::set_sources`] normalized them.
+    /// The sources whose file may have appeared since the last call, each by its [`source_key`].
     pub fn take_appeared(&mut self) -> HashSet<PathBuf> {
         std::mem::take(&mut self.appeared)
     }
@@ -1338,9 +1329,13 @@ impl Watcher {
                 };
 
                 // An event on a source's own path, under any spelling, can move its other keys.
-                if sources.iter().any(|source| {
-                    spelling::fold(source.as_os_str()) == spelling::fold(normal.as_os_str())
-                }) {
+                let own = |source: &Source| {
+                    spelling::fold(source.real.as_os_str()) == spelling::fold(normal.as_os_str())
+                };
+                if sources
+                    .iter()
+                    .any(|key| self.sources.get(key).is_some_and(own))
+                {
                     resync = true;
                 }
 
@@ -1946,6 +1941,39 @@ mod tests {
         let (_links, link) = link_in_its_own_dir(&middle);
 
         assert_fires_after(&link, || repoint(&middle, &second));
+    }
+
+    /// Make `release-1/app.env` and `release-2/app.env` in a new temp dir, and link `current` to the
+    /// first. Returns the temp dir and its path.
+    fn releases() -> (tempfile::TempDir, PathBuf) {
+        let outside = tempfile::tempdir().unwrap();
+        let base = outside.path().canonicalize().unwrap();
+        make_source(&base.join("release-1"));
+        make_source(&base.join("release-2"));
+        std::os::unix::fs::symlink("release-1", base.join("current")).unwrap();
+
+        (outside, base)
+    }
+
+    /// Catches a source that is known by where its directory led at the load.
+    #[test]
+    fn a_source_follows_a_directory_link_in_its_path_that_is_repointed() {
+        let (_outside, base) = releases();
+
+        assert_fires_after(&base.join("current/app.env"), || {
+            repoint(&base.join("current"), Path::new("release-2"));
+        });
+    }
+
+    /// Catches a directory link that only the text of a source link names.
+    #[test]
+    fn a_link_source_follows_a_directory_link_in_its_text_that_is_repointed() {
+        let (_outside, base) = releases();
+        let (_links, link) = link_in_its_own_dir(&base.join("current/app.env"));
+
+        assert_fires_after(&link, || {
+            repoint(&base.join("current"), Path::new("release-2"));
+        });
     }
 
     /// Catches a loop of links that is dropped whole, so that nothing sees its repair.
