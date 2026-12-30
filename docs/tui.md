@@ -255,14 +255,23 @@ one row into the next is missed, and `^` and `$` match at the ends of each row.
 |-----|--------|
 | `f` | Enter filter mode |
 | `/` | Enter search mode |
-| `Enter` | Apply the typed regex (filter or search) |
+| `Enter` | Apply the typed regex (filter or search). A search jumps to its first match |
 | `Backspace` | Delete the last character of the input |
 | `Esc` | Cancel input and discard the typed regex |
 | `n` | Jump to the next search match |
 | `N` | Jump to the previous search match |
 
+A search looks through the focused log or pane. `Enter` jumps to the first match
+from the top of the view down. `n` goes on to newer lines and `N` to older ones,
+and each starts over at the other end of the log. A jump leaves follow mode, as
+scrolling does. The status bar shows the line it reached, or `No match`.
+
+A jump also finds lines that the TUI has not loaded. It reads them from the
+daemon, which can take a while in a very long log. `Esc` stops it and clears the
+search. Scrolling stops it too.
+
 While a filter is active, lazy log loading from the daemon is disabled; only
-already-loaded lines are matched. Clearing the filter (see Esc table below)
+already-loaded lines are matched, by a search too. Clearing the filter (see Esc table below)
 re-enables lazy loading.
 
 ### Style and pane controls

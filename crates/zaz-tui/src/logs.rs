@@ -13,7 +13,8 @@ use zaz_config::LogColorConfig;
 use crate::ansi;
 use crate::daemon::{LogLine, LogSource, NumberedLogLine, PageKey, ReadMode};
 use crate::json::JsonFields;
-use crate::numbered::{Incoming, NumberedLogs, NumberedView, RETRY_AFTER};
+use crate::numbered::{coverage, Incoming, NumberedLogs, NumberedView, RETRY_AFTER};
+use crate::search::{Direction, Scan, Span};
 
 /// Regex to match ANSI escape sequences that are NOT color/style codes.
 /// Keeps: `\x1b[...m` (SGR color/style codes)
@@ -396,74 +397,6 @@ impl PageCache {
     }
 }
 
-/// Search state for navigating matches.
-#[derive(Debug, Clone)]
-pub struct SearchState {
-    /// The compiled regex pattern.
-    pub pattern: Regex,
-    /// Current match index (0-based).
-    pub current_match: usize,
-    /// Total number of matches.
-    pub total_matches: usize,
-    /// Line indices of matches (for quick navigation).
-    pub match_indices: Vec<usize>,
-}
-
-impl SearchState {
-    /// Create a new search state from a pattern.
-    pub fn new(pattern: &str) -> Result<Self, regex::Error> {
-        let regex = Regex::new(pattern)?;
-        Ok(Self {
-            pattern: regex,
-            current_match: 0,
-            total_matches: 0,
-            match_indices: Vec::new(),
-        })
-    }
-
-    /// Update match indices based on visible lines.
-    pub fn update_matches(&mut self, lines: &[&str]) {
-        self.match_indices.clear();
-        for (idx, line) in lines.iter().enumerate() {
-            if self.pattern.is_match(line) {
-                self.match_indices.push(idx);
-            }
-        }
-        self.total_matches = self.match_indices.len();
-        // Clamp current match to valid range
-        if self.current_match >= self.total_matches && self.total_matches > 0 {
-            self.current_match = self.total_matches - 1;
-        }
-    }
-
-    /// Move to next match, returning the line index.
-    pub fn next_match(&mut self) -> Option<usize> {
-        if self.match_indices.is_empty() {
-            return None;
-        }
-        self.current_match = (self.current_match + 1) % self.total_matches;
-        Some(self.match_indices[self.current_match])
-    }
-
-    /// Move to previous match, returning the line index.
-    pub fn prev_match(&mut self) -> Option<usize> {
-        if self.match_indices.is_empty() {
-            return None;
-        }
-        if self.current_match == 0 {
-            self.current_match = self.total_matches - 1;
-        } else {
-            self.current_match -= 1;
-        }
-        Some(self.match_indices[self.current_match])
-    }
-
-    /// Get the current match line index.
-    pub fn current_line(&self) -> Option<usize> {
-        self.match_indices.get(self.current_match).copied()
-    }
-}
-
 /// Per-process log storage with filtering and search.
 ///
 /// The TUI holds what it reads of the daemon's logs by line number. The offset-addressed model
@@ -489,8 +422,8 @@ pub struct LogBuffer {
     max_bytes: usize,
     /// Active filter pattern (hides non-matching lines).
     filter: Option<Regex>,
-    /// Active search state (highlights and navigates matches).
-    search: Option<SearchState>,
+    /// Active search pattern (highlights matching lines).
+    search: Option<Regex>,
     /// Whether to auto-scroll on new logs.
     follow_mode: bool,
     /// Currently selected process for log viewing.
@@ -793,7 +726,7 @@ impl LogBuffer {
         if pattern.is_empty() {
             self.search = None;
         } else {
-            self.search = Some(SearchState::new(pattern)?);
+            self.search = Some(Regex::new(pattern)?);
         }
         Ok(())
     }
@@ -808,39 +741,129 @@ impl LogBuffer {
         self.search.is_some()
     }
 
-    /// Get a reference to the search state.
-    pub fn search_state(&self) -> Option<&SearchState> {
-        self.search.as_ref()
-    }
-
-    /// Get a mutable reference to the search state.
-    pub fn search_state_mut(&mut self) -> Option<&mut SearchState> {
-        self.search.as_mut()
-    }
-
-    /// Update search matches for the given lines.
-    pub fn update_search_matches(&mut self, lines: &[&str]) {
-        if let Some(search) = &mut self.search {
-            search.update_matches(lines);
-        }
-    }
-
-    /// Move to next search match.
-    pub fn next_search_match(&mut self) -> Option<usize> {
-        self.search.as_mut().and_then(|s| s.next_match())
-    }
-
-    /// Move to previous search match.
-    pub fn prev_search_match(&mut self) -> Option<usize> {
-        self.search.as_mut().and_then(|s| s.prev_match())
-    }
-
     /// Check if a line matches the current search pattern.
     pub fn is_search_match(&self, line: &str) -> bool {
         self.search
             .as_ref()
-            .map(|s| s.pattern.is_match(line))
+            .map(|pattern| pattern.is_match(line))
             .unwrap_or(false)
+    }
+
+    /// Look through a span of a view's lines for the first search match in `direction`.
+    ///
+    /// Only the lines a filter leaves count. It looks at the lines held, and stops at the first
+    /// one that has to be read.
+    pub(crate) fn scan(&self, name: &str, span: Span, direction: Direction) -> Scan {
+        let Some(pattern) = &self.search else {
+            return Scan::End;
+        };
+
+        match self.mode {
+            ReadMode::Numbered => {
+                self.numbered
+                    .scan(name, span, direction, pattern, self.filter.as_ref())
+            }
+            ReadMode::Legacy => self.scan_offsets(name, span, direction, pattern),
+        }
+    }
+
+    /// Look through the lines of a page that [`Scan::ReadPage`] asked for. Returns the first match,
+    /// and what the page leaves of `span`.
+    pub(crate) fn scan_page(
+        &self,
+        key: &PageKey,
+        lines: Vec<NumberedLogLine>,
+        span: Span,
+        direction: Direction,
+    ) -> (Option<u64>, Span) {
+        let lines = incoming(lines, self.json.as_ref());
+        let (lo, hi) = coverage(key, &lines);
+        let rest = match direction {
+            Direction::Down => Span { lo: hi, ..span },
+            Direction::Up => Span { hi: lo, ..span },
+        };
+
+        let mut matches = lines
+            .iter()
+            .filter(|line| (span.lo..span.hi).contains(&line.number))
+            .filter(|line| self.is_search_match(line.log.shown_text()))
+            .map(|line| line.number);
+        let found = match direction {
+            Direction::Down => matches.next(),
+            Direction::Up => matches.next_back(),
+        };
+
+        (found, rest)
+    }
+
+    fn scan_offsets(&self, name: &str, span: Span, direction: Direction, pattern: &Regex) -> Scan {
+        /// Most rows looked at in one go, since each is copied.
+        const ROWS: usize = 2_000;
+
+        let total = self.total_count(name);
+        let clamp = |offset: u64| usize::try_from(offset).unwrap_or(total).min(total);
+        let (mut lo, mut hi) = (clamp(span.lo), clamp(span.hi));
+
+        while lo < hi {
+            let count = ROWS.min(hi - lo);
+            let start = match direction {
+                Direction::Down => lo,
+                Direction::Up => hi - count,
+            };
+            let entries = self.get_display_lines(name, start, count);
+            let mut rows = entries.iter().enumerate();
+
+            while let Some((row, entry)) = match direction {
+                Direction::Down => rows.next(),
+                Direction::Up => rows.next_back(),
+            } {
+                let offset = start + row;
+                if let Some(entry) = entry {
+                    if pattern.is_match(entry.log.shown_text()) {
+                        return Scan::Match(offset as u64);
+                    }
+                    continue;
+                }
+
+                let rest = match direction {
+                    Direction::Down => Span {
+                        lo: offset as u64,
+                        ..span
+                    },
+                    Direction::Up => Span {
+                        hi: offset as u64 + 1,
+                        ..span
+                    },
+                };
+                let page = self
+                    .visible_to_daemon_offset(name, offset)
+                    .map(|offset| offset / PAGE_SIZE);
+                let cache = self.page_caches.get(name);
+                if page.is_some_and(|page| cache.is_some_and(|cache| cache.is_pending(page))) {
+                    return Scan::Wait { rest };
+                }
+                if let Some(&(offset, limit)) = self.needs_fetch(name, offset, offset + 1).first() {
+                    return Scan::ReadOffsets {
+                        offset,
+                        limit,
+                        rest,
+                    };
+                }
+                // The daemon was asked for this row and no longer has it.
+            }
+
+            match direction {
+                Direction::Down => lo += count,
+                Direction::Up => hi -= count,
+            }
+        }
+
+        Scan::End
+    }
+
+    /// Mark the offset page that starts at `offset` as asked for.
+    pub(crate) fn mark_offset_page(&mut self, name: &str, offset: usize) {
+        self.mark_pending(name, offset / PAGE_SIZE);
     }
 
     /// Check if follow mode is enabled.
@@ -1649,24 +1672,6 @@ mod tests {
         assert!(buffer.is_search_match("Match here"));
         assert!(buffer.is_search_match("MATCH"));
         assert!(buffer.is_search_match("match"));
-    }
-
-    #[test]
-    fn test_search_navigation() {
-        let lines = vec!["Line 1", "Match A", "Line 3", "Match B", "Match C"];
-
-        let mut state = SearchState::new("Match").unwrap();
-        state.update_matches(&lines);
-
-        assert_eq!(state.total_matches, 3);
-        assert_eq!(state.current_line(), Some(1)); // Match A
-
-        assert_eq!(state.next_match(), Some(3)); // Match B
-        assert_eq!(state.next_match(), Some(4)); // Match C
-        assert_eq!(state.next_match(), Some(1)); // Wrap to Match A
-
-        assert_eq!(state.prev_match(), Some(4)); // Match C
-        assert_eq!(state.prev_match(), Some(3)); // Match B
     }
 
     #[test]

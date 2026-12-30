@@ -3,6 +3,7 @@
 use crate::colors::LogColors;
 use crate::daemon::{ClientCommand, DaemonConnection, LogEvent, PageKey, ReadMode};
 use crate::logs::LogBuffer;
+use crate::search::{Direction, SearchJump};
 use crate::styles::{get_renderer, KeyResult};
 use crate::{events, Event, TuiError};
 use crossterm::{
@@ -136,6 +137,8 @@ pub struct App {
     pub filter_input: String,
     /// Search input buffer.
     pub search_input: String,
+    /// Where the jumps between search matches stand.
+    pub(crate) search_jump: SearchJump,
 
     // === Animation ===
     /// Animation tick counter (0-255, wraps).
@@ -266,6 +269,7 @@ impl App {
             input_mode: InputMode::Normal,
             filter_input: String::new(),
             search_input: String::new(),
+            search_jump: SearchJump::default(),
             animation_tick: 0,
             log_colors: LogColors::new(&user_config.log_colors),
             user_config,
@@ -537,6 +541,8 @@ impl App {
             self.apply_log_event(event, Instant::now());
         }
 
+        self.continue_jump();
+
         // Request pages if needed for current scroll position
         self.request_pages_if_needed(Instant::now());
     }
@@ -601,6 +607,7 @@ impl App {
                 offset,
                 message,
             } => {
+                self.fail_search_offsets(&name, &message);
                 self.logs.fail_offset_page(&name, offset, message, now);
             }
             LogEvent::FollowError(message) => {
@@ -611,10 +618,14 @@ impl App {
                 lines,
                 rows_before,
             } => {
-                self.logs.apply_page(&key, lines, rows_before);
+                if let Some(lines) = self.take_search_page(&key, lines) {
+                    self.logs.apply_page(&key, lines, rows_before);
+                }
             }
             LogEvent::PageError { key, message } => {
-                self.logs.fail_page(&key, message, now);
+                if !self.fail_search_page(&key, &message) {
+                    self.logs.fail_page(&key, message, now);
+                }
             }
         }
     }
@@ -624,6 +635,7 @@ impl App {
     /// clear cutoffs match nothing.
     fn reset_log_views(&mut self) {
         self.logs.clear_all();
+        self.reset_jump();
         self.log_epoch += 1;
         self.log_anchor = 0;
         self.pane_anchor.clear();
@@ -644,16 +656,7 @@ impl App {
                     self.read_pages_for("*", self.full_anchor(), self.log_visible_height, now);
             }
             TuiStyle::MultiPane => {
-                let mut processes = Vec::new();
-                for group in self.state.groups.values() {
-                    for task in &group.tasks {
-                        processes.push(task.name.clone());
-                    }
-                    for service in &group.services {
-                        processes.push(service.name.clone());
-                    }
-                }
-
+                let processes = self.pane_names();
                 let per_page = self.panes_per_page;
                 let first = self.current_page * per_page;
                 let last = (first + per_page).min(processes.len());
@@ -668,6 +671,20 @@ impl App {
                 }
             }
         }
+    }
+
+    /// The process each pane shows, in pane order.
+    pub(crate) fn pane_names(&self) -> Vec<String> {
+        self.state
+            .groups
+            .values()
+            .flat_map(|group| {
+                let tasks = group.tasks.iter().map(|task| task.name.clone());
+                let services = group.services.iter().map(|service| service.name.clone());
+
+                tasks.chain(services)
+            })
+            .collect()
     }
 
     /// Plan and send the page reads of one view, by number or by offset as the mode says. Returns
@@ -694,49 +711,65 @@ impl App {
 
     fn send_offset_page_reads(&mut self, name: &str, reads: Vec<(usize, usize)>) {
         for (offset, limit) in reads {
-            let sent = match self.daemon {
-                Some(ref daemon) => {
-                    tracing::debug!(
-                        socket = %daemon.socket_path().display(),
-                        request = "GetLogs",
-                        name,
-                        offset,
-                        limit,
-                        "scheduling log page read by offset"
-                    );
-                    daemon
-                        .fetch_offset_page(name, offset, limit, self.log_epoch)
-                        .is_ok()
-                }
-                None => false,
-            };
-            if !sent {
-                self.logs.unsent_offset_page(name, offset);
-            }
+            self.send_offset_page_read(name, offset, limit);
         }
+    }
+
+    /// Send a page read by offset that is marked as pending. Returns whether it was sent.
+    pub(crate) fn send_offset_page_read(
+        &mut self,
+        name: &str,
+        offset: usize,
+        limit: usize,
+    ) -> bool {
+        let sent = match self.daemon {
+            Some(ref daemon) => {
+                tracing::debug!(
+                    socket = %daemon.socket_path().display(),
+                    request = "GetLogs",
+                    name,
+                    offset,
+                    limit,
+                    "scheduling log page read by offset"
+                );
+                daemon
+                    .fetch_offset_page(name, offset, limit, self.log_epoch)
+                    .is_ok()
+            }
+            None => false,
+        };
+        if !sent {
+            self.logs.unsent_offset_page(name, offset);
+        }
+
+        sent
     }
 
     fn send_page_reads(&mut self, keys: Vec<PageKey>) {
         for key in keys {
-            let sent = match self.daemon {
-                Some(ref daemon) => {
-                    tracing::debug!(
-                        socket = %daemon.socket_path().display(),
-                        request = "GetLogsByNumber",
-                        name = %key.name,
-                        after = key.after,
-                        before = key.before,
-                        limit = key.limit,
-                        "scheduling log page read"
-                    );
-                    daemon.fetch_page(key.clone(), self.log_epoch).is_ok()
-                }
-                None => false,
-            };
-            if !sent {
+            if !self.send_page_read(key.clone()) {
                 self.logs.unsent_page(&key);
             }
         }
+    }
+
+    /// Send a page read by number. Returns whether it was sent.
+    pub(crate) fn send_page_read(&self, key: PageKey) -> bool {
+        let Some(daemon) = &self.daemon else {
+            return false;
+        };
+
+        tracing::debug!(
+            socket = %daemon.socket_path().display(),
+            request = "GetLogsByNumber",
+            name = %key.name,
+            after = key.after,
+            before = key.before,
+            limit = key.limit,
+            "scheduling log page read"
+        );
+
+        daemon.fetch_page(key, self.log_epoch).is_ok()
     }
 
     /// Send a command to the daemon.
@@ -839,18 +872,18 @@ impl App {
 
                 // Search navigation
                 KeyCode::Char('n') => {
-                    self.logs.next_search_match();
+                    self.jump_to_match(Direction::Down);
                     return;
                 }
                 KeyCode::Char('N') => {
-                    self.logs.prev_search_match();
+                    self.jump_to_match(Direction::Up);
                     return;
                 }
 
                 // Clear filter/search
                 KeyCode::Esc => {
                     self.logs.clear_filter();
-                    self.logs.clear_search();
+                    self.end_search();
                     self.clear_status();
                     return;
                 }
@@ -901,6 +934,7 @@ impl App {
         if let Event::Key(key) = event {
             match key.code {
                 KeyCode::Enter => {
+                    self.stop_jump();
                     if let Err(e) = self.logs.set_filter(&self.filter_input) {
                         self.set_status(format!("Invalid filter: {}", e));
                     }
@@ -927,10 +961,9 @@ impl App {
         if let Event::Key(key) = event {
             match key.code {
                 KeyCode::Enter => {
-                    if let Err(e) = self.logs.start_search(&self.search_input) {
+                    let pattern = self.search_input.clone();
+                    if let Err(e) = self.begin_search(&pattern) {
                         self.set_status(format!("Invalid search: {}", e));
-                    } else {
-                        self.logs.next_search_match();
                     }
                     self.input_mode = InputMode::Normal;
                 }

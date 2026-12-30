@@ -17,6 +17,7 @@
 
 use crate::daemon::PageKey;
 use crate::logs::{PagedLogEntry, StoredLog, MAX_BYTES, MIN_CACHED_PAGES, PAGE_SIZE};
+use crate::search::{Direction, Scan, Span};
 use regex::Regex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -29,6 +30,10 @@ const MAX_SEGMENTS: usize = 10;
 
 /// How long a failed page read waits before it is tried again with the view where it was.
 pub(crate) const RETRY_AFTER: Duration = Duration::from_secs(2);
+
+/// How many lines a search reads at a time. It drops them once it has looked, so a page can be larger
+/// than one that a view holds.
+const SEARCH_PAGE_SIZE: usize = 2_000;
 
 /// The upper end of a range with no upper bound.
 const UNBOUNDED: u64 = u64::MAX;
@@ -740,6 +745,64 @@ impl NumberedLogs {
             .map_or_else(|| self.floor(name), |item| item.number)
     }
 
+    // === Search ===
+
+    /// Look through the lines numbered in `span` for the first one in `direction` that matches
+    /// `pattern`. It stops at the first unknown range.
+    pub(crate) fn scan(
+        &self,
+        name: &str,
+        span: Span,
+        direction: Direction,
+        pattern: &Regex,
+        filter: Option<&Regex>,
+    ) -> Scan {
+        if self.live_from.is_none() {
+            return Scan::End;
+        }
+
+        let mut regions = self.regions(name, filter.is_some());
+        if direction == Direction::Up {
+            regions.reverse();
+        }
+
+        for region in regions {
+            let region = Region {
+                lo: region.lo.max(span.lo),
+                hi: region.hi.min(span.hi),
+                ..region
+            };
+            if region.lo >= region.hi {
+                continue;
+            }
+            if region.kind == Kind::Unknown {
+                let key = match direction {
+                    Direction::Down => forward_key(name, region.lo, region.hi),
+                    Direction::Up => backward_key(name, region.hi),
+                };
+                return Scan::ReadPage {
+                    key: PageKey {
+                        limit: SEARCH_PAGE_SIZE,
+                        ..key
+                    },
+                };
+            }
+
+            let mut matches = self
+                .items(name, &region)
+                .filter(|item| item.matches(filter) && item.matches(Some(pattern)));
+            let found = match direction {
+                Direction::Down => matches.next(),
+                Direction::Up => matches.next_back(),
+            };
+            if let Some(item) = found {
+                return Scan::Match(item.number);
+            }
+        }
+
+        Scan::End
+    }
+
     // === Views ===
 
     /// The rows of a view. With no anchor the view follows: it shows the newest lines. With an
@@ -1138,7 +1201,7 @@ impl NumberedLogs {
 }
 
 /// The range of numbers a page read's reply covers completely.
-fn coverage(key: &PageKey, lines: &[Incoming]) -> (u64, u64) {
+pub(crate) fn coverage(key: &PageKey, lines: &[Incoming]) -> (u64, u64) {
     let full = lines.len() >= key.limit;
     if key.after.is_none() && key.before.is_some() {
         let hi = key.before.unwrap_or(UNBOUNDED);

@@ -712,6 +712,48 @@ mod tests {
         }
     }
 
+    /// Press each key of `keys`, with `\n` for Enter.
+    fn press(app: &mut App, keys: &str) {
+        use crate::events::Event;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        for key in keys.chars() {
+            let code = match key {
+                '\n' => KeyCode::Enter,
+                key => KeyCode::Char(key),
+            };
+            app.handle_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        }
+    }
+
+    /// Catches a search that only highlights, and leaves the view where it is.
+    #[test]
+    fn the_search_keys_jump_from_match_to_match() {
+        let mut lines: Vec<String> = (0..100).map(|n| format!("line {n}")).collect();
+        lines[3] = "needle one".to_string();
+        lines[50] = "needle two".to_string();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+
+        for style in STYLES {
+            for mode in MODES {
+                let defaults = zaz_config::LogColorConfig::default();
+                let mut app = app_with(style, defaults, mode, &lines);
+                assert!(!texts(&mut app).iter().any(|row| row.contains("needle")));
+
+                for (keys, top) in [
+                    ("/needle\n", "needle one"),
+                    ("n", "needle two"),
+                    ("n", "needle one"),
+                    ("N", "needle two"),
+                    ("N", "needle one"),
+                ] {
+                    press(&mut app, keys);
+                    assert_eq!(texts(&mut app)[0], top, "{style:?} {mode:?} {keys:?}");
+                }
+            }
+        }
+    }
+
     /// Catches a filter or a search that sees the color codes the screen hides, with every
     /// setting at its default.
     #[test]

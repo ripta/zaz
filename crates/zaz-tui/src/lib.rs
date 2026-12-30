@@ -12,10 +12,13 @@ pub mod help;
 mod json;
 pub mod logs;
 mod numbered;
+mod search;
 pub mod styles;
 mod ui;
 
 pub use app::{App, Focus, InputMode, QuitAction, TuiStyle};
+// What `Event::Key` holds.
+pub use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 pub use daemon::{
     ClientCommand, DaemonConnection, LogEvent, LogLine, LogSource, NumberedLogLine, PageKey,
     ReadMode, POLL_INTERVAL,
