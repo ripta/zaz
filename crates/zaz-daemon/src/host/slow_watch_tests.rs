@@ -250,6 +250,55 @@ fn the_first_run_waits_for_every_watch() {
     live.shut_down();
 }
 
+/// Like [`with_env_file`], for a command that reads `file` and ends only once `go` exists beside it.
+fn with_slow_command(file: &Path) -> String {
+    let dir = file.parent().unwrap().display();
+    let file = file.display();
+
+    format!(
+        "[settings]\ndebounce = \"10ms\"\n\n[[group]]\nname = \"app\"\n\
+         env_command = \"cat {file}; touch {dir}/read; while [ ! -e {dir}/go ]; do sleep 0.02; done\"\n\
+         env_watch = [\"{file}\"]\n\n\
+         [[group.task]]\nname = \"show\"\ncommand = \"echo $V > seen\"\n"
+    )
+}
+
+/// Catches a save that is lost because the evaluation has read the file, and nothing watches it yet.
+#[test]
+fn a_source_saved_during_the_evaluation_is_read_again() {
+    for is_reload in [true, false] {
+        let write = |live: &Live, name: &str, text: &str| {
+            std::fs::write(live.outside.path().join(name), text).unwrap();
+        };
+        let slow = |outside: &Path| {
+            let file = outside.join("app.json");
+            std::fs::write(&file, r#"{"V":"one"}"#).unwrap();
+            with_slow_command(&file)
+        };
+
+        let (live, _reload) = if is_reload {
+            let live = Live::new(|_| PLAIN.to_string());
+            live.wait_until_ready();
+            live.write_config(&slow(live.outside.path()));
+            let reload = live.send(ApiRequest::ReloadConfig);
+            (live, Some(reload))
+        } else {
+            (Live::new(slow), None)
+        };
+
+        let deadline = Instant::now() + WAIT;
+        while !live.outside.path().join("read").exists() {
+            assert!(Instant::now() < deadline, "the command never ran");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        write(&live, "app.json", r#"{"V":"two"}"#);
+        write(&live, "go", "");
+
+        live.wait_for_seen("two");
+        live.shut_down();
+    }
+}
+
 /// Catches a reload that holds up the daemon, one that replies before its watches are live, and
 /// one that loses a save made in between.
 #[test]

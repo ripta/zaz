@@ -592,7 +592,7 @@ impl DaemonHost {
                 )?;
 
                 let watching = is_first
-                    .then(|| Watching::start(&prepared.config, &config_path))
+                    .then(|| Watching::start(&prepared, &config_path))
                     .transpose()?;
 
                 Ok((prepared, watching))

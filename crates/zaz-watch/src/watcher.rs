@@ -272,6 +272,25 @@ impl Print {
     }
 }
 
+/// What a set of sources looked like at some moment, so that a watcher which takes them on later can
+/// tell the ones saved since.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourcePrints(HashMap<PathBuf, Print>);
+
+impl SourcePrints {
+    /// Look at each source now. The paths are the ones [`Watcher::set_sources`] takes.
+    pub fn of(paths: &[PathBuf]) -> Self {
+        let prints = paths.iter().map(|path| {
+            let key = normalize(path);
+            let print = Print::of(&key);
+
+            (key, print)
+        });
+
+        Self(prints.collect())
+    }
+}
+
 /// What was last known of a source, to tell whether it moved without an event that names it.
 #[derive(Debug)]
 struct Look {
@@ -316,6 +335,17 @@ pub struct WatcherStart {
 }
 
 impl WatcherStart {
+    /// Report the sources saved since `earlier` too, not only those saved since the start began.
+    pub fn since(mut self, earlier: &SourcePrints) -> Self {
+        for (key, print) in &mut self.prints {
+            if let Some(before) = earlier.0.get(key) {
+                print.clone_from(before);
+            }
+        }
+
+        self
+    }
+
     /// Block until every watch is live, however long the system takes.
     ///
     /// Call it on a thread that may block, and never on an event loop. The issues name the
@@ -894,6 +924,24 @@ impl Watcher {
 
         self.reindex();
         self.sync_source_dirs()
+    }
+
+    /// [`Watcher::set_sources`], which also reports each new source that was saved since `earlier`.
+    ///
+    /// A source that was registered already is left out, since its events told of every save.
+    pub fn set_sources_since(
+        &mut self,
+        paths: &[PathBuf],
+        earlier: &SourcePrints,
+    ) -> Vec<SourceIssue> {
+        let known: HashSet<PathBuf> = self.sources.keys().cloned().collect();
+        let issues = self.set_sources(paths);
+
+        let mut prints = earlier.0.clone();
+        prints.retain(|key, _| !known.contains(key));
+        self.report_changed_since(&prints);
+
+        issues
     }
 
     fn reindex(&mut self) {
@@ -2511,6 +2559,30 @@ mod tests {
             std::fs::write(&file, "saved").unwrap();
             named_sources(&mut watcher, &sources, "a save");
         }
+    }
+
+    /// Catches a source that was watched all along and is reported again, which would run a group
+    /// twice, and a new one whose save before the watch is lost.
+    #[test]
+    fn only_a_new_source_is_compared_with_how_it_looked_earlier() {
+        let places = places();
+        let [old, new, untouched] = ["old.env", "new.env", "untouched.env"].map(|name| {
+            let file = places.outside.join(name);
+            std::fs::write(&file, "x").unwrap();
+            file
+        });
+        let mut watcher = watching_sources(&places.root, std::slice::from_ref(&old));
+        let sources = [old.clone(), new.clone(), untouched];
+        let earlier = SourcePrints::of(&sources);
+
+        for file in [&old, &new] {
+            std::fs::write(file, "saved").unwrap();
+        }
+        named_sources(&mut watcher, &[&old], "the save of a watched source");
+
+        watcher.set_sources_since(&sources, &earlier);
+        let named = named_sources(&mut watcher, &[&new], "the look at the new ones");
+        assert_eq!(named, HashSet::from([new]));
     }
 
     /// Look at the directories of the sources again, as a poll a second later does.

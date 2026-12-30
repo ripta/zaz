@@ -17,7 +17,7 @@ use crate::env_command::{self, EnvCommandError, EnvCommandErrorKind};
 use crate::env_report::{
     EnvLevel, EnvReport, EnvSourceKind, EnvSourceReport, EnvStart, GroupEnvReport, ProcessEnvReport,
 };
-use crate::sources;
+use crate::sources::{self, SourceIndex};
 use crate::state::{DaemonStatus, LoadError};
 use crate::DaemonError;
 use sha2::{Digest, Sha256};
@@ -29,6 +29,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use zaz_config::{Config, EnvFileLevel, SpecialFiles};
 use zaz_process::CancelHandle;
+use zaz_watch::SourcePrints;
 
 /// A config loaded from disk together with everything its sources evaluated to.
 ///
@@ -226,9 +227,18 @@ pub(crate) struct EvaluatedEnv {
     groups: HashMap<String, GroupEnv>,
     sources: Vec<SourceRecord>,
     dropped: Vec<DroppedRecord>,
+
+    /// What the watched sources looked like just before they were read. A source that is not
+    /// watched yet can be saved while a slow command runs, and no event tells of it.
+    prints: SourcePrints,
 }
 
 impl EvaluatedEnv {
+    /// What the watched sources looked like just before this evaluation read them.
+    pub(crate) fn prints(&self) -> &SourcePrints {
+        &self.prints
+    }
+
     /// The evaluated layers of a group, by name.
     pub(crate) fn group(&self, name: &str) -> Option<&GroupEnv> {
         self.groups.get(name)
@@ -492,6 +502,9 @@ pub(crate) fn evaluate_scoped(
     scope: &Scope,
     cache: &mut EvalCache,
 ) -> Result<EvaluatedEnv, DaemonError> {
+    let config_dir = config_path.parent().unwrap_or(Path::new("."));
+    let prints = SourcePrints::of(SourceIndex::build(config, config_dir).paths());
+
     let reads = zaz_config::read_env_files(
         config,
         config_path,
@@ -558,6 +571,7 @@ pub(crate) fn evaluate_scoped(
         groups,
         sources,
         dropped,
+        prints,
     };
 
     if *scope == Scope::Full {
@@ -992,10 +1006,11 @@ mod tests {
         std::fs::write(dir.path().join(".env"), "A=2\n").unwrap();
         let after = run(&config, &path, ENV_FILE_READ_DEADLINE).unwrap();
 
-        assert_ne!(before, after);
+        assert_ne!(before.group("a"), after.group("a"));
 
         std::fs::write(dir.path().join(".env"), "A=1\n").unwrap();
-        assert_eq!(before, run(&config, &path, ENV_FILE_READ_DEADLINE).unwrap());
+        let restored = run(&config, &path, ENV_FILE_READ_DEADLINE).unwrap();
+        assert_eq!(before.group("a"), restored.group("a"));
     }
 
     #[test]
