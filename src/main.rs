@@ -28,6 +28,7 @@ use zaz_process::{CancelHandle, DaemonLauncher, LaunchHandle, KILL_GRACE, TERMIN
 mod output;
 
 mod env_view;
+mod given_flags;
 mod lifeline;
 mod logfmt;
 mod member_target;
@@ -36,6 +37,7 @@ mod startup;
 mod status_view;
 mod supervisor;
 
+use given_flags::GivenFlags;
 use lifeline::Lifeline;
 use logfmt::{LineFormat, LogFormats, WithPid};
 use member_target::resolve_member_target;
@@ -469,7 +471,12 @@ fn main() {
 
 #[tokio::main]
 async fn run() {
-    let outcome = try_main().await;
+    let cli = Cli::parse_args();
+    let given = GivenFlags {
+        socket: cli.socket.clone(),
+        configs: cli.config.clone(),
+    };
+    let outcome = try_main(cli, &given).await;
 
     // An error is printed to stderr, which may be the same terminal.
     end_console_line();
@@ -478,7 +485,7 @@ async fn run() {
         Ok(()) => 0,
         Err(err) if err.downcast_ref::<StatusNotRunning>().is_some() => 3,
         Err(err) if is_already_running(&err) => {
-            report_error(&err);
+            report_error(&err, &given);
             ALREADY_RUNNING_EXIT
         }
         Err(err) => match err.downcast_ref::<Interrupted>() {
@@ -487,14 +494,14 @@ async fn run() {
                 signal.exit_code()
             }
             None => {
-                report_error(&err);
+                report_error(&err, &given);
                 1
             }
         },
     };
 
     if let Some(failure) = output::failure() {
-        report_error(&anyhow::anyhow!(failure));
+        report_error(&anyhow::anyhow!(failure), &given);
         exit_code = output::exit_code_after_failure(exit_code);
     }
 
@@ -505,9 +512,20 @@ async fn run() {
 
 /// Walk an `anyhow::Error` chain and return the first structured recovery hint
 /// it carries, if any. Recognized error types: [`DaemonError`], [`McpError`],
-/// [`NoDaemon`], [`StuckDaemon`], [`RestartNeedsConfigs`], and [`ConfigError`].
-fn error_hint(err: &anyhow::Error) -> Option<String> {
+/// [`NoDaemon`], [`StuckDaemon`], [`RestartNeedsConfigs`], [`FirstLoadFailed`], and [`ConfigError`].
+///
+/// A command in a hint repeats the `given` flags, so it reaches the daemon the error is about.
+fn error_hint(err: &anyhow::Error, given: &GivenFlags) -> Option<String> {
     for cause in err.chain() {
+        if let Some(DaemonError::AlreadyRunning { .. }) = cause.downcast_ref::<DaemonError>() {
+            return Some(given.already_running_advice());
+        }
+        if cause.downcast_ref::<FirstLoadFailed>().is_some() {
+            return Some(format!(
+                "fix the config and run {}",
+                given.command("reload")
+            ));
+        }
         if let Some(de) = cause.downcast_ref::<DaemonError>() {
             if let Some(h) = de.hint() {
                 return Some(h.to_string());
@@ -592,7 +610,7 @@ fn labeled_line(label: &str, value: &str, colored: bool) -> String {
 /// when stderr is a TTY and `NO_COLOR` is unset or empty, and emitted as plain
 /// text otherwise so the output remains substring-searchable for scripted
 /// consumers.
-fn report_error(err: &anyhow::Error) {
+fn report_error(err: &anyhow::Error, given: &GivenFlags) {
     use yansi::Paint;
 
     let colored = color_for(std::io::stderr());
@@ -606,20 +624,15 @@ fn report_error(err: &anyhow::Error) {
         errln!("{}", labeled_line(label, &value, colored));
     }
 
-    if let Some(hint) = error_hint(err) {
+    if let Some(hint) = error_hint(err, given) {
         errln!("{}", labeled_line("hint", &hint, colored));
     }
 }
 
-async fn try_main() -> Result<()> {
-    let cli = Cli::parse_args();
+async fn try_main(cli: Cli, given: &GivenFlags) -> Result<()> {
     let current_dir = std::env::current_dir()?;
     let _log_guard;
     let explicit_log_paths = cli.log_file.iter().cloned().collect::<Vec<PathBuf>>();
-    let given = GivenFlags {
-        socket: cli.socket.clone(),
-        configs: cli.config.clone(),
-    };
 
     match cli.command {
         Some(Commands::RunTasks) => {
@@ -661,7 +674,7 @@ async fn try_main() -> Result<()> {
         Some(Commands::Start) => {
             let (launch, guard) = prepare_launch(&cli, &current_dir)?;
             _log_guard = guard;
-            launch.start().await
+            launch.start(given).await
         }
         Some(Commands::Supervisor { quiet }) => {
             prepare_log_files(&explicit_log_paths)?;
@@ -684,7 +697,7 @@ async fn try_main() -> Result<()> {
             );
             let target =
                 resolve_control_command_target(&cli.config, cli.socket.clone(), &current_dir)?;
-            show_status(&target, &given, timestamps).await
+            show_status(&target, given, timestamps).await
         }
         Some(Commands::ShowEnv { group, project }) => {
             prepare_log_files(&explicit_log_paths)?;
@@ -696,13 +709,13 @@ async fn try_main() -> Result<()> {
             );
             let target =
                 resolve_control_command_target(&cli.config, cli.socket.clone(), &current_dir)?;
-            show_env(&target, &given, group, project).await
+            show_env(&target, given, group, project).await
         }
         Some(Commands::Restart { wait_timeout }) => {
             refuse_restart_without_configs(&cli, &current_dir)?;
             let (launch, guard) = prepare_launch(&cli, &current_dir)?;
             _log_guard = guard;
-            restart_daemon(&launch, wait_timeout).await
+            restart_daemon(&launch, given, wait_timeout).await
         }
         Some(Commands::RestartGroup {
             group,
@@ -718,7 +731,7 @@ async fn try_main() -> Result<()> {
             );
             let target =
                 resolve_control_command_target(&cli.config, cli.socket.clone(), &current_dir)?;
-            restart_group(&target, &given, group, project).await
+            restart_group(&target, given, group, project).await
         }
         Some(Commands::RestartProcess {
             group,
@@ -734,7 +747,7 @@ async fn try_main() -> Result<()> {
             );
             let target =
                 resolve_control_command_target(&cli.config, cli.socket.clone(), &current_dir)?;
-            restart_process(&target, &given, group, process, project).await
+            restart_process(&target, given, group, process, project).await
         }
         Some(Commands::Stop { wait_timeout }) => {
             prepare_log_files(&explicit_log_paths)?;
@@ -758,7 +771,7 @@ async fn try_main() -> Result<()> {
             );
             let target =
                 resolve_control_command_target(&cli.config, cli.socket.clone(), &current_dir)?;
-            reload_config(&target, &given).await
+            reload_config(&target, given).await
         }
         Some(Commands::Check { file, json }) => {
             prepare_log_files(&explicit_log_paths)?;
@@ -827,10 +840,10 @@ async fn try_main() -> Result<()> {
                     )
                     .await?
                     {
-                        FirstReply::Replied(state) => log_first_reply(&socket_path, &state),
+                        FirstReply::Replied(state) => log_first_reply(&socket_path, &state, given),
                         FirstReply::Lost => {
                             let state = wait_for_winner(&socket_path).await?;
-                            log_first_reply(&socket_path, &state);
+                            log_first_reply(&socket_path, &state, given);
                         }
                         FirstReply::Crashed(status) => bail!(
                             "daemon exited before becoming ready (status: {}); see {} for details",
@@ -908,6 +921,7 @@ async fn try_main() -> Result<()> {
             run_tui(
                 &config_path,
                 &target,
+                given,
                 &tui_options,
                 cli.debug,
                 daemon_log_file.as_deref(),
@@ -959,7 +973,8 @@ impl Launch {
         }
     }
 
-    async fn start(&self) -> Result<()> {
+    /// `given` goes into the commands suggested for a daemon found running.
+    async fn start(&self, given: &GivenFlags) -> Result<()> {
         match self {
             Self::Daemon {
                 config,
@@ -969,6 +984,7 @@ impl Launch {
                 start_daemon_command(
                     config,
                     target.socket(),
+                    given,
                     logs.debug,
                     logs.daemon_log.as_deref(),
                     &logs.output_log,
@@ -1057,14 +1073,6 @@ impl fmt::Display for StatusNotRunning {
 }
 
 impl std::error::Error for StatusNotRunning {}
-
-/// The `--socket` and `--config` the user gave, which a suggested command has to repeat to reach the
-/// same daemon. It never holds a path that zaz resolved.
-#[derive(Debug, Clone, Default)]
-struct GivenFlags {
-    socket: Option<PathBuf>,
-    configs: Vec<PathBuf>,
-}
 
 /// Operator-facing error raised when a daemon-API verb cannot reach the daemon
 /// because no socket is listening. Carries the target that was tried and exposes
@@ -1336,12 +1344,13 @@ impl fmt::Display for RestartNeedsConfigs {
 impl std::error::Error for RestartNeedsConfigs {}
 
 /// Note what the first reply from an autostarted daemon said. The daemon stays up either way.
-fn log_first_reply(socket_path: &Path, state: &DaemonState) {
+fn log_first_reply(socket_path: &Path, state: &DaemonState, given: &GivenFlags) {
     match &state.load_error {
         Some(error) => tracing::warn!(
             socket = %socket_path.display(),
             code = %error.code,
-            "auto-started daemon failed to load its configuration; fix it and run `zaz reload`"
+            "auto-started daemon failed to load its configuration; fix it and run {}",
+            given.command("reload")
         ),
         None if state.status == zaz_daemon::DaemonStatus::Starting => tracing::info!(
             socket = %socket_path.display(),
@@ -1664,13 +1673,14 @@ async fn forward_shutdown_triggers(
 async fn start_daemon_command(
     config_path: &Path,
     socket_path: &Path,
+    given: &GivenFlags,
     debug: bool,
     daemon_log_file: Option<&Path>,
     daemon_output_log: &Path,
 ) -> Result<()> {
     let wait = StartupWait::default();
     if let Some(state) = find_daemon(socket_path).await? {
-        return report_existing_daemon(socket_path, state, &wait).await;
+        return report_existing_daemon(socket_path, state, given, &wait).await;
     }
 
     tracing::info!(
@@ -1718,7 +1728,7 @@ async fn start_daemon_command(
         // A concurrent launch won the socket. Its daemon is reported like one found running.
         StartupOutcome::Lost => {
             let state = wait_for_winner(socket_path).await?;
-            report_existing_daemon(socket_path, state, &wait).await
+            report_existing_daemon(socket_path, state, given, &wait).await
         }
         StartupOutcome::Crashed(status) => bail!(
             "daemon exited before becoming ready (status: {}); see {} for details",
@@ -1742,6 +1752,7 @@ async fn start_daemon_command(
 async fn report_existing_daemon(
     socket_path: &Path,
     state: Box<DaemonState>,
+    given: &GivenFlags,
     wait: &StartupWait,
 ) -> Result<()> {
     match wait_on_existing(socket_path, state, wait).await? {
@@ -1752,10 +1763,10 @@ async fn report_existing_daemon(
         Existing::LoadFailed(error) => {
             print_load_error(&error);
             bail!(
-                "daemon at {} failed to load its configuration [{}]; fix the config and run \
-                 `zaz reload`, or run `zaz stop`",
+                "daemon at {} failed to load its configuration [{}]; {}",
                 socket_path.display(),
-                error.code
+                error.code,
+                given.load_error_advice()
             )
         }
         Existing::Hung { busy } => bail!(
@@ -1977,7 +1988,7 @@ async fn show_status(target: &DaemonTarget, given: &GivenFlags, timestamps: bool
             let now = EpochMillis::now();
             out!(
                 "{client_version}{}",
-                status_view::render_status(&state, now, &chrono::Local, timestamps)
+                status_view::render_status(&state, now, &chrono::Local, timestamps, given)
             );
             Ok(())
         }
@@ -2022,7 +2033,7 @@ async fn show_env(
 
     match client.request(&ApiRequest::GetEnv { project }).await? {
         ApiResponse::Env { report } => {
-            out!("{}", env_view::render(&report, group.as_deref())?);
+            out!("{}", env_view::render(&report, group.as_deref(), given)?);
             Ok(())
         }
         ApiResponse::Error { message }
@@ -2091,8 +2102,26 @@ async fn send_restart(
     }
 
     let response = client.request(&request).await?;
+    if let ApiResponse::Error { message } = &response {
+        if message.contains("[first_load_failed]") {
+            return Err(FirstLoadFailed(format!("{verb} failed: {message}")).into());
+        }
+    }
     handle_daemon_response(response, verb, "OK")
 }
+
+/// A daemon refused a restart because its first load failed, so it has nothing to restart. The
+/// daemon does not know which flags reach it, so [`error_hint`] adds the command that does.
+#[derive(Debug)]
+struct FirstLoadFailed(String);
+
+impl fmt::Display for FirstLoadFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FirstLoadFailed {}
 
 fn project_outside_workspace(
     target: &DaemonTarget,
@@ -2205,7 +2234,11 @@ impl std::error::Error for RestartFailed {
 /// - Every config has to pass `zaz check` before anything stops.
 /// - A stopped daemon that holds no lock has to exit in time too, or nothing starts.
 /// - With two or more configs it stops the workspace socket, where `zaz stop` takes one config.
-async fn restart_daemon(launch: &Launch, wait_timeout: Option<Duration>) -> Result<()> {
+async fn restart_daemon(
+    launch: &Launch,
+    given: &GivenFlags,
+    wait_timeout: Option<Duration>,
+) -> Result<()> {
     check_before_restart(launch.configs())?;
 
     stop_for_restart(&launch.target(), wait_timeout)
@@ -2215,7 +2248,7 @@ async fn restart_daemon(launch: &Launch, wait_timeout: Option<Duration>) -> Resu
             outcome: "no new daemon was started",
         })?;
 
-    if let Err(cause) = launch.start().await {
+    if let Err(cause) = launch.start(given).await {
         if !confirm_no_daemon(launch.target().socket()).await {
             return Err(cause);
         }
@@ -2880,6 +2913,7 @@ pub(crate) fn start_owned_daemon_via_launcher(
 async fn run_tui(
     config_path: &Path,
     target: &DaemonTarget,
+    given: &GivenFlags,
     options: &TuiOptions,
     debug: bool,
     daemon_log_file: Option<&Path>,
@@ -2959,7 +2993,7 @@ async fn run_tui(
                 match wait_for_first_reply(socket_path, &mut handle, 20, Duration::from_millis(100))
                     .await
                 {
-                    Ok(FirstReply::Replied(state)) => log_first_reply(socket_path, &state),
+                    Ok(FirstReply::Replied(state)) => log_first_reply(socket_path, &state, given),
                     // A concurrent `zaz` or `zaz start` won the socket. Attach to the winner.
                     Ok(FirstReply::Lost) => {
                         wait_for_winner(socket_path).await?;
@@ -3022,7 +3056,7 @@ async fn run_tui(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "zaz.toml".to_string());
 
-    let mut app = App::new(style, user_config, config_name);
+    let mut app = App::new(style, user_config, config_name, given.command("reload"));
     app.stop_on_exit = options.stop_on_exit;
 
     // Connect to daemon
@@ -3284,7 +3318,7 @@ mod tests {
         }
         .into();
         assert_eq!(
-            error_hint(&err).as_deref(),
+            error_hint(&err, &GivenFlags::default()).as_deref(),
             Some("run this command from a zaz project directory or pass --socket <PATH>")
         );
     }
@@ -3293,7 +3327,7 @@ mod tests {
     fn error_hint_surfaces_no_daemon_recovery() {
         let err: anyhow::Error = explicit_socket_no_daemon().into();
         assert_eq!(
-            error_hint(&err).as_deref(),
+            error_hint(&err, &GivenFlags::default()).as_deref(),
             Some(
                 "start one with `zaz start --socket /tmp/zaz.sock`, with a `--config` for each of \
                  its projects"
@@ -3323,7 +3357,7 @@ mod tests {
     #[test]
     fn error_hint_returns_none_when_no_structured_error_in_chain() {
         let err = anyhow::anyhow!("some plain error");
-        assert_eq!(error_hint(&err), None);
+        assert_eq!(error_hint(&err, &GivenFlags::default()), None);
     }
 
     #[test]
@@ -3685,7 +3719,7 @@ mod tests {
             )
         );
         assert_eq!(
-            error_hint(&err).as_deref(),
+            error_hint(&err, &GivenFlags::default()).as_deref(),
             Some("create one, or pass --config <PATH>")
         );
         Ok(())
@@ -3807,9 +3841,16 @@ command = "true"
         std::fs::create_dir_all(temp.path().join("config/zaz")).unwrap();
         std::fs::write(temp.path().join("config/zaz/config.toml"), "[records\n").unwrap();
 
-        start_daemon_command(&config_path, &socket_path, false, None, &output_log)
-            .await
-            .unwrap();
+        start_daemon_command(
+            &config_path,
+            &socket_path,
+            &GivenFlags::default(),
+            false,
+            None,
+            &output_log,
+        )
+        .await
+        .unwrap();
         shut_down(&socket_path).await;
 
         let log = std::fs::read_to_string(&output_log).unwrap();
@@ -3853,12 +3894,19 @@ command = "true"
         )
         .unwrap();
 
-        start_daemon_command(&config_path, &socket_path, false, None, &output_log)
-            .await
-            .unwrap_or_else(|e| {
-                let log_contents = std::fs::read_to_string(&output_log).unwrap_or_default();
-                panic!("start_daemon_command failed: {e}; daemon-output.log: {log_contents}");
-            });
+        start_daemon_command(
+            &config_path,
+            &socket_path,
+            &GivenFlags::default(),
+            false,
+            None,
+            &output_log,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            let log_contents = std::fs::read_to_string(&output_log).unwrap_or_default();
+            panic!("start_daemon_command failed: {e}; daemon-output.log: {log_contents}");
+        });
 
         assert!(is_daemon_responsive(&socket_path, Duration::from_secs(1)).await);
 
@@ -3917,9 +3965,16 @@ command = "true"
             writer.write_all(b"\n").await.unwrap();
         });
 
-        start_daemon_command(&config_path, &socket_path, false, None, &output_log)
-            .await
-            .expect("start_daemon_command should report success when daemon already running");
+        start_daemon_command(
+            &config_path,
+            &socket_path,
+            &GivenFlags::default(),
+            false,
+            None,
+            &output_log,
+        )
+        .await
+        .expect("start_daemon_command should report success when daemon already running");
 
         handler.await.unwrap();
 

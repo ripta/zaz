@@ -947,7 +947,7 @@ fn answer_unloaded(
         | ApiRequest::RestartProcess { .. }
         | ApiRequest::RestartAll => match error {
             Some(error) => ApiResponse::error(format!(
-                "first load failed [first_load_failed], fix the config and run `zaz reload`: {}",
+                "first load failed [first_load_failed], fix the config and reload it: {}",
                 error.message
             )),
             None => ApiResponse::error(

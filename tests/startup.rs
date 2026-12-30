@@ -281,6 +281,49 @@ fn start_on_a_daemon_with_a_load_error_says_how_to_recover_and_leaves_it_up() {
     let _ = daemon.wait();
 }
 
+/// Catches advice that names a bare command. Run where the operator stands, a bare `zaz stop` stops
+/// the daemon of the project there, and leaves the one with the load error running.
+#[test]
+fn the_advice_on_a_load_error_repeats_the_flags_that_were_given() {
+    let project = Project::new(CONFIG);
+    let elsewhere = TempDir::new().unwrap();
+    let mut daemon = project.spawn(&["run-daemon", "--quiet"]);
+    project.wait_status("Load error:", Duration::from_secs(10));
+
+    let (config, socket) = (project.config(), project.socket());
+    let (config, socket) = (config.to_str().unwrap(), socket.to_str().unwrap());
+    let flags = format!("--socket {socket} --config {config}");
+    let reload_or_stop =
+        format!("fix the config and run `zaz reload {flags}`, or run `zaz stop {flags}`");
+    let reload = format!("       hint: fix the config and run `zaz reload {flags}`");
+    let attach_or_stop = format!(
+        "       hint: attach with `zaz {flags}` or `zaz status {flags}`, or run `zaz stop {flags}` \
+         before starting another"
+    );
+
+    for (command, code, advice) in [
+        (&["status"][..], 0, &reload_or_stop),
+        (&["show-env"], 0, &reload_or_stop),
+        (&["start"], 1, &reload_or_stop),
+        (&["restart-group", "--all"], 1, &reload),
+        (&["restart-process", "app", "noop"], 1, &reload),
+        (&["run-daemon"], 4, &attach_or_stop),
+    ] {
+        let given = ["--config", config, "--socket", socket];
+        let output = run_zaz(elsewhere.path(), &[command, &given].concat());
+        let text = stdout_string(&output) + &stderr_string(&output);
+
+        assert_eq!(output.status.code(), Some(code), "{command:?}: {text}");
+        assert!(text.contains(advice), "{command:?}: {text}");
+        for bare in ["`zaz`", "`zaz reload`", "`zaz stop`"] {
+            assert!(!text.contains(bare), "{command:?}: {text}");
+        }
+    }
+
+    project.stop();
+    let _ = daemon.wait();
+}
+
 #[test]
 fn a_zaz_toml_typo_leaves_the_daemon_up_and_a_fix_plus_reload_recovers_it() {
     let project = Project::new("[[group\nname = ");

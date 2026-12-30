@@ -3,6 +3,7 @@
 //! The report holds key names and sources, never values. A failed source's error text is the one
 //! place a command's stderr can appear.
 
+use crate::given_flags::GivenFlags;
 use anyhow::{bail, Result};
 use zaz_daemon::{
     EnvReport, EnvSourceKind, EnvSourceReport, EnvStart, GroupEnvReport, ProcessEnvReport,
@@ -11,8 +12,12 @@ use zaz_daemon::{
 /// Render `report` for a terminal, narrowed to `group` when one is named.
 ///
 /// A group that the report does not hold is an error, unless nothing is loaded yet. The caller
-/// prints the returned text.
-pub(crate) fn render(report: &EnvReport, group: Option<&str>) -> Result<String> {
+/// prints the returned text. The commands it suggests repeat the `given` flags.
+pub(crate) fn render(
+    report: &EnvReport,
+    group: Option<&str>,
+    given: &GivenFlags,
+) -> Result<String> {
     let mut out = String::new();
 
     out.push_str("Loaded environment of the running config (key names, not values)\n");
@@ -30,7 +35,7 @@ pub(crate) fn render(report: &EnvReport, group: Option<&str>) -> Result<String> 
         if let Some(hint) = &error.hint {
             out.push_str(&format!("  hint: {hint}\n"));
         }
-        out.push_str("  fix the config and run `zaz reload`, or run `zaz stop`\n");
+        out.push_str(&format!("  {}\n", given.load_error_advice()));
 
         return Ok(out);
     }
@@ -51,7 +56,7 @@ pub(crate) fn render(report: &EnvReport, group: Option<&str>) -> Result<String> 
         if let Some(hint) = &error.hint {
             out.push_str(&format!("  hint: {hint}\n"));
         }
-        out.push_str("  fix the source, or run `zaz reload` to evaluate everything again\n");
+        out.push_str(&format!("  {}\n", given.refresh_error_advice()));
     }
 
     let shown: Vec<&GroupEnvReport> = report
@@ -227,7 +232,7 @@ mod tests {
 
     #[test]
     fn the_view_is_labeled_and_lists_keys_sources_and_dropped_names() {
-        let text = render(&report(), None).unwrap();
+        let text = render(&report(), None, &GivenFlags::default()).unwrap();
 
         assert!(text.starts_with("Loaded environment of the running config"));
         assert!(text.contains("Inherited variables the base environment drops (2): FOO, BAR"));
@@ -240,7 +245,7 @@ mod tests {
 
     #[test]
     fn a_process_prints_only_the_sources_beyond_its_groups() {
-        let text = render(&report(), Some("a")).unwrap();
+        let text = render(&report(), Some("a"), &GivenFlags::default()).unwrap();
 
         assert!(text.contains("  task t\n    group 'a' task 't' env: sets T; unsets A\n"));
         assert_eq!(text.matches("group 'a' env_file").count(), 1);
@@ -249,7 +254,7 @@ mod tests {
 
     #[test]
     fn an_unknown_group_is_an_error() {
-        let err = render(&report(), Some("zzz")).unwrap_err();
+        let err = render(&report(), Some("zzz"), &GivenFlags::default()).unwrap_err();
 
         assert_eq!(
             err.to_string(),
@@ -265,7 +270,7 @@ mod tests {
         };
         failed.load_error =
             Some(LoadError::new("env_file_missing", "no such file").with_hint("fix it"));
-        let text = render(&failed, Some("whatever")).unwrap();
+        let text = render(&failed, Some("whatever"), &GivenFlags::default()).unwrap();
 
         assert!(text.contains("Load error: [env_file_missing]"));
         assert!(text.contains("hint: fix it"));
@@ -275,7 +280,7 @@ mod tests {
             status: DaemonStatus::Starting,
             ..Default::default()
         };
-        let text = render(&starting, None).unwrap();
+        let text = render(&starting, None, &GivenFlags::default()).unwrap();
 
         assert!(text.contains("still loading"));
     }
@@ -285,7 +290,7 @@ mod tests {
         let mut stale = report();
         stale.refresh_error = Some(LoadError::new("env_command_failed", "boom"));
         stale.project = Some("api".to_string());
-        let text = render(&stale, None).unwrap();
+        let text = render(&stale, None, &GivenFlags::default()).unwrap();
 
         let error = text
             .find("Environment refresh error: [env_command_failed]")

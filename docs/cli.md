@@ -170,6 +170,11 @@ Each value is quoted for the shell where it needs it. A value that starts with
 `-` is written as `--config=<PATH>`. A path that is not UTF-8 cannot be printed
 as a command, so the hint names the flags in words.
 
+The advice about a daemon that runs repeats the given flags the same way. It
+covers a load error, a failed environment refresh, and a daemon that already
+runs. So a suggested `zaz stop --config <PATH>` never stops the daemon of the
+project in the current directory instead.
+
 Where the block lands follows the exit-policy categories:
 
 - `status` and `stop` print it on stdout. An absent daemon is their
@@ -792,7 +797,7 @@ second one starts. What `start` does depends on that daemon:
 - While it is still loading its config, `start` waits for it, however long the
   load takes.
 - With a load error, `start` prints the error and exits `1`. Fix the config and
-  run `zaz reload`, or run `zaz stop`.
+  run `zaz reload`, or run `zaz stop`, with the flags that `start` was given.
 - When it stops answering for 10 s while loading, `start` exits `1`.
 
 A daemon can also run without answering at all, because it is stuck or is still

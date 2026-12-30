@@ -90,6 +90,8 @@ pub struct App {
     // === Core ===
     /// Config file name (e.g., "zaz.toml").
     pub config_name: String,
+    /// The command that reloads this daemon, in backticks, with the flags the TUI was started with.
+    pub reload_command: String,
     /// Current display style.
     pub style: TuiStyle,
     /// Daemon state (updated periodically).
@@ -235,9 +237,16 @@ impl TransientMessage {
 
 impl App {
     /// Create a new application with the given style, user config, and config file name.
-    pub fn new(style: TuiStyle, user_config: UserConfig, config_name: String) -> Self {
+    /// `reload_command` is [`Self::reload_command`].
+    pub fn new(
+        style: TuiStyle,
+        user_config: UserConfig,
+        config_name: String,
+        reload_command: String,
+    ) -> Self {
         Self {
             config_name,
+            reload_command,
             style,
             state: DaemonState::default(),
             daemon: None,
@@ -1009,6 +1018,7 @@ impl Default for App {
             TuiStyle::Full,
             UserConfig::default(),
             "zaz.toml".to_string(),
+            "`zaz reload`".to_string(),
         )
     }
 }
@@ -1039,6 +1049,7 @@ mod tests {
             TuiStyle::Full,
             UserConfig::default(),
             "test.toml".to_string(),
+            "`zaz reload`".to_string(),
         );
         assert_eq!(app.style, TuiStyle::Full);
         assert_eq!(app.quit, None);

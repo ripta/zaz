@@ -246,7 +246,12 @@ mod tests {
             log_colors,
             ..Default::default()
         };
-        let mut app = App::new(style, user_config, "zaz.toml".to_string());
+        let mut app = App::new(
+            style,
+            user_config,
+            "zaz.toml".to_string(),
+            "`zaz reload`".to_string(),
+        );
         app.state.groups.insert(
             "g".to_string(),
             zaz_daemon::GroupState {
@@ -347,7 +352,12 @@ mod tests {
             log_colors,
             ..Default::default()
         };
-        let mut app = App::new(style, user_config, "zaz.toml".to_string());
+        let mut app = App::new(
+            style,
+            user_config,
+            "zaz.toml".to_string(),
+            "`zaz reload`".to_string(),
+        );
         app.state.groups.insert(
             "g".to_string(),
             zaz_daemon::GroupState {
