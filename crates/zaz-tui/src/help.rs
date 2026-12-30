@@ -2,11 +2,13 @@
 //!
 //! Displays keyboard shortcuts and usage information in a modal overlay.
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
+    buffer::Buffer,
     layout::{Alignment, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap},
     Frame,
 };
 
@@ -59,20 +61,91 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
-/// Draw the help overlay.
-pub fn draw_help(frame: &mut Frame) {
+/// The width that shows every shortcut on one row, borders included.
+const FULL_WIDTH: u16 = 50;
+
+/// How far the help overlay is scrolled.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HelpScroll {
+    /// The first row shown. The next draw moves an offset past the end back to it.
+    offset: u16,
+    /// How many rows the last draw had room for.
+    page: u16,
+}
+
+impl HelpScroll {
+    /// Scroll with the keys that scroll the logs. Any other key does nothing.
+    pub(crate) fn handle_key(&mut self, key: &KeyEvent) {
+        let half = (self.page / 2).max(1);
+        let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+        self.offset = match key.code {
+            KeyCode::Char('d') if is_ctrl => self.offset.saturating_add(half),
+            KeyCode::Char('u') if is_ctrl => self.offset.saturating_sub(half),
+            KeyCode::Char('j') | KeyCode::Down => self.offset.saturating_add(1),
+            KeyCode::Char('k') | KeyCode::Up => self.offset.saturating_sub(1),
+            KeyCode::PageDown => self.offset.saturating_add(self.page),
+            KeyCode::PageUp => self.offset.saturating_sub(self.page),
+            KeyCode::Char('g') => 0,
+            KeyCode::Char('G') => u16::MAX,
+            _ => self.offset,
+        };
+    }
+}
+
+/// Draw the help overlay, as tall as its content where the screen has room for it.
+pub fn draw_help(frame: &mut Frame, scroll: &mut HelpScroll) {
     let area = frame.area();
+    let content = Paragraph::new(help_lines()).wrap(Wrap { trim: false });
 
-    // Calculate overlay size (80% of screen, max 80x40)
-    let overlay_width = (area.width * 80 / 100).min(80);
-    let overlay_height = (area.height * 80 / 100).min(40);
+    let width = (area.width * 80 / 100).clamp(FULL_WIDTH, 80);
+    let rows = rows_of(&content, width.min(area.width).saturating_sub(2));
+    let overlay_area = centered_rect(width, rows + 2, area);
 
-    let overlay_area = centered_rect(overlay_width, overlay_height, area);
+    scroll.page = overlay_area.height.saturating_sub(2);
+    let last_offset = rows.saturating_sub(scroll.page);
+    scroll.offset = scroll.offset.min(last_offset);
 
-    // Clear the background
+    // In the border, so that it shows however far the content is scrolled.
+    let hint = if last_offset > 0 {
+        " ?/Esc: close  j/k: scroll "
+    } else {
+        " ?/Esc: close "
+    };
+    let block = Block::default()
+        .title(" Help ")
+        .title_alignment(Alignment::Center)
+        .title_bottom(hint)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan));
+
     frame.render_widget(Clear, overlay_area);
+    frame.render_widget(
+        content.scroll((scroll.offset, 0)).block(block),
+        overlay_area,
+    );
+}
 
-    // Build help content
+/// How many rows `content` fills once it is wrapped to `width`.
+fn rows_of(content: &Paragraph, width: u16) -> u16 {
+    /// Enough for the content on a screen a few cells wide.
+    const MOST_ROWS: u16 = 500;
+
+    if width == 0 {
+        return 0;
+    }
+
+    let area = Rect::new(0, 0, width, MOST_ROWS);
+    let mut buffer = Buffer::empty(area);
+    content.render(area, &mut buffer);
+
+    (0..MOST_ROWS)
+        .rev()
+        .find(|&y| (0..width).any(|x| buffer[(x, y)].symbol() != " "))
+        .map_or(0, |last| last + 1)
+}
+
+fn help_lines() -> Vec<Line<'static>> {
     let mut lines: Vec<Line> = vec![];
 
     // Title
@@ -103,23 +176,7 @@ pub fn draw_help(frame: &mut Frame) {
         lines.push(Line::from(""));
     }
 
-    // Footer
-    lines.push(Line::from(vec![Span::styled(
-        "Press ? or Esc to close",
-        Style::default().fg(Color::DarkGray),
-    )]));
-
-    let paragraph = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .title(" Help ")
-                .title_alignment(Alignment::Center)
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan)),
-        )
-        .wrap(Wrap { trim: false });
-
-    frame.render_widget(paragraph, overlay_area);
+    lines
 }
 
 /// Create a centered rect within the given area.
@@ -138,6 +195,7 @@ fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{App, Event};
 
     #[test]
     fn test_centered_rect() {
@@ -158,5 +216,73 @@ mod tests {
         // Should be clamped to area size
         assert_eq!(centered.width, 40);
         assert_eq!(centered.height, 20);
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    fn screen(app: &mut App, width: u16, height: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+
+        (0..height)
+            .map(|y| {
+                let row: String = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
+                row + "\n"
+            })
+            .collect()
+    }
+
+    /// Catches a scroll that runs past the end, where the first keys back up would do nothing.
+    #[test]
+    fn the_help_scrolls_from_end_to_end_with_the_log_keys() {
+        let mut app = App::default();
+        press(&mut app, KeyCode::Char('?'));
+        let top = screen(&mut app, 80, 24);
+
+        press(&mut app, KeyCode::Char('G'));
+        let bottom = screen(&mut app, 80, 24);
+        assert!(bottom.contains("Toggle this help"), "{bottom}");
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(screen(&mut app, 80, 24), bottom);
+
+        press(&mut app, KeyCode::Char('k'));
+        assert_ne!(screen(&mut app, 80, 24), bottom);
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(screen(&mut app, 80, 24), top);
+
+        press(&mut app, KeyCode::Char('G'));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('?'));
+        assert_eq!(screen(&mut app, 80, 24), top, "opened again");
+    }
+
+    /// Catches help that a short or narrow terminal cuts off, and one that does not say how to
+    /// leave it.
+    #[test]
+    fn every_shortcut_can_be_reached_on_any_screen() {
+        for (width, height) in [(80, 24), (80, 43), (80, 44), (200, 60), (50, 12), (30, 24)] {
+            let mut app = App::default();
+            press(&mut app, KeyCode::Char('?'));
+
+            let mut seen = String::new();
+            for _ in 0..100 {
+                let shown = screen(&mut app, width, height);
+                assert!(shown.contains("Esc"), "{width}x{height}:\n{shown}");
+                seen += &shown;
+                press(&mut app, KeyCode::Char('j'));
+            }
+
+            for (section, shortcuts) in HELP_SECTIONS {
+                assert!(seen.contains(section), "{width}x{height}: {section}");
+                for (key, _) in *shortcuts {
+                    let entry = format!("    {key} ");
+                    assert!(seen.contains(&entry), "{width}x{height}: {key}");
+                }
+            }
+        }
     }
 }

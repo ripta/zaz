@@ -319,7 +319,9 @@ that.
 
 ## Help overlay
 
-`?` opens a modal help overlay. While it is showing, every other key is
-ignored except `?` itself and `Esc`, which both close the overlay. The
+`?` opens a modal help overlay, and `?` or `Esc` closes it. When the terminal
+is too short for all of it, the overlay scrolls with the keys that scroll the
+logs: `j` and `k`, the arrows, `Page Up` and `Page Down`, `Ctrl+u` and `Ctrl+d`,
+and `g` and `G`. Every other key is ignored while it is showing. The
 overlay's content groups bindings into the same five categories as this
 page: Navigation, Actions, Search & Filter, Style, and General.

@@ -25,7 +25,7 @@ pub use daemon::{
 };
 pub use error::TuiError;
 pub use events::Event;
-pub use help::draw_help;
+pub use help::{draw_help, HelpScroll};
 pub use logs::{LogBuffer, StoredLog};
 pub use numbered::NumberedView;
 pub use styles::{get_renderer, FullStyle, MultiPaneStyle, PaneLayout, StyleRenderer};

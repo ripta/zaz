@@ -2,6 +2,7 @@
 
 use crate::colors::LogColors;
 use crate::daemon::{ClientCommand, DaemonConnection, LogEvent, PageKey, ReadMode};
+use crate::help::HelpScroll;
 use crate::logs::LogBuffer;
 use crate::search::{Direction, SearchJump};
 use crate::styles::{get_renderer, KeyResult};
@@ -157,6 +158,8 @@ pub struct App {
     pub transient_message: Option<TransientMessage>,
     /// Whether to show help overlay.
     pub show_help: bool,
+    /// How far the help overlay is scrolled.
+    pub(crate) help_scroll: HelpScroll,
 
     // === Lazy Loading ===
     /// Whether any page fetch is in-flight (Full style).
@@ -277,6 +280,7 @@ impl App {
             quit: None,
             transient_message: None,
             show_help: false,
+            help_scroll: HelpScroll::default(),
             log_loading: false,
             pane_loading: HashMap::new(),
             log_epoch: 0,
@@ -793,10 +797,10 @@ impl App {
             if let Event::Key(key) = &event {
                 if matches!(key.code, KeyCode::Char('?') | KeyCode::Esc) {
                     self.show_help = false;
-                    return;
+                } else {
+                    self.help_scroll.handle_key(key);
                 }
             }
-            // Ignore other keys when help is showing
             return;
         }
 
@@ -847,6 +851,7 @@ impl App {
                 // Help toggle
                 KeyCode::Char('?') => {
                     self.show_help = true;
+                    self.help_scroll = HelpScroll::default();
                     return;
                 }
 
