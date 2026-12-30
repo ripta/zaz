@@ -418,6 +418,44 @@ fn silent_holder(socket_path: &Path, pid: Option<u32>) -> anyhow::Error {
     StuckDaemon::unanswered(socket_path, pid, "a status request", WINNER_WAIT).into()
 }
 
+/// The error for a daemon that runs although nothing can connect to it. Returns `None` when no daemon
+/// holds the socket's lock, so that none runs.
+///
+/// A daemon closes its socket before it stops its services, and holds the lock until it exits.
+pub(crate) fn closed_daemon(socket_path: &Path) -> Option<anyhow::Error> {
+    held_by(socket_path).map(|pid| StuckDaemon::closed(socket_path, pid).into())
+}
+
+/// Connect to a daemon to stop it. A daemon that holds the socket's lock and takes no connection is
+/// waited for, since it is about to open its socket or to exit. Returns `None` once no daemon runs.
+pub(crate) async fn connect_to_stop(socket_path: &Path, wait: &StopWait) -> Result<Option<Client>> {
+    let mut is_announced = false;
+
+    loop {
+        match Client::connect(socket_path).await {
+            Ok(client) => return Ok(Some(client)),
+            Err(e) if e.is_refusal() => return Err(e.into()),
+            Err(_) => {}
+        }
+
+        let Some(pid) = held_by(socket_path) else {
+            return Ok(None);
+        };
+        if Instant::now() >= wait.deadline() {
+            return Err(StuckDaemon::closed_past(socket_path, pid, wait.limit).into());
+        }
+        if !is_announced {
+            is_announced = true;
+            errln!(
+                "{} takes no connections; waiting for it to exit",
+                named(socket_path, pid)
+            );
+        }
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 async fn winner_reply<P: Future<Output = DaemonAvailability>>(
     mut probe: impl FnMut() -> P,
     timeout: Duration,
@@ -601,6 +639,39 @@ impl StuckDaemon {
                 seconds(waited)
             ),
             hint,
+        }
+    }
+
+    /// A daemon that holds its lock and cannot be connected to. It has not opened its socket yet, or
+    /// has closed it to stop what it runs.
+    fn closed(socket_path: &Path, pid: Option<u32>) -> Self {
+        Self {
+            message: format!(
+                "{} is running, but takes no connections",
+                named(socket_path, pid)
+            ),
+            hint: "it is starting, or still stopping its services; run this again in a moment"
+                .to_string(),
+        }
+    }
+
+    /// A daemon that [`Self::closed`] describes, and that has not exited in the time of a stop.
+    fn closed_past(socket_path: &Path, pid: Option<u32>, waited: Duration) -> Self {
+        let end = match pid {
+            Some(pid) => format!("; if it is stuck, `kill {pid}` asks it to stop"),
+            None => String::new(),
+        };
+
+        Self {
+            message: format!(
+                "{} is still running after {}, and takes no connections",
+                named(socket_path, pid),
+                seconds(waited)
+            ),
+            hint: format!(
+                "it may still be stopping its services; a longer --wait-timeout gives it more \
+                 time{end}"
+            ),
         }
     }
 

@@ -41,12 +41,12 @@ use logfmt::{LineFormat, LogFormats, WithPid};
 use member_target::resolve_member_target;
 use signals::{ShutdownSignal, ShutdownSignals};
 use startup::{
-    busy_note, check_daemon_availability, find_daemon, is_already_running, lock_socket,
-    print_load_error, request_stop, shut_down_spawned, wait_for_first_reply, wait_for_holder_exit,
-    wait_for_socket_release, wait_for_startup, wait_for_unlocked_exit, wait_for_winner,
-    wait_on_existing, DaemonAvailability, Existing, FirstReply, SocketFile, StartupOutcome,
-    StartupWait, StopWait, StuckDaemon, ALREADY_RUNNING_EXIT, DAEMON_READY_ATTEMPTS,
-    DAEMON_READY_INTERVAL,
+    busy_note, check_daemon_availability, closed_daemon, connect_to_stop, find_daemon,
+    is_already_running, lock_socket, print_load_error, request_stop, shut_down_spawned,
+    wait_for_first_reply, wait_for_holder_exit, wait_for_socket_release, wait_for_startup,
+    wait_for_unlocked_exit, wait_for_winner, wait_on_existing, DaemonAvailability, Existing,
+    FirstReply, SocketFile, StartupOutcome, StartupWait, StopWait, StuckDaemon,
+    ALREADY_RUNNING_EXIT, DAEMON_READY_ATTEMPTS, DAEMON_READY_INTERVAL,
 };
 
 /// Effective TUI options after merging CLI flags with user config.
@@ -1190,13 +1190,14 @@ fn print_no_daemon(no_daemon: &NoDaemon, hint: NoDaemonHint) {
 
 /// Connect to the daemon `target` addresses. On connection failure, returns a
 /// `NoDaemon` error wrapped via `anyhow::Error` so the top-level printer can
-/// surface its recovery hint. A refusal is returned as itself.
+/// surface its recovery hint. A refusal is returned as itself, and so is a daemon that runs and
+/// takes no connections.
 async fn connect_or_no_daemon(target: &DaemonTarget, given: &GivenFlags) -> Result<Client> {
     Client::connect(target.socket()).await.map_err(|e| {
         if e.is_refusal() {
             anyhow::Error::from(e)
         } else {
-            anyhow::Error::from(NoDaemon::new(target, given))
+            closed_daemon(target.socket()).unwrap_or_else(|| NoDaemon::new(target, given).into())
         }
     })
 }
@@ -1952,6 +1953,10 @@ async fn connect_for_query(
         Ok(client) => Ok(client),
         Err(e) if e.is_refusal() => Err(e.into()),
         Err(_) => {
+            if let Some(closed) = closed_daemon(target.socket()) {
+                return Err(closed);
+            }
+
             // The "no daemon" path lands on stdout per ZAZ-005 query-command semantics, and the
             // process exits 3 via `StatusNotRunning`.
             out!("{preamble}");
@@ -2104,7 +2109,7 @@ fn project_outside_workspace(
 
 /// What a stop found at a socket.
 enum StopOutcome {
-    /// Nothing answered there.
+    /// No daemon runs there. One that was already stopping has exited.
     NotRunning,
 
     /// A daemon agreed to stop. One that held its lock has exited.
@@ -2141,10 +2146,8 @@ async fn stop_running(
     wait_timeout: Option<Duration>,
 ) -> Result<StopOutcome> {
     let mut wait = StopWait::begin(wait_timeout);
-    let mut client = match Client::connect(target.socket()).await {
-        Ok(c) => c,
-        Err(e) if e.is_refusal() => return Err(e.into()),
-        Err(_) => return Ok(StopOutcome::NotRunning),
+    let Some(mut client) = connect_to_stop(target.socket(), &wait).await? else {
+        return Ok(StopOutcome::NotRunning);
     };
 
     // A daemon that answers while its lock is free takes none.

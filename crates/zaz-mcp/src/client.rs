@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use zaz_config::Config;
 use zaz_daemon::{
-    discover_config_upward, is_unknown_request_error, ApiRequest, ApiResponse, Client, DaemonState,
-    EnvReport, LogLine, RecordsReport,
+    discover_config_upward, is_unknown_request_error, ApiRequest, ApiResponse, Client, DaemonLock,
+    DaemonState, EnvReport, LogLine, RecordsReport,
 };
 
 use crate::error::McpError;
@@ -257,9 +257,15 @@ async fn open_client(socket_path: &Path) -> Result<Client, McpError> {
     match Client::connect(socket_path).await {
         Ok(client) => Ok(client),
         Err(zaz_daemon::DaemonError::Connect { source, .. }) if is_no_daemon(source.kind()) => {
-            Err(McpError::DaemonNotRunning {
-                socket: socket_path.to_path_buf(),
-            })
+            let socket = socket_path.to_path_buf();
+
+            // A daemon closes its socket before it stops its services, and holds the lock until it
+            // exits.
+            if DaemonLock::is_held(socket_path) {
+                Err(McpError::DaemonClosed { socket })
+            } else {
+                Err(McpError::DaemonNotRunning { socket })
+            }
         }
         Err(other) => Err(McpError::from(other)),
     }
@@ -269,6 +275,24 @@ async fn open_client(socket_path: &Path) -> Result<Client, McpError> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// Catches a tool that says no daemon runs while one still stops its services.
+    #[tokio::test]
+    async fn a_daemon_that_holds_its_lock_without_a_socket_is_not_absent() {
+        let temp = TempDir::new().unwrap();
+        let socket = missing_socket(temp.path());
+
+        let lock = DaemonLock::acquire(&socket).unwrap();
+        let held = open_client(&socket).await.err().unwrap();
+        assert!(matches!(held, McpError::DaemonClosed { .. }), "{held:?}");
+
+        drop(lock);
+        let free = open_client(&socket).await.err().unwrap();
+        assert!(
+            matches!(free, McpError::DaemonNotRunning { .. }),
+            "{free:?}"
+        );
+    }
 
     fn missing_socket(dir: &Path) -> PathBuf {
         dir.join("nonexistent.sock")

@@ -18,6 +18,10 @@ pub enum McpError {
     #[error("daemon is not running at {}", socket.display())]
     DaemonNotRunning { socket: PathBuf },
 
+    /// A daemon holds the socket's lock, and nothing can connect to it.
+    #[error("the daemon at {} is running, but takes no connections", socket.display())]
+    DaemonClosed { socket: PathBuf },
+
     /// Could not locate a zaz project from the current working directory.
     #[error("no zaz config found at or above {}", start_dir.display())]
     NoConfig { start_dir: PathBuf },
@@ -78,6 +82,9 @@ impl McpError {
                 "start it with `zaz` or `zaz start`, adding any `--socket` or `--config` that \
                  `zaz mcp` was given",
             ),
+            Self::DaemonClosed { .. } => {
+                Some("it is starting, or still stopping its services; try again in a moment")
+            }
             Self::NoConfig { .. } => {
                 Some("run `zaz mcp` from a project directory containing zaz.toml or zaz.json")
             }
