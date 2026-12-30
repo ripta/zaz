@@ -54,8 +54,8 @@
 # GitHub release on tags:
 #
 #   - Tag builds skip `make ci`, build release binaries, and publish them to a
-#     GitHub release via a GitHub App. Setup: grant the Cloud Build service
-#     account roles/secretmanager.secretAccessor on the `beermaid-app-key` secret.
+#     GitHub release via a GitHub App. The zaz-tag trigger runs as the
+#     release-build service account, the only one that can read the App's key.
 #
 #   - Nothing is published unless the Linux binary passes bin/smoke-release.sh and the
 #     tagged commit is on main. The macOS binary is not run, since no step runs on a Mac.
@@ -229,7 +229,6 @@ steps:
   - id: Release
     name: 'gcr.io/${PROJECT_ID}/home_port:debian-13-20260723'
     entrypoint: 'bash'
-    secretEnv: ['APP_PRIVATE_KEY']
     env:
       - 'APP_ID=2176292'
     args:
@@ -244,12 +243,23 @@ steps:
         api=https://api.github.com
         repo=space-armada/zaz
 
+        # Read here rather than through availableSecrets, so that only the tag trigger's account needs the key.
+        gcp_token=$(curl -sf -H 'Metadata-Flavor: Google' \
+          http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token | jq -r '.access_token')
+        app_key=$(curl -sf -H "Authorization: Bearer $$gcp_token" \
+          "https://secretmanager.googleapis.com/v1/projects/$PROJECT_ID/secrets/beermaid-app-key/versions/latest:access" \
+          | jq -r '.payload.data' | base64 -d)
+        if [[ -z "$$app_key" ]]; then
+          echo "Could not read the GitHub App key" >&2
+          exit 1
+        fi
+
         b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
         now=$(date +%s)
         header=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
         payload=$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' "$$((now-60))" "$$((now+540))" "$$APP_ID" | b64url)
         sig=$(printf '%s.%s' "$$header" "$$payload" \
-          | openssl dgst -sha256 -sign <(printf '%s' "$$APP_PRIVATE_KEY") | b64url)
+          | openssl dgst -sha256 -sign <(printf '%s' "$$app_key") | b64url)
         jwt="$$header.$$payload.$$sig"
 
         inst_id=$(curl -sf -H "Authorization: Bearer $$jwt" \
@@ -285,8 +295,4 @@ timeout: 2700s
 
 options:
   dynamicSubstitutions: true
-
-availableSecrets:
-  secretManager:
-    - versionName: projects/${PROJECT_ID}/secrets/beermaid-app-key/versions/latest
-      env: 'APP_PRIVATE_KEY'
+  logging: CLOUD_LOGGING_ONLY
