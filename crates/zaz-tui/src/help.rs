@@ -20,17 +20,21 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("j/k, ↓/↑", "Move down/up"),
             ("h/l, ←/→", "Move left/right"),
             ("Tab", "Switch focus/pane"),
+            ("Shift+Tab", "Previous pane (Multi Pane)"),
             ("g/G", "Go to top/bottom of logs"),
             ("PgUp/PgDn", "Scroll logs by page"),
+            ("Ctrl+u", "Scroll logs up half a page"),
+            ("Ctrl+d", "Scroll logs down half a page"),
         ],
     ),
     (
         "Actions",
         &[
-            ("r", "Restart selected group"),
+            ("r", "Restart selected group/process"),
             ("R", "Restart all groups"),
             ("c", "Clear logs"),
             ("F", "Toggle follow mode"),
+            ("t", "Toggle full timestamps"),
         ],
     ),
     (
@@ -56,6 +60,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("q", "Quit, leave the daemon running"),
             ("Q", "Quit and stop the daemon"),
+            ("Ctrl+C", "Quit, even while typing"),
             ("?", "Toggle this help"),
         ],
     ),
@@ -234,6 +239,40 @@ mod tests {
                 row + "\n"
             })
             .collect()
+    }
+
+    /// Catches a key that is documented and that the help leaves out.
+    #[test]
+    fn the_help_lists_every_documented_key() {
+        /// Keys for typing a pattern, and second keys for `+` and `-` that need no Shift.
+        const LEFT_OUT: [&str; 4] = ["Enter", "Backspace", "=", "_"];
+
+        let docs = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/tui.md");
+        let docs = std::fs::read_to_string(docs).unwrap();
+        let (_, tables) = docs.split_once("\n## Keyboard shortcuts\n").unwrap();
+        let (tables, _) = tables.split_once("\n## ").unwrap();
+        let documented: Vec<String> = tables
+            .lines()
+            .filter_map(|line| line.strip_prefix("| `")?.split(" | ").next())
+            .flat_map(|cell| cell.split('`').step_by(2))
+            .map(|key| key.replace("Page Down", "PgDn").replace("Page Up", "PgUp"))
+            .collect();
+        assert!(documented.len() > 30, "{documented:?}");
+
+        let listed: Vec<&str> = HELP_SECTIONS
+            .iter()
+            .flat_map(|(_, shortcuts)| *shortcuts)
+            .flat_map(|(key, _)| match *key {
+                "/" => vec!["/"],
+                keys => keys.split(['/', ',', ' ']).collect(),
+            })
+            .collect();
+        let missing: Vec<&String> = documented
+            .iter()
+            .filter(|key| !listed.contains(&key.as_str()) && !LEFT_OUT.contains(&key.as_str()))
+            .collect();
+
+        assert!(missing.is_empty(), "not in the help: {missing:?}");
     }
 
     /// Catches a scroll that runs past the end, where the first keys back up would do nothing.
