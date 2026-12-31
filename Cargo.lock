@@ -3765,7 +3765,7 @@ checksum = "f17a85883d4e6d00e8a97c586de764dabcc06133f7f1d55dce5cdc070ad7fe59"
 
 [[package]]
 name = "xtask"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -3786,7 +3786,7 @@ checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 
 [[package]]
 name = "zaz"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3814,7 +3814,7 @@ dependencies = [
 
 [[package]]
 name = "zaz-config"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "criterion",
  "globset",
@@ -3833,7 +3833,7 @@ dependencies = [
 
 [[package]]
 name = "zaz-daemon"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "getrandom 0.4.4",
  "humantime",
@@ -3857,7 +3857,7 @@ dependencies = [
 
 [[package]]
 name = "zaz-mcp"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "humantime",
  "indexmap",
@@ -3875,7 +3875,7 @@ dependencies = [
 
 [[package]]
 name = "zaz-process"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "libc",
  "nix 0.32.0",
@@ -3890,7 +3890,7 @@ dependencies = [
 
 [[package]]
 name = "zaz-tui"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "chrono",
  "criterion",
@@ -3909,7 +3909,7 @@ dependencies = [
 
 [[package]]
 name = "zaz-vars"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "criterion",
  "thiserror 2.0.27",
@@ -3917,7 +3917,7 @@ dependencies = [
 
 [[package]]
 name = "zaz-watch"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "criterion",
  "globset",
