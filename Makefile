@@ -1,4 +1,4 @@
-.PHONY: all bench build build-macos check ci clean clean-over dist-linux dist-macos docs-check docs-cli fmt fmt-check lint lint-md lint-rust test test-select update-golden
+.PHONY: all bench build build-macos check ci clean clean-over dist-linux dist-macos docs-check docs-cli fmt fmt-check lint lint-md lint-rust test test-linux test-select update-golden
 
 # Default target
 all: check
@@ -71,6 +71,10 @@ TESTS ?=
 
 test-select: ## Run a subset of tests by name, e.g. make test-select TESTS='host::tests'
 	cargo test --workspace --locked -- $(TESTS)
+
+# Needs Docker. The build output is deleted with the container; see bin/test-linux.sh.
+test-linux: ## Run the tests on Linux in a container, e.g. make test-linux TESTS='watcher::tests'
+	bin/test-linux.sh "$(TESTS)"
 
 # Rewrites the `zaz status` golden files from the renderer. Review the diff before committing it.
 # Deliberately kept out of the `ci` gate, which only compares.
