@@ -1,8 +1,9 @@
 //! What a command in a PTY is started with, and the start of it with a fork.
 //!
-//! The rules for the shell, the directory, and `SHELL` are those of the PTY library, which zaz
-//! once left the start to. Its own start loses the error of an `exec` that fails, since it closes
-//! the pipe that would carry it. Such a command looked as if it had started.
+//! The rules for the shell and the directory are those of the PTY library, which zaz once left the
+//! start to. Its own start loses the error of an `exec` that fails, since it closes the pipe that
+//! would carry it. Such a command looked as if it had started. The library also adds `SHELL` to an
+//! environment that has none, and zaz does not.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
@@ -14,7 +15,6 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use nix::unistd::{access, AccessFlags, Uid, User};
-use portable_pty::CommandBuilder;
 
 use crate::{shell, ProcessError};
 
@@ -63,10 +63,7 @@ impl PtyCommand {
             .unwrap_or_else(|_| dir.clone());
         let program = find_shell(shell, &full_dir, env).map_err(ProcessError::Pty)?;
 
-        let mut env: BTreeMap<OsString, OsString> = env.clone().into_iter().collect();
-        env.entry("SHELL".into())
-            .or_insert_with(|| login_shell().into());
-
+        let env: BTreeMap<OsString, OsString> = env.clone().into_iter().collect();
         let args = [shell, "-c", command].map(OsString::from);
         let strings = args.iter().chain(env.keys()).chain(env.values());
         if strings.into_iter().any(|text| text.as_bytes().contains(&0)) {
@@ -178,13 +175,6 @@ fn home_dir(env: &HashMap<OsString, OsString>) -> PathBuf {
         Ok(Some(user)) => user.dir,
         _ => PathBuf::from("/"),
     }
-}
-
-/// The login shell of the user, or `/bin/sh` when it cannot be run.
-fn login_shell() -> String {
-    let mut builder = CommandBuilder::new_default_prog();
-    builder.env_clear();
-    builder.get_shell()
 }
 
 /// The file that `shell` names, for a command that runs in `dir`. The error is the whole reason.

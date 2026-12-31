@@ -140,13 +140,11 @@ fn a_command_in_a_pty_starts_with_its_own_terminal_and_nothing_of_zaz() {
         lines
     };
 
-    // The login shell of the user, which `SHELL` names when the environment has none.
-    let login = {
-        let mut builder = portable_pty::CommandBuilder::new_default_prog();
-        builder.env_clear();
-        builder.get_shell()
-    };
-    assert_eq!(report(&reporter, None, &home_only), expected(&home, &login));
+    // The environment is the caller's to set, so a missing `SHELL` stays missing.
+    assert_eq!(
+        report(&reporter, None, &home_only),
+        expected(&home, "unset")
+    );
 
     let mut with_shell = home_only.clone();
     with_shell.insert("SHELL".into(), "/the/users/own".into());

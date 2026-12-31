@@ -910,8 +910,10 @@ pub(super) mod tests {
     /// to a line of the other stream.
     #[tokio::test]
     async fn a_collected_line_past_the_limit_is_whole() {
+        // Both print in the background. The shell of macOS cuts its own `printf` short when a child
+        // exits meanwhile.
         let output = Executor::new(Some("/bin/sh".to_string()))
-            .run("printf '%0200000d\\nout\\n' 7 & printf '%0100000d\\nerr\\n' 8 >&2; wait")
+            .run("printf '%0200000d\\nout\\n' 7 & printf '%0100000d\\nerr\\n' 8 >&2 & wait")
             .await
             .unwrap();
 
