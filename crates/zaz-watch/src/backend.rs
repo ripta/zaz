@@ -4,12 +4,17 @@
 //! set stops an event stream and starts another, and both wait on `fseventsd`. So the owner only
 //! sends commands here, and reads the results when they come.
 
-use notify::{ErrorKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher};
+use crate::rule::Rule;
+use notify::event::CreateKind;
+use notify::{
+    ErrorKind, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Instant;
+use walkdir::WalkDir;
 
 /// An event or an error of the backend, with the time it was delivered.
 pub(crate) type Delivery = (Instant, notify::Result<notify::Event>);
@@ -30,6 +35,22 @@ pub(crate) enum Command {
         trees: Vec<PathBuf>,
         dirs: Vec<PathBuf>,
     },
+
+    /// Report the files in new directories that `rule` matches, as if each had just been made.
+    List {
+        dirs: Vec<NewDir>,
+        rule: Rule,
+    },
+}
+
+/// A directory that arrived in a watched tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NewDir {
+    pub(crate) path: PathBuf,
+
+    /// Whether it was moved in. No event tells of the directories inside it then. A directory that
+    /// was made has an event for each one.
+    pub(crate) is_moved: bool,
 }
 
 /// How a command went. The directories are the ones a [`Command::Restore`] could not watch, while
@@ -86,6 +107,8 @@ fn run(
     done: &mpsc::Sender<Done>,
     is_dropped: &AtomicBool,
 ) {
+    let listed = events.clone();
+
     // Access events are never used, and inotify sends one for every directory a walk opens.
     // They are dropped here so that they never queue.
     let handler = move |result: notify::Result<notify::Event>| {
@@ -120,8 +143,33 @@ fn run(
                 let _ = done.send(restore(&mut watcher, &trees, dirs));
                 continue;
             }
+            Command::List { dirs, rule } => {
+                // notify answers only once it has dealt with the events it has read, so each
+                // directory is watched by now. A file is then in the list or has its own event.
+                let _ = watcher.watched_paths();
+                list(&dirs, &rule, &listed, is_dropped);
+                Ok(())
+            }
         };
         let _ = done.send(result.map(|()| Vec::new()));
+    }
+}
+
+/// A directory that cannot be read is left out. The failure to watch it was reported already.
+fn list(dirs: &[NewDir], rule: &Rule, events: &mpsc::Sender<Delivery>, is_dropped: &AtomicBool) {
+    for dir in dirs {
+        let depth = if dir.is_moved { usize::MAX } else { 1 };
+        let files = WalkDir::new(&dir.path)
+            .max_depth(depth)
+            .into_iter()
+            .take_while(|_| !is_dropped.load(Ordering::Relaxed))
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_file() && rule.matches(entry.path()));
+
+        for file in files {
+            let event = Event::new(EventKind::Create(CreateKind::File)).add_path(file.into_path());
+            let _ = events.send((Instant::now(), Ok(event)));
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 //! File system watcher implementation.
 
-use crate::backend::{stops_everything, Backend, Command, Delivery, Done};
-use crate::paths::{normalize, normalize_cached};
+use crate::backend::{stops_everything, Backend, Command, Delivery, Done, NewDir};
+use crate::paths::{follow_links, normalize, normalize_cached, LinkChain};
 use crate::rule::{Root, Rule};
 use crate::spelling;
 use crate::{EventBatch, PatternSet, WalkPlan, WatchError};
@@ -22,6 +22,10 @@ const DIR_CHECK_CADENCE: Duration = Duration::from_secs(1);
 /// Whether a watch stays on a path, whatever directory is there. An inotify watch stays on the
 /// directory instead. It ends when that is deleted, and it follows a move.
 const WATCH_STAYS_ON_PATH: bool = cfg!(target_os = "macos");
+
+/// Whether the backend tells of a file that was written before its new directory was watched.
+/// FSEvents watches a whole tree at once. inotify needs a watch for each directory.
+const REPORTS_FILES_OF_NEW_DIRS: bool = cfg!(target_os = "macos");
 
 /// How long a change of the watches may take before the log says so.
 const SLOW_AFTER: Duration = Duration::from_secs(5);
@@ -97,14 +101,47 @@ pub(crate) struct Source {
     /// notify reports an edit made through a link under the target's own entry, so the target
     /// is a second key for the same source.
     pub(crate) target: Option<PathBuf>,
+
+    /// The links between the source and its target, each by its real path. Repointing one changes
+    /// what the source reads, and only an event on that link says so, so each is a key too.
+    middle: Vec<PathBuf>,
 }
 
 impl Source {
+    /// The source `key`, with the links it leads through as they are now.
+    fn new(key: PathBuf) -> Self {
+        let LinkChain { mut middle, target } = follow_links(&key);
+        let real = normalize(&key);
+
+        // The directory became a link after the key was made, and events name the files in it by
+        // their real path.
+        let target = match target {
+            Some(target) => {
+                if real != key {
+                    middle.insert(0, real);
+                }
+                Some(target)
+            }
+            None => (real != key).then_some(real),
+        };
+
+        Self {
+            key,
+            target,
+            middle,
+        }
+    }
+
+    /// Every path whose events name the source.
+    fn keys(&self) -> impl Iterator<Item = &PathBuf> {
+        std::iter::once(&self.key)
+            .chain(&self.middle)
+            .chain(&self.target)
+    }
+
     /// The directory of each key, which is where the source has to be watched.
     fn dirs(&self) -> impl Iterator<Item = &Path> {
-        std::iter::once(&self.key)
-            .chain(self.target.as_ref())
-            .filter_map(|key| key.parent())
+        self.keys().filter_map(|key| key.parent())
     }
 }
 
@@ -170,13 +207,14 @@ enum Action {
     WatchDir(PathBuf),
     Unwatch(PathBuf),
     Restore(Vec<PathBuf>),
+    List(Vec<NewDir>),
 }
 
 impl Action {
     fn is_about(&self, dir: &Path) -> bool {
         match self {
             Self::WatchDir(own) | Self::Unwatch(own) => own == dir,
-            Self::Create | Self::WatchTree(_) | Self::Restore(_) => false,
+            Self::Create | Self::WatchTree(_) | Self::Restore(_) | Self::List(_) => false,
         }
     }
 }
@@ -234,6 +272,55 @@ impl Print {
     }
 }
 
+/// What a set of sources looked like at some moment, so that a watcher which takes them on later can
+/// tell the ones saved since.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourcePrints(HashMap<PathBuf, Print>);
+
+impl SourcePrints {
+    /// Look at each source now. The paths are the ones [`Watcher::set_sources`] takes.
+    pub fn of(paths: &[PathBuf]) -> Self {
+        let prints = paths.iter().map(|path| {
+            let key = normalize(path);
+            let print = Print::of(&key);
+
+            (key, print)
+        });
+
+        Self(prints.collect())
+    }
+}
+
+/// What was last known of a source, to tell whether it moved without an event that names it.
+#[derive(Debug)]
+struct Look {
+    place: Place,
+
+    /// As of the last event that named the source, or the last time its place changed.
+    print: Print,
+}
+
+/// Where a source leads: its keys, and which directory was at the parent of each.
+#[derive(Debug, PartialEq, Eq)]
+struct Place {
+    keys: Vec<PathBuf>,
+    dirs: Vec<Option<DirId>>,
+}
+
+impl Look {
+    fn at(key: &Path) -> Self {
+        let source = Source::new(key.to_path_buf());
+
+        Self {
+            place: Place {
+                keys: source.keys().cloned().collect(),
+                dirs: source.dirs().map(dir_id).collect(),
+            },
+            print: Print::of(key),
+        }
+    }
+}
+
 /// A watcher whose first watches are not live yet.
 ///
 /// It has nothing to poll. [`WatcherStart::wait`] turns it into a [`Watcher`].
@@ -248,6 +335,17 @@ pub struct WatcherStart {
 }
 
 impl WatcherStart {
+    /// Report the sources saved since `earlier` too, not only those saved since the start began.
+    pub fn since(mut self, earlier: &SourcePrints) -> Self {
+        for (key, print) in &mut self.prints {
+            if let Some(before) = earlier.0.get(key) {
+                print.clone_from(before);
+            }
+        }
+
+        self
+    }
+
     /// Block until every watch is live, however long the system takes.
     ///
     /// Call it on a thread that may block, and never on an event loop. The issues name the
@@ -350,6 +448,9 @@ pub struct Watcher {
     /// Registered sources, by their link key.
     sources: HashMap<PathBuf, Source>,
 
+    /// The last look at each source, by its link key.
+    looks: HashMap<PathBuf, Look>,
+
     /// Every key, under its folded form, so that an event finds the keys it could name.
     by_fold: HashMap<OsString, Vec<SourceName>>,
 
@@ -365,7 +466,7 @@ pub struct Watcher {
     appeared: HashSet<PathBuf>,
 }
 
-/// One key of a source: the source path itself, or its second key.
+/// One key of a source: the source path itself, a link it leads through, or its target.
 #[derive(Debug, Clone)]
 struct SourceName {
     path: PathBuf,
@@ -427,6 +528,7 @@ impl Watcher {
             unwatched_dirs: HashSet::new(),
             dirs_checked_at: Instant::now(),
             sources: HashMap::new(),
+            looks: HashMap::new(),
             by_fold: HashMap::new(),
             names: HashSet::new(),
             seen_as: HashMap::new(),
@@ -456,6 +558,10 @@ impl Watcher {
             Action::Restore(dirs) => Command::Restore {
                 trees: self.trees(),
                 dirs: dirs.clone(),
+            },
+            Action::List(dirs) => Command::List {
+                dirs: dirs.clone(),
+                rule: self.rule.clone(),
             },
         };
 
@@ -487,7 +593,7 @@ impl Watcher {
 
         for sent in &self.sent {
             let (dirs, is_ending) = match &sent.action {
-                Action::Create => (Vec::new(), false),
+                Action::Create | Action::List(_) => (Vec::new(), false),
                 Action::Unwatch(dir) => (vec![dir.clone()], true),
                 Action::WatchTree(dir) | Action::WatchDir(dir) => (vec![dir.clone()], false),
                 Action::Restore(_) => (self.trees(), false),
@@ -554,12 +660,14 @@ impl Watcher {
         // A command that succeeds started the stream, with every watch that notify holds. A restore
         // then only has to confirm them.
         if let (Ok(_), Some(outage)) = (&done, self.outage.as_mut()) {
-            outage.retry_at = Instant::now();
+            if !matches!(sent.action, Action::List(_)) {
+                outage.retry_at = Instant::now();
+            }
         }
 
         let mut issues = Vec::new();
         match (sent.action, done) {
-            (Action::Create | Action::WatchTree(_), Ok(_)) => {}
+            (Action::Create | Action::WatchTree(_), Ok(_)) | (Action::List(_), _) => {}
             (Action::Create, Err(error)) => {
                 self.abandon_backend();
                 self.lose(&error);
@@ -748,7 +856,8 @@ impl Watcher {
             return;
         };
         let waited = now.saturating_duration_since(oldest.at);
-        if self.slow_since.is_some() || waited < SLOW_AFTER {
+        let is_list = matches!(oldest.action, Action::List(_));
+        if self.slow_since.is_some() || waited < SLOW_AFTER || is_list {
             return;
         }
 
@@ -789,8 +898,8 @@ impl Watcher {
     /// A source inside a recursively watched directory needs no watch of its own. Any other
     /// source is watched through its parent directory, non-recursively, and filtered by path. That
     /// survives an editor's write-and-rename, and it sees a file that does not exist yet. A source
-    /// that is a symlink also registers its target, and the target's parent is watched the same way
-    /// when it lies outside the watched trees.
+    /// that is a symlink also registers its target and every link on the way there. The parent of
+    /// each is watched the same way when it lies outside the watched trees.
     ///
     /// The filter changes at once, so every event read from here on is judged by the new sources.
     /// The watches follow. See [`Watcher::ticket`] for when they are live. A source saved before its
@@ -803,13 +912,36 @@ impl Watcher {
 
         for path in paths {
             let key = normalize(path);
-            let target = crate::paths::link_target(&key);
 
-            self.sources.insert(key.clone(), Source { key, target });
+            self.sources.insert(key.clone(), Source::new(key));
         }
+
+        self.looks = self
+            .sources
+            .keys()
+            .map(|key| (key.clone(), Look::at(key)))
+            .collect();
 
         self.reindex();
         self.sync_source_dirs()
+    }
+
+    /// [`Watcher::set_sources`], which also reports each new source that was saved since `earlier`.
+    ///
+    /// A source that was registered already is left out, since its events told of every save.
+    pub fn set_sources_since(
+        &mut self,
+        paths: &[PathBuf],
+        earlier: &SourcePrints,
+    ) -> Vec<SourceIssue> {
+        let known: HashSet<PathBuf> = self.sources.keys().cloned().collect();
+        let issues = self.set_sources(paths);
+
+        let mut prints = earlier.0.clone();
+        prints.retain(|key, _| !known.contains(key));
+        self.report_changed_since(&prints);
+
+        issues
     }
 
     fn reindex(&mut self) {
@@ -818,7 +950,7 @@ impl Watcher {
         let mut keys = HashSet::new();
 
         for source in self.sources.values() {
-            for key in std::iter::once(&source.key).chain(source.target.as_ref()) {
+            for key in source.keys() {
                 if let Some(name) = key.file_name() {
                     self.names.insert(spelling::fold(name));
                 }
@@ -938,7 +1070,8 @@ impl Watcher {
     /// Watch each source directory that was replaced or has appeared, and report its sources.
     ///
     /// No event tells of a directory that appears, or of one that moves because a directory above
-    /// it did, so the paths are looked at.
+    /// it did, so the paths are looked at. In a watched tree the event of a moved directory names
+    /// only the directory, and nothing tells of a change behind a link.
     fn check_source_dirs(&mut self) {
         if self.ended_dirs.is_empty() && self.dirs_checked_at.elapsed() < DIR_CHECK_CADENCE {
             return;
@@ -973,20 +1106,35 @@ impl Watcher {
             present_before.insert(dir, known.is_some());
         }
 
-        if present_before.is_empty() && !retry {
+        let moved = self.take_moved();
+        if present_before.is_empty() && moved.is_empty() && !retry {
             return;
         }
 
-        let known: HashSet<PathBuf> = self.wanted_dirs();
+        if !moved.is_empty() {
+            self.note_change(Instant::now());
+        }
         self.resync_targets();
+        self.report_sources_in(&present_before);
 
-        // A source can lead somewhere new once its directory changed. A directory that was already
-        // wanted has a print to compare with instead, once its watch is live.
-        for dir in self.requested_dirs.difference(&known) {
-            present_before.entry(dir.clone()).or_insert(false);
+        // Events may have told of these already, so only a file that differs is news.
+        self.report_changed_since(&moved);
+    }
+
+    /// Look at every source again. Returns the ones whose place changed, with their earlier print.
+    fn take_moved(&mut self) -> HashMap<PathBuf, Print> {
+        let mut moved = HashMap::new();
+
+        for (key, last) in &mut self.looks {
+            let now = Look::at(key);
+
+            if now.place != last.place {
+                let before = std::mem::replace(last, now);
+                moved.insert(key.clone(), before.print);
+            }
         }
 
-        self.report_sources_in(&present_before);
+        moved
     }
 
     /// Report each source in `dirs` as created when it is there now, since a save made before the
@@ -1039,7 +1187,7 @@ impl Watcher {
         self.changes.changed = self.changes.changed.max(Some(at));
     }
 
-    /// The sources that `path`, in normal form, names by either key.
+    /// The sources that `path`, in normal form, names by any key.
     ///
     /// A key that is not `path` itself names it when the file system says both are one file, or
     /// when its file was last seen under `path`.
@@ -1092,6 +1240,8 @@ impl Watcher {
     /// What the events say about the set of watched files is kept for [`Watcher::take_changes`],
     /// whether or not they pass.
     ///
+    /// The files of a directory that has just arrived come with a later call, once they are listed.
+    ///
     /// A source directory that was replaced or has appeared since the last look is watched here.
     ///
     /// What the backend finished is taken in as well, and lost watches are set up again when their
@@ -1106,6 +1256,7 @@ impl Watcher {
         self.retry_lost(now);
 
         let mut resync = false;
+        let mut new_dirs: Vec<NewDir> = Vec::new();
         let mut parents: HashMap<PathBuf, PathBuf> = HashMap::new();
 
         while let Ok((at, result)) = self.receiver.try_recv() {
@@ -1157,6 +1308,11 @@ impl Watcher {
                     self.ended_dirs.insert(path.clone());
                 }
 
+                if is_structural {
+                    let dir = self.new_dir(event.kind, &path);
+                    new_dirs.extend(dir.filter(|dir| !new_dirs.contains(dir)));
+                }
+
                 let by_pattern = self.rule.matches(&path);
                 let could_be_source = path
                     .file_name()
@@ -1175,14 +1331,14 @@ impl Watcher {
                     Vec::new()
                 };
 
-                // An event on a source's own path, under any spelling, can move its second key.
+                // An event on a source's own path, under any spelling, can move its other keys.
                 if sources.iter().any(|source| {
                     spelling::fold(source.as_os_str()) == spelling::fold(normal.as_os_str())
                 }) {
                     resync = true;
                 }
 
-                // A target can itself be made as a link, which moves the second key one further.
+                // A target can itself be made as a link, which moves the end of the chain one further.
                 if is_structural && !sources.is_empty() {
                     resync = true;
                     self.appeared.extend(sources.iter().cloned());
@@ -1203,6 +1359,10 @@ impl Watcher {
                 }
 
                 for source in sources {
+                    if let Some(look) = self.looks.get_mut(&source) {
+                        look.print = Print::of(&source);
+                    }
+
                     self.batch.add(FileEvent {
                         path: path.clone(),
                         kind,
@@ -1212,6 +1372,9 @@ impl Watcher {
             }
         }
 
+        if !new_dirs.is_empty() && !self.is_backend_gone {
+            self.send(Action::List(new_dirs));
+        }
         if resync {
             self.resync_targets();
         }
@@ -1226,16 +1389,32 @@ impl Watcher {
         }
     }
 
-    /// Recompute the target of every source after an event on a link or a change of a directory.
+    /// The directory at `path` when it has just arrived with files that no event tells of, and a
+    /// group could match one.
+    fn new_dir(&self, kind: EventKind, path: &Path) -> Option<NewDir> {
+        let is_moved = matches!(kind, EventKind::Modify(ModifyKind::Name(_)));
+        let is_told = matches!(kind, EventKind::Create(_)) && REPORTS_FILES_OF_NEW_DIRS;
+
+        if is_told || matches!(kind, EventKind::Remove(_)) || !self.rule.could_match_under(path) {
+            return None;
+        }
+
+        // The old name of a moved directory has nothing left behind it.
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.is_dir())
+            .then(|| NewDir {
+                path: path.to_path_buf(),
+                is_moved,
+            })
+    }
+
+    /// Follow the links of every source again after an event on a link or a change of a directory.
     ///
-    /// A link can be created, deleted, or repointed, so its second key follows it. A directory can
-    /// come back as a link, and events then name the files in it by their real path.
+    /// A link can be created, deleted, or repointed, and a directory can come back as a link, so the
+    /// other keys follow.
     fn resync_targets(&mut self) {
         for source in self.sources.values_mut() {
-            source.target = crate::paths::link_target(&source.key).or_else(|| {
-                let real = normalize(&source.key);
-                (real != source.key).then_some(real)
-            });
+            *source = Source::new(source.key.clone());
         }
 
         self.reindex();
@@ -1456,6 +1635,71 @@ mod tests {
         assert_every_readable_directory_fires(&mut watcher, &moved);
     }
 
+    /// Catches files that send no event of their own, since they arrive with their directory. The
+    /// system tells of a moved directory alone, and Linux watches a new one only after the fact.
+    #[test]
+    fn the_files_that_arrive_with_a_directory_fire() {
+        for is_moved in [false, true] {
+            let tree = tempfile::tempdir().unwrap();
+            let root = tree.path().canonicalize().unwrap();
+            let elsewhere = tempfile::tempdir().unwrap();
+            let up = root.join("up");
+            let made_at = if is_moved {
+                elsewhere.path().join("up")
+            } else {
+                up.clone()
+            };
+            let patterns = PatternSet::new(&["**/*.env".to_string()], &[], &root).unwrap();
+            let mut watcher = watcher();
+            watcher.watch(&root).unwrap();
+            drain(&mut watcher, &patterns);
+
+            std::fs::create_dir_all(made_at.join("deep/er")).unwrap();
+            for file in ["app.env", "notes.txt", "deep/er/app.env"] {
+                std::fs::write(made_at.join(file), "A=1\n").unwrap();
+            }
+            if is_moved {
+                std::fs::rename(&made_at, &up).unwrap();
+            }
+
+            let mut missing = HashSet::from([up.join("app.env"), up.join("deep/er/app.env")]);
+            wait_for(&mut watcher, &patterns, |events| {
+                for event in events {
+                    assert!(event.path.ends_with("app.env"), "{event:?}");
+                    missing.remove(&event.path);
+                }
+                missing.is_empty()
+            });
+        }
+    }
+
+    /// Catches a build or an install that has every directory it makes listed for nothing.
+    #[test]
+    fn a_directory_that_every_group_ignores_is_not_listed() {
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path().canonicalize().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let mut watcher = watcher();
+        watcher.watch(&root).unwrap();
+        watcher.set_patterns(vec![
+            PatternSet::new(&["**/*".to_string()], &[], &root).unwrap()
+        ]);
+
+        for (name, is_listed) in [("target", false), ("src", true)] {
+            let made_at = elsewhere.path().join(name);
+            make_source(&made_at);
+            std::fs::rename(&made_at, root.join(name)).unwrap();
+
+            let before = watcher.sent_count;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                watcher.poll();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(watcher.sent_count > before, is_listed, "{name}");
+        }
+    }
+
     /// Poll until an event of `kind` names `source`, or fail after a generous wait.
     fn wait_for_source(watcher: &mut Watcher, source: &Path, kind: FileEventKind) {
         wait_for(watcher, &all_files(), |events| {
@@ -1667,6 +1911,139 @@ mod tests {
             let real = make_source(&base.join("second"));
             std::os::unix::fs::symlink(real, &target).unwrap();
         });
+    }
+
+    /// Catches a link in the middle of a chain that no key names. Each link and file has a directory
+    /// of its own, so each directory needs its own watch.
+    #[test]
+    fn a_link_source_follows_a_middle_link_that_is_repointed() {
+        let (_first, _, first) = source_in_its_own_dir();
+        let (_second, _, second) = source_in_its_own_dir();
+        let (_middle, middle) = link_in_its_own_dir(&first);
+        let (_links, link) = link_in_its_own_dir(&middle);
+
+        assert_fires_after(&link, || repoint(&middle, &second));
+    }
+
+    /// Catches a loop of links that is dropped whole, so that nothing sees its repair.
+    #[test]
+    fn a_link_source_fires_once_its_loop_of_links_is_repaired() {
+        let (_outside, _, target) = source_in_its_own_dir();
+        let (_middle, middle) = link_in_its_own_dir(Path::new("missing"));
+        let (_links, link) = link_in_its_own_dir(&middle);
+        repoint(&middle, &link);
+
+        assert_fires_after(&link, || repoint(&middle, &target));
+    }
+
+    fn repoint(link: &Path, target: &Path) {
+        std::fs::remove_file(link).unwrap();
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    /// Catches a directory inside the watched tree that is never looked at again, since the watch of
+    /// the tree does not follow the link that it became.
+    #[test]
+    fn a_source_in_the_tree_fires_once_its_missing_directory_appears_as_a_link() {
+        let tree = tempfile::tempdir().unwrap();
+        let conf = tree.path().canonicalize().unwrap().join("conf");
+        let (_outside, dir, _) = source_in_its_own_dir();
+
+        assert_fires_in(tree.path(), &conf.join("app.env"), |_| {
+            std::os::unix::fs::symlink(&dir, &conf).unwrap();
+        });
+    }
+
+    /// Catches a directory inside the watched tree that is looked at only while it is missing.
+    #[test]
+    fn a_source_in_the_tree_fires_after_its_directory_is_moved_out_and_linked() {
+        let tree = tempfile::tempdir().unwrap();
+        let conf = tree.path().canonicalize().unwrap().join("conf");
+        let source = make_source(&conf);
+        let outside = tempfile::tempdir().unwrap();
+        let moved = outside.path().canonicalize().unwrap().join("conf");
+
+        assert_fires_in(tree.path(), &source, |watcher| {
+            std::fs::rename(&conf, &moved).unwrap();
+            wait_for_source(watcher, &source, FileEventKind::Deleted);
+            drain(watcher, &all_files());
+
+            std::os::unix::fs::symlink(&moved, &conf).unwrap();
+        });
+    }
+
+    /// Catches a source that is still taken for the file its directory led to before.
+    #[test]
+    fn a_source_in_the_tree_is_deleted_when_the_link_to_its_directory_is() {
+        let tree = tempfile::tempdir().unwrap();
+        let conf = tree.path().canonicalize().unwrap().join("conf");
+        let (_outside, dir, _) = source_in_its_own_dir();
+        let source = conf.join("app.env");
+
+        assert_fires_in(tree.path(), &source, |watcher| {
+            std::os::unix::fs::symlink(&dir, &conf).unwrap();
+            wait_for_source(watcher, &source, FileEventKind::Created);
+            drain(watcher, &all_files());
+
+            std::fs::remove_file(&conf).unwrap();
+            wait_for_source(watcher, &source, FileEventKind::Deleted);
+
+            make_source(&conf);
+        });
+    }
+
+    /// Catches a link behind a linked directory whose own place outside the tree has no key.
+    #[test]
+    fn a_source_in_the_tree_follows_a_link_in_its_linked_directory() {
+        let tree = tempfile::tempdir().unwrap();
+        let conf = tree.path().canonicalize().unwrap().join("conf");
+        let (_first, _, first) = source_in_its_own_dir();
+        let (_second, _, second) = source_in_its_own_dir();
+        let (links, link) = link_in_its_own_dir(&first);
+        let source = conf.join("app.env");
+
+        assert_fires_in(tree.path(), &source, |watcher| {
+            std::os::unix::fs::symlink(links.path(), &conf).unwrap();
+            wait_for_source(watcher, &source, FileEventKind::Created);
+            drain(watcher, &all_files());
+
+            repoint(&link, &second);
+        });
+    }
+
+    /// Catches a move that is reported only for the directory, so that it names no source.
+    #[test]
+    fn a_source_in_the_tree_fires_when_its_directory_is_moved_away_and_another_moved_in() {
+        let tree = tempfile::tempdir().unwrap();
+        let base = tree.path().canonicalize().unwrap();
+        let source = make_source(&base.join("conf"));
+        make_source(&base.join("next"));
+
+        assert_fires_in(&base, &source, |watcher| {
+            std::fs::rename(base.join("conf"), base.join("old")).unwrap();
+            wait_for_source(watcher, &source, FileEventKind::Deleted);
+            drain(watcher, &all_files());
+
+            std::fs::rename(base.join("next"), base.join("conf")).unwrap();
+        });
+    }
+
+    /// Catches a look that reports what an event already did, which would run a group twice.
+    #[test]
+    fn a_source_in_the_tree_is_reported_once_when_its_directory_is_made_again() {
+        let tree = tempfile::tempdir().unwrap();
+        let conf = tree.path().canonicalize().unwrap().join("conf");
+        let source = make_source(&conf);
+        let mut watcher = watching_sources(tree.path(), std::slice::from_ref(&source));
+        watcher.dirs_checked_at = Instant::now() + Duration::from_secs(60);
+
+        std::fs::remove_dir_all(&conf).unwrap();
+        make_source(&conf);
+        named_sources(&mut watcher, &[&source], "the events alone");
+        drain(&mut watcher, &all_files());
+
+        look_again(&mut watcher);
+        assert!(watcher.batch.is_empty());
     }
 
     /// Catches a target that leaves with its directory while nothing says so.
@@ -2182,6 +2559,30 @@ mod tests {
             std::fs::write(&file, "saved").unwrap();
             named_sources(&mut watcher, &sources, "a save");
         }
+    }
+
+    /// Catches a source that was watched all along and is reported again, which would run a group
+    /// twice, and a new one whose save before the watch is lost.
+    #[test]
+    fn only_a_new_source_is_compared_with_how_it_looked_earlier() {
+        let places = places();
+        let [old, new, untouched] = ["old.env", "new.env", "untouched.env"].map(|name| {
+            let file = places.outside.join(name);
+            std::fs::write(&file, "x").unwrap();
+            file
+        });
+        let mut watcher = watching_sources(&places.root, std::slice::from_ref(&old));
+        let sources = [old.clone(), new.clone(), untouched];
+        let earlier = SourcePrints::of(&sources);
+
+        for file in [&old, &new] {
+            std::fs::write(file, "saved").unwrap();
+        }
+        named_sources(&mut watcher, &[&old], "the save of a watched source");
+
+        watcher.set_sources_since(&sources, &earlier);
+        let named = named_sources(&mut watcher, &[&new], "the look at the new ones");
+        assert_eq!(named, HashSet::from([new]));
     }
 
     /// Look at the directories of the sources again, as a poll a second later does.

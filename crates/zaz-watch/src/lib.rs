@@ -23,6 +23,6 @@ pub use paths::normalize;
 pub use spelling::{misspelling, Misspelling};
 pub use walk::WalkPlan;
 pub use watcher::{
-    FileEvent, FileEventKind, PendingWatch, SourceIssue, TreeChanges, WatchTicket, Watcher,
-    WatcherConfig, WatcherStart,
+    FileEvent, FileEventKind, PendingWatch, SourceIssue, SourcePrints, TreeChanges, WatchTicket,
+    Watcher, WatcherConfig, WatcherStart,
 };

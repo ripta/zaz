@@ -64,38 +64,49 @@ fn canonical_through_ancestor(dir: &Path) -> PathBuf {
     }
 }
 
-/// How many links [`link_target`] follows before it takes them for a loop.
+/// How many links [`follow_links`] follows before it gives up on a chain.
 const MAX_LINK_HOPS: usize = 40;
 
-/// The file that `path` leads to when it is a symlink, in normal form.
-///
-/// A target that does not resolve yet is found by following the links one at a time, up to the
-/// first path that is missing or is not a link. A loop of links has no target.
-pub fn link_target(path: &Path) -> Option<PathBuf> {
-    let is_link = std::fs::symlink_metadata(path)
-        .map(|meta| meta.file_type().is_symlink())
-        .unwrap_or(false);
+/// Where a path leads when it is a symlink, in normal form.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct LinkChain {
+    /// The links between the path and its target, in order. Repointing one moves the target.
+    pub middle: Vec<PathBuf>,
 
-    if !is_link {
-        return None;
-    }
+    /// The file at the end, which may not exist yet. A loop of links has none.
+    pub target: Option<PathBuf>,
+}
 
-    if let Ok(target) = path.canonicalize() {
-        return Some(normalize(&target));
-    }
-
+/// Follow the links that start at `path`, one at a time, up to the first path that is missing or is
+/// not a link. The chain is empty when `path` is not a link.
+pub fn follow_links(path: &Path) -> LinkChain {
+    let mut chain = LinkChain::default();
     let mut hop = path.to_path_buf();
+
     for _ in 0..MAX_LINK_HOPS {
         let Ok(next) = std::fs::read_link(&hop) else {
-            return Some(hop);
+            // The file system can spell the end another way than the last link does.
+            chain.target = chain.middle.pop().map(|end| match path.canonicalize() {
+                Ok(real) => normalize(&real),
+                Err(_) => end,
+            });
+            return chain;
+        };
+        let Some(dir) = hop.parent() else {
+            return chain;
         };
 
         // A `..` stays in the path for the file system to resolve. Behind a linked directory it
         // does not name what removing it as text would.
-        hop = normalize(&hop.parent()?.join(next));
+        hop = normalize(&dir.join(next));
+
+        if hop == path || chain.middle.contains(&hop) {
+            return chain;
+        }
+        chain.middle.push(hop.clone());
     }
 
-    None
+    chain
 }
 
 #[cfg(test)]
@@ -134,8 +145,11 @@ mod tests {
         std::os::unix::fs::symlink(real.join("target"), real.join("link")).unwrap();
 
         assert_eq!(normalize(&real.join("link")), real.join("link"));
-        assert_eq!(link_target(&real.join("link")), Some(real.join("target")));
-        assert_eq!(link_target(&real.join("target")), None);
+        assert_eq!(
+            follow_links(&real.join("link")).target,
+            Some(real.join("target"))
+        );
+        assert_eq!(follow_links(&real.join("target")).target, None);
     }
 
     /// A temp dir in real form, holding `links`, each a link name and what it points at.
@@ -157,7 +171,7 @@ mod tests {
         let (_dir, real) = links(&[("link", "missing/app.env")]);
 
         assert_eq!(
-            link_target(&real.join("link")),
+            follow_links(&real.join("link")).target,
             Some(real.join("missing/app.env"))
         );
     }
@@ -174,11 +188,11 @@ mod tests {
         std::fs::create_dir_all(real.join("deep/inner")).unwrap();
 
         assert_eq!(
-            link_target(&real.join("near/link")),
+            follow_links(&real.join("near/link")).target,
             Some(real.join("far/app.env"))
         );
         assert_eq!(
-            link_target(&real.join("through")),
+            follow_links(&real.join("through")).target,
             Some(real.join("deep/app.env"))
         );
     }
@@ -186,7 +200,7 @@ mod tests {
     /// Catches a walk that stops after one link, or that resolves a later link from the directory
     /// of the first.
     #[test]
-    fn a_dangling_chain_of_links_names_its_missing_end() {
+    fn a_dangling_chain_names_its_links_and_its_missing_end() {
         let (_dir, real) = links(&[
             ("first", "sub/second"),
             ("sub/second", "third"),
@@ -194,16 +208,28 @@ mod tests {
         ]);
 
         assert_eq!(
-            link_target(&real.join("first")),
-            Some(real.join("end/app.env"))
+            follow_links(&real.join("first")),
+            LinkChain {
+                middle: vec![real.join("sub/second"), real.join("sub/third")],
+                target: Some(real.join("end/app.env")),
+            }
         );
     }
 
-    /// Catches a walk that never ends.
+    /// Catches a walk that never ends, or that forgets the links of a loop. The second loop does not
+    /// lead back to where the walk began.
     #[test]
     fn a_loop_of_links_has_no_target() {
-        let (_dir, real) = links(&[("one", "two"), ("two", "one")]);
+        let (_dir, real) = links(&[("one", "two"), ("two", "one"), ("into", "one")]);
 
-        assert_eq!(link_target(&real.join("one")), None);
+        for (start, middle) in [("one", vec!["two"]), ("into", vec!["one", "two"])] {
+            assert_eq!(
+                follow_links(&real.join(start)),
+                LinkChain {
+                    middle: middle.iter().map(|name| real.join(name)).collect(),
+                    target: None,
+                }
+            );
+        }
     }
 }

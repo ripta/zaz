@@ -304,7 +304,13 @@ fn restart_starts_a_daemon_when_none_runs() {
         "{stdout}"
     );
     assert!(!stdout.contains("no daemon running"), "{stdout}");
-    assert_eq!(stderr_string(&output), "");
+
+    // A start that the system makes slow says that it is waiting.
+    let stderr = stderr_string(&output);
+    let mut others = stderr
+        .lines()
+        .filter(|line| !line.starts_with("waiting for the daemon to finish loading"));
+    assert_eq!(others.next(), None, "{stderr}");
 }
 
 /// A v2026.7.1 daemon takes no lock, and removes its socket before it has stopped everything.

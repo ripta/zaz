@@ -35,7 +35,9 @@ use zaz_process::{
     StopEscalation, KILL_GRACE, TERMINATE_GRACE,
 };
 use zaz_vars::Context;
-use zaz_watch::{FileEvent, PatternSet, SourceIssue, WatchTicket, Watcher, WatcherConfig};
+use zaz_watch::{
+    FileEvent, PatternSet, SourceIssue, SourcePrints, WatchTicket, Watcher, WatcherConfig,
+};
 
 mod file_count;
 mod group_runs;
@@ -2161,7 +2163,7 @@ impl Engine {
         evaluate::run_detached(
             move || {
                 let prepared = evaluate::prepare(&path, evaluate::ENV_FILE_READ_DEADLINE, &cancel)?;
-                let watching = Watching::start(&prepared.config, &path)?;
+                let watching = Watching::start(&prepared, &path)?;
 
                 Ok((prepared, watching))
             },
@@ -2215,7 +2217,7 @@ impl Engine {
         log_format: LogFormat,
         task_only: bool,
     ) -> Result<Self, DaemonError> {
-        let watching = Watching::start(&prepared.config, &config_path)?;
+        let watching = Watching::start(&prepared, &config_path)?;
 
         Self::from_watching(
             prepared,
@@ -2498,6 +2500,7 @@ impl Engine {
         self.sources = register_sources(
             &mut self.watcher,
             &self.config,
+            self.evaluated.prints(),
             &config_dir,
             &mut self.warned_spellings,
         );
@@ -5956,7 +5959,9 @@ impl Watching {
     /// Watch the config's directory and sources, and wait until that is live.
     ///
     /// The system can take its time over it, so an event loop has this run on another thread.
-    pub(crate) fn start(config: &Config, config_path: &Path) -> Result<Self, DaemonError> {
+    /// A source saved since `prepared` read it is reported by the first poll.
+    pub(crate) fn start(prepared: &Prepared, config_path: &Path) -> Result<Self, DaemonError> {
+        let config = &prepared.config;
         let config_dir = config_path.parent().unwrap_or(Path::new("."));
         let sources = index_sources(config, config_dir);
         let watcher_config = WatcherConfig {
@@ -5965,7 +5970,7 @@ impl Watching {
         };
 
         let (watcher, issues) = Watcher::start(watcher_config, sources.paths())
-            .and_then(|start| start.wait())
+            .and_then(|start| start.since(prepared.evaluated.prints()).wait())
             .map_err(DaemonError::Watch)?;
 
         let mut warned_spellings = HashMap::new();
@@ -5981,15 +5986,17 @@ impl Watching {
 
 /// Index the config's watched sources and register them with the watcher.
 ///
-/// A directory that cannot be watched yet is tried again while the daemon runs.
+/// A directory that cannot be watched yet is tried again while the daemon runs. A new source that was
+/// saved since `prints` were taken is reported by the next poll.
 fn register_sources(
     watcher: &mut Watcher,
     config: &Config,
+    prints: &SourcePrints,
     config_dir: &Path,
     warned_spellings: &mut HashMap<PathBuf, PathBuf>,
 ) -> SourceIndex {
     let index = index_sources(config, config_dir);
-    let issues = watcher.set_sources(index.paths());
+    let issues = watcher.set_sources_since(index.paths(), prints);
     report_sources(&index, &issues, warned_spellings);
 
     index
