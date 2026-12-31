@@ -26,6 +26,18 @@
 # between steps, so CARGO_HOME, RUSTUP_HOME, and the rumdl cache are pinned
 # under /workspace to make them cacheable.
 #
+# A new key leaves the old object behind, so a lifecycle rule on the bucket
+# deletes each one 30 days after its upload. The rule is set by hand, and its
+# age ignores use. An object still in use goes too, and the next build on main
+# saves it again. To set the rule on another project's bucket, pass this file
+# to `gsutil lifecycle set`, which replaces every rule the bucket has:
+#
+#   {"rule": [{"action": {"type": "Delete"}, "condition": {"age": 30,
+#     "matchesPrefix": ["zaz-cache/cache-", "zaz-cache/target-"]}}]}
+#
+# Never widen the prefixes to all of zaz-cache/. The macOS SDK lives there, and
+# no build can recreate it.
+#
 # User:
 #
 #   - The CI and CI-macOS steps run as uid 1000. Root ignores file modes, so a
