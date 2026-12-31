@@ -1359,3 +1359,177 @@ async fn a_reconnect_to_an_older_daemon_resets_everything_read_by_number() {
     .await;
     assert_eq!(numbered_requests_on(&seen, 1), 1);
 }
+
+// === Search ===
+
+/// Type a search and press Enter, or press the keys of a jump.
+fn press(app: &mut App, keys: &str) {
+    use zaz_tui::{KeyCode, KeyEvent, KeyModifiers};
+
+    for key in keys.chars() {
+        let code = match key {
+            '\n' => KeyCode::Enter,
+            '\x1b' => KeyCode::Esc,
+            key => KeyCode::Char(key),
+        };
+        app.handle_event(zaz_tui::Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+}
+
+fn status(app: &App) -> &str {
+    app.active_transient_message()
+        .map_or("", |message| message.text.as_str())
+}
+
+/// The first row on the screen, once it has arrived.
+fn top_row(app: &App) -> Option<String> {
+    let view = app.logs.log_view("*", app.full_anchor(), 20);
+
+    Some(view.entries.first()?.as_ref()?.log.content.clone())
+}
+
+/// Catches a jump that stops at the lines the TUI holds. The daemon holds 13,000, and the TUI
+/// follows the newest 10,000.
+#[test]
+fn a_search_jumps_to_lines_that_are_not_loaded() {
+    let env = Env::new("memory");
+    let _daemon = env.launch("sh -c 'seq 1 13000 | sed s/^/line-/; sleep 600'");
+
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let wait = Duration::from_secs(30);
+        let mut app = app_connected_to(&env.socket).await;
+        app.log_visible_height = 20;
+        until(&mut app, wait, "line-13000", |app| {
+            newest_is(app, "line-13000")
+        })
+        .await;
+
+        // The matches are 500, 2500, and 12500, and only the last is loaded.
+        press(&mut app, "/^line-(5|25|125)00$\n");
+        for (keys, expected) in [
+            ("", "line-500"),
+            ("n", "line-2500"),
+            ("n", "line-12500"),
+            ("n", "line-500"),
+            ("N", "line-12500"),
+            ("N", "line-2500"),
+            ("N", "line-500"),
+        ] {
+            press(&mut app, keys);
+            until(&mut app, wait, expected, |app| {
+                top_row(app).as_deref() == Some(expected)
+            })
+            .await;
+        }
+
+        press(&mut app, "/no such line\n");
+        until(&mut app, wait, "the end of the search", |app| {
+            status(app) == "No match"
+        })
+        .await;
+        assert_eq!(top_row(&app).as_deref(), Some("line-500"));
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn against_an_older_daemon_a_search_jumps_to_lines_that_are_not_loaded() {
+    let temp = TempDir::new().unwrap();
+    let socket = temp.path().join("old.sock");
+    let rows: Rows = Arc::new(Mutex::new(old_rows(0..5000)));
+    let _daemon = old_daemon(&socket, &rows);
+    let wait = Duration::from_secs(20);
+    let mut app = app_connected_to(&socket).await;
+    app.log_visible_height = 20;
+    until(&mut app, wait, "row 4999", |app| newest_is(app, "row 4999")).await;
+
+    press(&mut app, "/^row (30|2750|4800)$\n");
+    for (keys, expected) in [
+        ("", "row 30"),
+        ("n", "row 2750"),
+        ("n", "row 4800"),
+        ("N", "row 2750"),
+        ("N", "row 30"),
+        ("N", "row 4800"),
+    ] {
+        press(&mut app, keys);
+        until(&mut app, wait, expected, |app| {
+            top_row(app).as_deref() == Some(expected)
+        })
+        .await;
+    }
+
+    press(&mut app, "/no such line\n");
+    until(&mut app, wait, "the end of the search", |app| {
+        status(app) == "No match"
+    })
+    .await;
+}
+
+/// A daemon that holds lines 1 to 10,000 of `web`, and sends the newest 100 to a follow read. It
+/// answers the page reads of a search with `page`.
+async fn app_searching(
+    socket: &Path,
+    mut page: impl FnMut(&PageKey) -> ApiResponse + Send + 'static,
+) -> App {
+    let follows = vec![follow_reply("a", numbered("web", 9_901..=10_000), 9_900)];
+    scripted(
+        socket,
+        "a",
+        DaemonState::default(),
+        follows,
+        move |key| match key.limit {
+            200 => page_of(&[], key),
+            _ => page(key),
+        },
+    );
+
+    let mut app = app_connected_to(socket).await;
+    app.log_visible_height = 20;
+    until(&mut app, Duration::from_secs(10), "the tail", |app| {
+        newest_is(app, "web line 10000")
+    })
+    .await;
+
+    app
+}
+
+/// Catches a jump that moves the view after its user stopped the search or scrolled away, and one
+/// that goes on after a failed read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_that_reads_pages_can_be_stopped_and_reports_a_failed_read() {
+    let wait = Duration::from_secs(10);
+    let temp = TempDir::new().unwrap();
+
+    // Each page is full and holds no match, so the search goes on for 10,000 lines.
+    let endless = |key: &PageKey| {
+        let first = key.after.unwrap_or(0) + 1;
+        let last = (first + key.limit as u64 - 1).min(9_900);
+        page_reply("a", numbered("web", first..=last), 0)
+    };
+    for (name, keys) in [("esc", "\x1b"), ("scroll", "g")] {
+        let socket = temp.path().join(format!("{name}.sock"));
+        let mut app = app_searching(&socket, endless).await;
+        app.focus = zaz_tui::Focus::Logs;
+
+        press(&mut app, "/line 9000$\n");
+        assert!(status(&app).starts_with("Searching"), "{}", status(&app));
+        press(&mut app, keys);
+        let stopped_at = app.full_anchor();
+
+        for _ in 0..20 {
+            app.poll_daemon();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(app.full_anchor(), stopped_at, "{name}");
+        assert_eq!(status(&app), "", "{name}");
+    }
+
+    let socket = temp.path().join("failing.sock");
+    let mut app = app_searching(&socket, |_| ApiResponse::error("disk full")).await;
+    press(&mut app, "/line 9000$\n");
+    until(&mut app, wait, "the error", |app| {
+        status(app).contains("disk full")
+    })
+    .await;
+    assert_eq!(app.full_anchor(), None, "the view still follows");
+}

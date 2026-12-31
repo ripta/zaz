@@ -46,7 +46,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     // Draw help overlay if showing
     if app.show_help {
-        crate::help::draw_help(frame);
+        crate::help::draw_help(frame, &mut app.help_scroll);
     }
 }
 

@@ -10,8 +10,10 @@ use std::borrow::Cow;
 use std::sync::LazyLock;
 
 /// Regex to match ANSI color/style codes (SGR sequences).
-/// Matches: ESC[<params>m where params are semicolon-separated numbers.
-static ANSI_SGR_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[([0-9;]*)m").unwrap());
+/// Matches: ESC[<params>m where params are semicolon-separated numbers. A number can hold its own
+/// arguments after colons.
+static ANSI_SGR_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\x1b\[([0-9:;]*)m").unwrap());
 
 /// Parse a string with ANSI codes into styled spans.
 ///
@@ -22,6 +24,9 @@ static ANSI_SGR_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[([0
 /// - Foreground colors: 30-37 (standard), 90-97 (bright)
 /// - Background colors: 40-47 (standard), 100-107 (bright)
 /// - Default foreground: 39, Default background: 49
+/// - 256-color and truecolor: 38 (foreground) and 48 (background), with `;` or `:` between numbers
+///
+/// An underline color, 58, is read and not drawn.
 ///
 /// # Example
 ///
@@ -84,13 +89,31 @@ fn apply_ansi_codes(style: Style, codes: &str) -> Style {
 
     let mut result = style;
 
-    for code_str in codes.split(';') {
-        let code: u8 = match code_str.parse() {
+    let mut params = codes.split(';');
+    while let Some(param) = params.next() {
+        if let Some((code, args)) = param.split_once(':') {
+            result = apply_colon_code(result, code, args);
+            continue;
+        }
+
+        let code: u8 = match param.parse() {
             Ok(c) => c,
             Err(_) => continue,
         };
 
         result = match code {
+            38 | 48 | 58 => {
+                let color = match params.next() {
+                    Some("5") => indexed_color(params.next()),
+                    Some("2") => rgb_color([params.next(), params.next(), params.next()]),
+
+                    // How many of the numbers left belong to an unknown mode cannot be known.
+                    _ => return result,
+                };
+
+                with_extended_color(result, code, color)
+            }
+
             // Reset
             0 => Style::default(),
 
@@ -157,6 +180,63 @@ fn apply_ansi_codes(style: Style, codes: &str) -> Style {
     }
 
     result
+}
+
+/// Apply one code that holds its arguments after colons, as in `38:5:34`.
+fn apply_colon_code(style: Style, code: &str, args: &str) -> Style {
+    let args: Vec<&str> = args.split(':').collect();
+
+    match (code, args.as_slice()) {
+        // The kinds of underline, such as a curly one, are all drawn as a plain one.
+        ("4", ["0"]) => style.remove_modifier(Modifier::UNDERLINED),
+        ("4", _) => style.add_modifier(Modifier::UNDERLINED),
+
+        ("38" | "48", args) => {
+            let color = match *args {
+                ["5", index, ..] => indexed_color(Some(index)),
+
+                // The standard puts a color space before the red, and some programs leave it out.
+                ["2", red, green, blue] | ["2", _, red, green, blue, ..] => {
+                    rgb_color([Some(red), Some(green), Some(blue)])
+                }
+                _ => None,
+            };
+
+            with_extended_color(style, if code == "38" { 38 } else { 48 }, color)
+        }
+
+        _ => style,
+    }
+}
+
+/// `style` with the color of a 38 or 48 code. An underline color, 58, has no place in a style.
+fn with_extended_color(style: Style, code: u8, color: Option<Color>) -> Style {
+    match (code, color) {
+        (38, Some(color)) => style.fg(color),
+        (48, Some(color)) => style.bg(color),
+        _ => style,
+    }
+}
+
+fn indexed_color(index: Option<&str>) -> Option<Color> {
+    color_number(index?).map(Color::Indexed)
+}
+
+fn rgb_color([red, green, blue]: [Option<&str>; 3]) -> Option<Color> {
+    Some(Color::Rgb(
+        color_number(red?)?,
+        color_number(green?)?,
+        color_number(blue?)?,
+    ))
+}
+
+/// A number left out counts as 0, as it does in a terminal.
+fn color_number(number: &str) -> Option<u8> {
+    if number.is_empty() {
+        return Some(0);
+    }
+
+    number.parse().ok()
 }
 
 #[cfg(test)]
@@ -253,6 +333,89 @@ mod tests {
     #[test]
     fn a_line_of_codes_alone_is_empty() {
         assert_eq!(parse_ansi("\x1b[31m\x1b[0m").to_string(), "");
+    }
+
+    fn style_of(codes: &str) -> Style {
+        parse_ansi(&format!("\x1b[{codes}mtext")).spans[0].style
+    }
+
+    /// Catches an argument of an extended color that is read as a code of its own. A `34` there
+    /// would turn the text blue, and a `2` would dim it.
+    #[test]
+    fn an_extended_color_takes_the_numbers_after_it() {
+        let plain = Style::default();
+        let green = Color::Rgb(10, 200, 10);
+
+        for (codes, expected) in [
+            ("38;5;34", plain.fg(Color::Indexed(34))),
+            ("48;5;34", plain.bg(Color::Indexed(34))),
+            ("38;2;10;200;10", plain.fg(green)),
+            ("48;2;10;200;10", plain.bg(green)),
+            (
+                "1;38;5;34;48;2;10;200;10;4",
+                plain
+                    .fg(Color::Indexed(34))
+                    .bg(green)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+            ),
+        ] {
+            assert_eq!(style_of(codes), expected, "{codes}");
+        }
+    }
+
+    /// Catches a code with colons that shows as text, such as `[38:5:34m`.
+    #[test]
+    fn a_code_with_colons_is_read_as_one_code() {
+        let plain = Style::default();
+        let green = Color::Rgb(10, 200, 10);
+
+        for (codes, expected) in [
+            ("38:5:34", plain.fg(Color::Indexed(34))),
+            ("48:2::10:200:10", plain.bg(green)),
+            ("38:2:10:200:10", plain.fg(green)),
+            (
+                "38:5:34;1",
+                plain.fg(Color::Indexed(34)).add_modifier(Modifier::BOLD),
+            ),
+            ("4:3", plain.add_modifier(Modifier::UNDERLINED)),
+            ("4;4:0", plain.remove_modifier(Modifier::UNDERLINED)),
+        ] {
+            let line = parse_ansi(&format!("\x1b[{codes}mtext"));
+
+            assert_eq!(line.to_string(), "text", "{codes}");
+            assert_eq!(line.spans[0].style, expected, "{codes}");
+        }
+    }
+
+    /// Catches the numbers of a color that cannot be drawn being read as other codes.
+    #[test]
+    fn a_color_that_cannot_be_drawn_changes_nothing() {
+        for codes in [
+            "38",
+            "38;5",
+            "38;2;10;4",
+            "38;5;300",
+            "38;2;1;300;4",
+            "38;9;34;1",
+            "58;5;34",
+            "58;2;10;200;10",
+            "38:5",
+            "38:2:1:4",
+            "38:9:34",
+            "58:5:34",
+        ] {
+            let line = parse_ansi(&format!("\x1b[31;{codes}mtext"));
+
+            assert_eq!(line.to_string(), "text", "{codes}");
+            assert_eq!(
+                line.spans[0].style,
+                Style::default().fg(Color::Red),
+                "{codes}"
+            );
+        }
+
+        let after = style_of("58;5;34;1");
+        assert_eq!(after, Style::default().add_modifier(Modifier::BOLD));
     }
 
     #[test]
