@@ -20,6 +20,14 @@ pub fn normalize(path: &Path) -> PathBuf {
     }
 }
 
+/// The key of a watched source: its path as written, made absolute.
+///
+/// No link in it is resolved. The source stays the same one when a link to its directory is pointed
+/// at another directory, and only [`normalize`] of the key then leads elsewhere.
+pub fn source_key(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// [`normalize`] with the parent resolutions of one batch of paths remembered in `parents`.
 ///
 /// A burst of events shares a handful of directories, so the canonicalize calls are made once per

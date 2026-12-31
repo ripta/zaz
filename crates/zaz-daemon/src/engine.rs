@@ -5119,6 +5119,8 @@ impl Engine {
 
         self.watcher
             .set_patterns(patterns.values().cloned().collect());
+        self.watcher
+            .set_debounce(self.config.settings.debounce.as_duration());
         self.group_patterns = patterns;
         self.groups = new_groups;
 

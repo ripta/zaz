@@ -6,6 +6,7 @@ mod backend;
 mod batch;
 mod error;
 mod glob;
+mod known;
 mod paths;
 mod rule;
 mod spelling;
@@ -19,7 +20,8 @@ mod watcher;
 pub use batch::EventBatch;
 pub use error::{WalkError, WatchError};
 pub use glob::{default_ignores, PatternSet};
-pub use paths::normalize;
+pub use known::WalkedFiles;
+pub use paths::{normalize, source_key};
 pub use spelling::{misspelling, Misspelling};
 pub use walk::WalkPlan;
 pub use watcher::{

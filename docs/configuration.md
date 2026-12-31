@@ -228,6 +228,11 @@ zaz does not watch through a symlink to a directory. When `web` links to
 the real directory in `patterns` and `ignore`. The config directory itself may
 be reached through a symlink.
 
+A deleted file counts as a change. So does each file in a directory that is
+moved out of the config directory, or renamed so that the patterns no longer
+match. zaz needs its first count of the watched files for that, so it misses
+a move in the first moments after a start.
+
 A group's `ignore` narrows only its own `patterns`. Another group whose
 `patterns` match the file still runs.
 
@@ -1236,7 +1241,8 @@ env_watch = [".envrc", "flake.nix", "flake.lock"]
 ```
 
 A watched file and its directory may be missing at load. zaz finds the file when it appears. It also finds a directory
-that was deleted, moved, or replaced, within about a second. The system can take longer to set up the watch of such a
+that was deleted, moved, or replaced, within about a second. That includes a link in the path, such as `current` in
+`current/app.env`, that is pointed at another directory. The system can take longer to set up the watch of such a
 directory. [`zaz status`](cli.md#zaz-status) says so then, and a save made meanwhile is noticed once the watch is set
 up.
 

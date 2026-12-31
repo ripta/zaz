@@ -149,6 +149,62 @@ fn the_count_follows_a_directory_moved_in_and_out() {
     project.wait_for_count(1);
 }
 
+/// Catches a directory that takes its files along with no group told, and a group that runs though
+/// it lost no file.
+#[test]
+fn a_directory_moved_away_runs_the_groups_of_its_files() {
+    let mut project = Project::new();
+    for name in [
+        "src/pkg/b.rs",
+        "src/pkg/deep/c.rs",
+        "src/pkg/notes.md",
+        "a.txt",
+    ] {
+        project.write(name, "x");
+    }
+    let log = |file: &str| {
+        format!(
+            "[[group.task]]\nname = \"log\"\ncommand = 'echo ${{zaz:files}} >> {file}'\n\
+             on_change_only = true\n"
+        )
+    };
+    project.start(&format!(
+        "[settings]\ndebounce = \"20ms\"\n{}{}{}{}",
+        group("rust", "\"src/**/*.rs\""),
+        log("rust.log"),
+        group("text", "\"**/*.txt\""),
+        log("text.log"),
+    ));
+    project.wait_for_count(3);
+    let wait_for_log = |file: &str| {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let text = fs::read_to_string(project.dir.join(file)).unwrap_or_default();
+            if text.ends_with('\n') {
+                return text;
+            }
+            assert!(Instant::now() < deadline, "{file} was never written");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    fs::rename(project.dir.join("src/pkg"), project.outside().join("pkg")).unwrap();
+    let mut files: Vec<String> = wait_for_log("rust.log")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 2, "{files:?}");
+    assert!(files[0].ends_with("src/pkg/b.rs"), "{files:?}");
+    assert!(files[1].ends_with("src/pkg/deep/c.rs"), "{files:?}");
+
+    // The first run of this group names the save, so the move did not run it.
+    project.write("a.txt", "y");
+    let text = wait_for_log("text.log");
+    assert_eq!(text.split_whitespace().count(), 1, "{text}");
+    assert!(text.trim_end().ends_with("a.txt"), "{text}");
+}
+
 /// A group with no patterns still watches its sources.
 #[test]
 fn the_count_follows_a_source_outside_the_config_directory() {

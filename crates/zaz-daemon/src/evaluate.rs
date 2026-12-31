@@ -56,7 +56,7 @@ pub(crate) enum Scope {
 
     /// Read the sources only, and run the commands the changed paths make stale.
     ///
-    /// The paths are the sources the watcher reported, in its normal form.
+    /// The paths are the keys of the sources the watcher reported.
     Partial(BTreeSet<PathBuf>),
 }
 
@@ -813,7 +813,7 @@ impl<'a> CommandRun<'a> {
         self.watch.get(&level).is_some_and(|paths| {
             paths
                 .iter()
-                .any(|path| changed.contains(&zaz_watch::normalize(path)))
+                .any(|path| changed.contains(&zaz_watch::source_key(path)))
         })
     }
 
@@ -1434,7 +1434,7 @@ mod tests {
     }
 
     fn changed(dir: &Path, name: &str) -> Scope {
-        Scope::Partial(BTreeSet::from([zaz_watch::normalize(&dir.join(name))]))
+        Scope::Partial(BTreeSet::from([zaz_watch::source_key(&dir.join(name))]))
     }
 
     fn refresh(
