@@ -1,4 +1,4 @@
-.PHONY: all bench build build-macos check ci clean clean-over dist-linux dist-macos docs-check docs-cli fmt fmt-check lint lint-md lint-rust test test-linux test-select update-golden
+.PHONY: all bench build build-macos check check-release ci clean clean-over dist-linux dist-macos docs-check docs-cli fmt fmt-check lint lint-md lint-rust test test-linux test-select update-golden
 
 # Default target
 all: check
@@ -41,6 +41,13 @@ dist-macos:
 
 release:
 	cargo build --release
+
+# The release tag to check, and the commit it will go on.
+TAG ?=
+COMMIT ?= HEAD
+
+check-release: ## Check a commit's version before tagging it, e.g. make check-release TAG=v2026.12.3 COMMIT=upstream/main
+	bin/check-release.sh "$(TAG)" "$(COMMIT)"
 
 install:
 	cargo install --locked --path .
