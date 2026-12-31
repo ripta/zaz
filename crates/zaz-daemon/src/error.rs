@@ -317,6 +317,9 @@ impl DaemonError {
 
     /// Recovery suggestion for variants where a concrete next step exists.
     /// Returns `None` for terminal errors with no actionable recovery.
+    ///
+    /// It also returns `None` for [`Self::AlreadyRunning`]. The commands that help there need the
+    /// flags zaz was given, which only the caller knows.
     pub fn hint(&self) -> Option<String> {
         match self {
             Self::EnvFile(errors) => errors.first().and_then(|e| e.hint()).map(str::to_string),
@@ -324,10 +327,6 @@ impl DaemonError {
             Self::Config(zaz_config::ConfigError::Validation(errors)) => {
                 errors.iter().next().and_then(|e| e.hint.clone())
             }
-            Self::AlreadyRunning { .. } => Some(
-                "attach with `zaz` or `zaz status`, or run `zaz stop` before starting another"
-                    .to_string(),
-            ),
             Self::SocketResolution { .. } => Some(
                 "run this command from a zaz project directory or pass --socket <PATH>".to_string(),
             ),

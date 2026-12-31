@@ -4,6 +4,7 @@
 //! on the clock or on `TZ`. Every age is `now` minus the time, clamped at zero, so a clock that was
 //! stepped backwards or reads before the Unix epoch renders without panicking.
 
+use crate::given_flags::GivenFlags;
 use chrono::{DateTime, Datelike, TimeZone};
 use std::fmt::Write as _;
 use zaz_daemon::{
@@ -21,12 +22,14 @@ pub(crate) fn client_version_line(version: &str) -> String {
 }
 
 /// Render `state` for a terminal. With `timestamps`, each time also shows as local time with its
-/// numeric offset in `zone`, converted at the instant's own offset.
+/// numeric offset in `zone`, converted at the instant's own offset. The commands it suggests repeat
+/// the `given` flags.
 pub(crate) fn render_status<Tz: TimeZone>(
     state: &DaemonState,
     now: EpochMillis,
     zone: &Tz,
     timestamps: bool,
+    given: &GivenFlags,
 ) -> String {
     let view = View {
         now,
@@ -46,7 +49,7 @@ pub(crate) fn render_status<Tz: TimeZone>(
         let _ = writeln!(out, "Daemon started: {}", view.when(started));
     }
 
-    push_errors(&mut out, state);
+    push_errors(&mut out, state, given);
     push_watches(&mut out, state, now);
 
     if !state.members.is_empty() {
@@ -68,7 +71,7 @@ pub(crate) fn render_status<Tz: TimeZone>(
     out
 }
 
-fn push_errors(out: &mut String, state: &DaemonState) {
+fn push_errors(out: &mut String, state: &DaemonState, given: &GivenFlags) {
     if let Some(error) = &state.load_error {
         let _ = writeln!(
             out,
@@ -81,7 +84,7 @@ fn push_errors(out: &mut String, state: &DaemonState) {
         if let Some(hint) = &error.hint {
             let _ = writeln!(out, "  hint: {hint}");
         }
-        out.push_str("  fix the config and run `zaz reload`, or run `zaz stop`\n");
+        let _ = writeln!(out, "  {}", given.load_error_advice());
     }
 
     if let Some(error) = &state.env_refresh_error {
@@ -97,7 +100,7 @@ fn push_errors(out: &mut String, state: &DaemonState) {
         if let Some(hint) = &error.hint {
             let _ = writeln!(out, "  hint: {hint}");
         }
-        out.push_str("  fix the source, or run `zaz reload` to evaluate everything again\n");
+        let _ = writeln!(out, "  {}", given.refresh_error_advice());
     }
 
     for member in &state.member_refresh_errors {
@@ -454,7 +457,7 @@ mod tests {
     }
 
     fn render_plain(state: &DaemonState, now: EpochMillis) -> String {
-        render_status(state, now, &west8(), false)
+        render_status(state, now, &west8(), false, &GivenFlags::default())
     }
 
     fn line_with<'a>(text: &'a str, needle: &str) -> &'a str {
@@ -831,7 +834,7 @@ mod tests {
         assert!(plain.contains("Last change: 0s ago"));
         assert!(plain.contains("Daemon started: 0s ago"));
 
-        let stamped = render_status(&state, now, &west8(), true);
+        let stamped = render_status(&state, now, &west8(), true, &GivenFlags::default());
         assert!(stamped.contains("finished 2026-12-12 11:00:00 -08:00; 0s ago"));
         assert!(stamped.contains("Last change: 0s ago"));
     }
@@ -852,7 +855,7 @@ mod tests {
         let plain = render_plain(&state, zero);
         assert!(plain.contains("test - Success (5ms), finished 0s ago"));
 
-        let stamped = render_status(&state, zero, &west8(), true);
+        let stamped = render_status(&state, zero, &west8(), true, &GivenFlags::default());
         assert!(stamped.contains("Daemon started: 1969-12-31 16:00:00 -08:00; 0s ago"));
     }
 
@@ -863,7 +866,7 @@ mod tests {
         state.last_change = Some(EpochMillis::from_millis(MAX_FORMATTABLE_MILLIS + 1));
         state.daemon_started_at = Some(EpochMillis::from_millis(u64::MAX));
 
-        let out = render_status(&state, now, &west8(), true);
+        let out = render_status(&state, now, &west8(), true, &GivenFlags::default());
 
         let age = human_age(u64::MAX - (MAX_FORMATTABLE_MILLIS + 1));
         assert!(out.contains(&format!("Last change: {age} ago\n")), "{out}");
@@ -877,14 +880,14 @@ mod tests {
         state.last_change = Some(EpochMillis::from_millis(MAX_FORMATTABLE_MILLIS));
         let now = EpochMillis::from_millis(MAX_FORMATTABLE_MILLIS);
 
-        let west = render_status(&state, now, &west8(), true);
+        let west = render_status(&state, now, &west8(), true, &GivenFlags::default());
         assert!(
             west.contains("Last change: 9999-12-31 15:59:59 -08:00; 0s ago"),
             "{west}"
         );
 
         let east = FixedOffset::east_opt(9 * 3600).unwrap();
-        let out = render_status(&state, now, &east, true);
+        let out = render_status(&state, now, &east, true, &GivenFlags::default());
         assert!(out.contains("Last change: 0s ago\n"), "{out}");
     }
 
@@ -894,7 +897,7 @@ mod tests {
         state.last_change = Some(EpochMillis::from_millis(MAX_FORMATTABLE_MILLIS));
         let now = EpochMillis::from_millis(MAX_FORMATTABLE_MILLIS);
 
-        let out = render_status(&state, now, &chrono::Local, true);
+        let out = render_status(&state, now, &chrono::Local, true, &GivenFlags::default());
 
         let line = line_with(&out, "Last change: ");
         assert!(line.ends_with("0s ago"), "{out}");
@@ -910,7 +913,7 @@ mod tests {
         let mut state = state_with(vec![group("app", GroupStatus::Ready, vec![before], vec![])]);
         state.daemon_started_at = Some(at(2026, 11, 2, 9, 0, 0));
 
-        let out = render_status(&state, now, &FakeDst, true);
+        let out = render_status(&state, now, &FakeDst, true, &GivenFlags::default());
 
         assert!(
             out.contains("Daemon started: 2026-11-02 01:00:00 -08:00; 9h ago"),
@@ -937,7 +940,7 @@ mod tests {
             vec![service],
         )]);
 
-        let out = render_status(&state, now, &west8(), true);
+        let out = render_status(&state, now, &west8(), true, &GivenFlags::default());
 
         assert_eq!(
             line_with(&out, "[service] server"),
@@ -1245,44 +1248,71 @@ mod tests {
         let older = older_daemon_state();
         let load_error = load_error_state(now);
 
-        assert_golden("single_daemon", &render_status(&single, now, &zone, false));
+        assert_golden(
+            "single_daemon",
+            &render_status(&single, now, &zone, false, &GivenFlags::default()),
+        );
         assert_golden(
             "single_daemon_timestamps",
-            &render_status(&single, now, &zone, true),
+            &render_status(&single, now, &zone, true, &GivenFlags::default()),
         );
-        assert_golden("workspace", &render_status(&workspace, now, &zone, false));
+        assert_golden(
+            "workspace",
+            &render_status(&workspace, now, &zone, false, &GivenFlags::default()),
+        );
         assert_golden(
             "workspace_timestamps",
-            &render_status(&workspace, now, &zone, true),
+            &render_status(&workspace, now, &zone, true, &GivenFlags::default()),
         );
         assert_golden(
             "dst_timestamps",
-            &render_status(&dst, dst_now, &FakeDst, true),
+            &render_status(&dst, dst_now, &FakeDst, true, &GivenFlags::default()),
         );
         assert_golden(
             "clock_stepped_back",
-            &render_status(&stepped, stepped_now, &zone, false),
+            &render_status(&stepped, stepped_now, &zone, false, &GivenFlags::default()),
         );
         assert_golden(
             "clock_stepped_back_timestamps",
-            &render_status(&stepped, stepped_now, &zone, true),
+            &render_status(&stepped, stepped_now, &zone, true, &GivenFlags::default()),
         );
         assert_golden(
             "pre_epoch_clock",
-            &render_status(&pre_epoch, before_epoch_now, &zone, false),
+            &render_status(
+                &pre_epoch,
+                before_epoch_now,
+                &zone,
+                false,
+                &GivenFlags::default(),
+            ),
         );
         assert_golden(
             "pre_epoch_clock_timestamps",
-            &render_status(&pre_epoch, before_epoch_now, &zone, true),
+            &render_status(
+                &pre_epoch,
+                before_epoch_now,
+                &zone,
+                true,
+                &GivenFlags::default(),
+            ),
         );
-        assert_golden("older_daemon", &render_status(&older, now, &zone, false));
-        assert_golden("load_error", &render_status(&load_error, now, &zone, false));
+        assert_golden(
+            "older_daemon",
+            &render_status(&older, now, &zone, false, &GivenFlags::default()),
+        );
+        assert_golden(
+            "load_error",
+            &render_status(&load_error, now, &zone, false, &GivenFlags::default()),
+        );
 
         let owed = owed_state(now);
-        assert_golden("restart_owed", &render_status(&owed, now, &zone, false));
+        assert_golden(
+            "restart_owed",
+            &render_status(&owed, now, &zone, false, &GivenFlags::default()),
+        );
         assert_golden(
             "restart_owed_timestamps",
-            &render_status(&owed, now, &zone, true),
+            &render_status(&owed, now, &zone, true, &GivenFlags::default()),
         );
     }
 

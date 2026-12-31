@@ -28,7 +28,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     // The default state reads as starting, so only a daemon that has actually reported gets one.
     if app.is_connected() {
-        if let Some(banner) = daemon_banner(&app.state) {
+        if let Some(banner) = daemon_banner(&app.state, &app.reload_command) {
             draw_daemon_banner(frame, &banner);
         }
     }
@@ -60,14 +60,15 @@ pub struct DaemonBanner {
 /// The banner for a daemon that is still starting, whose first load failed, that watches no file,
 /// whose last environment refresh failed, or that waits for the system to set up a file watch.
 ///
-/// A daemon that is running cleanly, or one that is shutting down, needs none.
-pub fn daemon_banner(state: &DaemonState) -> Option<DaemonBanner> {
+/// A daemon that is running cleanly, or one that is shutting down, needs none. `reload_command` is
+/// [`App::reload_command`].
+pub fn daemon_banner(state: &DaemonState, reload_command: &str) -> Option<DaemonBanner> {
     if let Some(error) = &state.load_error {
         let first_line = error.message.lines().next().unwrap_or_default();
 
         return Some(DaemonBanner {
             text: format!(
-                "Config failed to load [{}]: {} Fix it and run `zaz reload`.",
+                "Config failed to load [{}]: {} Fix it and run {reload_command}.",
                 error.code, first_line
             ),
             is_error: true,
@@ -266,7 +267,8 @@ mod tests {
 
     #[test]
     fn a_starting_daemon_gets_a_progress_banner() {
-        let banner = daemon_banner(&DaemonState::default()).expect("starting shows a banner");
+        let banner = daemon_banner(&DaemonState::default(), "`zaz reload`")
+            .expect("starting shows a banner");
 
         assert!(!banner.is_error);
         assert!(banner.text.contains("loading"));
@@ -282,11 +284,14 @@ mod tests {
             ..Default::default()
         };
 
-        let banner = daemon_banner(&state).expect("a load error shows a banner");
+        let banner = daemon_banner(&state, "`zaz reload --config b.toml`")
+            .expect("a load error shows a banner");
 
         assert!(banner.is_error);
         assert!(banner.text.contains("env_file_missing"));
-        assert!(banner.text.contains("zaz reload"));
+        assert!(banner
+            .text
+            .ends_with("Fix it and run `zaz reload --config b.toml`."));
         assert!(!banner.text.contains("second line"));
     }
 
@@ -301,7 +306,8 @@ mod tests {
             ..Default::default()
         };
 
-        let banner = daemon_banner(&state).expect("a failed refresh shows a banner");
+        let banner =
+            daemon_banner(&state, "`zaz reload`").expect("a failed refresh shows a banner");
 
         assert!(banner.is_error);
         assert!(banner.text.contains("env_command_failed"));
@@ -327,7 +333,8 @@ mod tests {
             ..Default::default()
         };
 
-        let banner = daemon_banner(&state).expect("a failed refresh shows a banner");
+        let banner =
+            daemon_banner(&state, "`zaz reload`").expect("a failed refresh shows a banner");
 
         assert!(banner.text.contains("api [env_command_failed]"));
         assert!(banner.text.contains("web [env_file_missing]"));
@@ -344,7 +351,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let banner = daemon_banner(&state).expect("a pending watch shows a banner");
+        let banner = daemon_banner(&state, "`zaz reload`").expect("a pending watch shows a banner");
         assert!(!banner.is_error);
         assert!(banner.text.contains("/run/a"), "{}", banner.text);
 
@@ -353,7 +360,7 @@ mod tests {
             watch_error: Some(Box::new(LoadError::new("watch_stopped", "it stopped"))),
             ..Default::default()
         }];
-        let banner = daemon_banner(&state).expect("a lost watch shows a banner");
+        let banner = daemon_banner(&state, "`zaz reload`").expect("a lost watch shows a banner");
         assert!(banner.is_error);
         assert!(banner.text.contains("api: it stopped"), "{}", banner.text);
     }
@@ -365,6 +372,6 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(daemon_banner(&state), None);
+        assert_eq!(daemon_banner(&state, "`zaz reload`"), None);
     }
 }

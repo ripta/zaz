@@ -123,6 +123,18 @@ no daemon running for /Users/ripta/projects/foo/zaz.toml
        hint: start one with `zaz start`
 ```
 
+A daemon that is starting or stopping is not an absent one. It holds the lock
+beside its socket, and nothing can connect to it. Every verb that connects then
+exits `1` and names its process ID:
+
+```text
+Error: the daemon (pid 86724) is running, but takes no connections
+ hint: it is starting, or still stopping its services; run this again in a moment
+```
+
+`stop` and `restart` wait for such a daemon instead. The rest of this section is
+about a daemon that does not run.
+
 The first line names the config, because that is the artifact the operator
 wrote and can open. The socket is a derived address, so it moves to a labeled
 line where it reads as evidence rather than as a mystery. Which lines appear
@@ -157,6 +169,11 @@ projects".
 Each value is quoted for the shell where it needs it. A value that starts with
 `-` is written as `--config=<PATH>`. A path that is not UTF-8 cannot be printed
 as a command, so the hint names the flags in words.
+
+The advice about a daemon that runs repeats the given flags the same way. It
+covers a load error, a failed environment refresh, and a daemon that already
+runs. So a suggested `zaz stop --config <PATH>` never stops the daemon of the
+project in the current directory instead.
 
 Where the block lands follows the exit-policy categories:
 
@@ -780,7 +797,7 @@ second one starts. What `start` does depends on that daemon:
 - While it is still loading its config, `start` waits for it, however long the
   load takes.
 - With a load error, `start` prints the error and exits `1`. Fix the config and
-  run `zaz reload`, or run `zaz stop`.
+  run `zaz reload`, or run `zaz stop`, with the flags that `start` was given.
 - When it stops answering for 10 s while loading, `start` exits `1`.
 
 A daemon can also run without answering at all, because it is stuck or is still
@@ -810,7 +827,7 @@ still exit `1`.
 The daemon stops every service and task it started. A workspace supervisor does
 the same for the member daemons it spawned. A member daemon that was already
 running when the supervisor adopted it keeps running, with its services and
-tasks.
+tasks. So does one that you started yourself after a member's daemon crashed.
 
 A supervisor sends SIGTERM to a member that it cannot reach on its socket, or
 that does not answer. The member then stops its services as usual. When it is
@@ -839,7 +856,8 @@ end a daemon that does not recover, run `kill -9` on the process ID. Then check
 for services it left behind.
 
 A daemon that answered, and is still stopping its services when the wait ends,
-also makes `stop` exit `1`. It goes on stopping.
+also makes `stop` exit `1`. It goes on stopping. Another `stop` then waits for
+the same daemon to exit, within its own limit. So does `restart`.
 
 When no daemon was running, `stop` prints the no-daemon block on stdout with
 the `hint:` line omitted; see
@@ -864,7 +882,7 @@ short summary of running groups when it is.
 | Exit | Meaning |
 |------|---------|
 | `0` | daemon running |
-| `1` | operational error (e.g. socket unreadable) |
+| `1` | operational error (e.g. socket unreadable), or the daemon is starting or stopping and takes no connections |
 | `3` | daemon not running |
 
 The `3` exit is the LSB / `systemctl` "not running" convention; scripts can

@@ -14,7 +14,10 @@ use zaz_daemon::{DaemonLock, LockHolder};
 
 mod support;
 
-use support::{reap_daemons, run_bounded, signal, stderr_string, stdout_string, zaz_command};
+use support::{
+    reap_daemons, run_bounded, signal, stderr_string, stdout_string, wait_for_socket_gone,
+    zaz_command,
+};
 
 const IDLE: &str = "[[group]]\nname = \"g\"\npatterns = [\"**/*.nonexistent\"]\n\n\
                     [[group.task]]\nname = \"noop\"\ncommand = \"true\"\n";
@@ -32,13 +35,27 @@ struct Running {
 
 impl Running {
     fn start(config: &str) -> Self {
+        Self::start_as(config, false)
+    }
+
+    /// Start a daemon for `config`, or a workspace of it and an idle project.
+    fn start_as(config: &str, is_workspace: bool) -> Self {
         let mut project = Self {
             temp: TempDir::new().unwrap(),
             pid: 0,
         };
         std::fs::write(project.path("zaz.toml"), config).unwrap();
 
-        let output = project.run(&["start"]);
+        let other = project.path("other/zaz.toml");
+        let mut start = Vec::new();
+        if is_workspace {
+            std::fs::create_dir(project.path("other")).unwrap();
+            std::fs::write(&other, IDLE).unwrap();
+            start.extend(["--config", other.to_str().unwrap()]);
+        }
+        start.push("start");
+
+        let output = project.run(&start);
         assert!(output.status.success(), "{}", stderr_string(&output));
         project.pid = LockHolder::read(&project.socket()).expect("a holder").pid;
         project
@@ -64,6 +81,15 @@ impl Running {
             .arg(self.path("zaz.log"))
             .args(args);
         run_bounded(&mut command)
+    }
+
+    /// Wait until a service has made the file `name`.
+    fn wait_for(&self, name: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.path(name).exists() {
+            assert!(Instant::now() < deadline, "the service never started");
+            thread::sleep(Duration::from_millis(25));
+        }
     }
 
     fn holder(&self) -> Option<u32> {
@@ -165,11 +191,7 @@ fn a_stop_succeeds_when_the_daemon_recovers_after_the_signal() {
 #[test]
 fn a_chosen_wait_ends_before_a_slow_service_has_stopped() {
     let project = Running::start(SLOW_STOP);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !project.path("up").exists() {
-        assert!(Instant::now() < deadline, "the service never started");
-        thread::sleep(Duration::from_millis(25));
-    }
+    project.wait_for("up");
 
     let output = project.run(&["stop", "--wait-timeout", "1s"]);
     let stderr = stderr_string(&output);
@@ -212,4 +234,55 @@ fn start_names_a_daemon_that_does_not_answer() {
     assert!(!stderr.contains("another daemon"), "{stderr}");
     assert_eq!(launched(), before, "{stderr}");
     assert_eq!(project.holder(), Some(project.pid), "{stderr}");
+}
+
+/// A service that ends only once `go` exists, or after its stop timeout.
+const HELD_STOP: &str = "[[group]]\nname = \"g\"\npatterns = [\"**/*.nonexistent\"]\n\n\
+                         [[group.service]]\nname = \"held\"\nstop_timeout = \"8s\"\nno_pty = true\n\
+                         command = \"trap '' TERM; touch up; \
+                         while [ ! -e go ]; do sleep 0.05; done\"\n";
+
+/// A daemon gives up its socket before it stops its services, and so does a workspace before its
+/// members have stopped. Catches a client that then says that no daemon runs, and a `stop` that
+/// reports success while the services are still there.
+#[test]
+fn a_daemon_that_is_still_stopping_is_not_reported_as_absent() {
+    for is_workspace in [false, true] {
+        let project = Running::start_as(HELD_STOP, is_workspace);
+        project.wait_for("up");
+
+        let stop = project.run(&["stop", "--wait-timeout", "300ms"]);
+        assert_eq!(stop.status.code(), Some(1), "{}", stdout_string(&stop));
+        assert!(wait_for_socket_gone(
+            &project.socket(),
+            Duration::from_secs(5)
+        ));
+        let pid = format!("pid {}", project.pid);
+
+        let commands: [&[&str]; 5] = [
+            &["status"],
+            &["show-env"],
+            &["reload"],
+            &["restart-group", "g"],
+            &["stop", "--wait-timeout", "300ms"],
+        ];
+        for command in commands {
+            let output = project.run(command);
+            let said = format!("{}{}", stdout_string(&output), stderr_string(&output));
+
+            assert_eq!(output.status.code(), Some(1), "{command:?}: {said}");
+            assert!(said.contains(&pid), "{command:?}: {said}");
+            assert!(!said.contains("no daemon running"), "{command:?}: {said}");
+        }
+
+        // A stop that finds the daemon already stopping waits for it to exit.
+        let stop = thread::scope(|scope| {
+            let stop = scope.spawn(|| project.run(&["stop"]));
+            thread::sleep(Duration::from_millis(500));
+            std::fs::write(project.path("go"), "").unwrap();
+            stop.join().unwrap()
+        });
+        assert_eq!(stop.status.code(), Some(0), "{}", stderr_string(&stop));
+        assert_eq!(project.holder(), None);
+    }
 }

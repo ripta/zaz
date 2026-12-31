@@ -822,6 +822,36 @@ fn workspace_shutdown_stops_spawned_leaves_adopted() {
     cleanup(&ws, &[&ws.ws_socket, &a_sock, &b_sock]);
 }
 
+/// Catches a supervisor that takes whatever answers on a crashed member's socket for the daemon it
+/// spawned, and so stops one that the user started since.
+#[test]
+fn workspace_shutdown_leaves_a_daemon_started_by_hand_after_a_crash() {
+    let ws = Workspace::new();
+    let (_, a_sock, b_sock) = start_two_members(&ws);
+    let spawned = LockHolder::read(&a_sock).expect("member a runs").pid;
+
+    signal(&spawned.to_string(), "KILL");
+    let restarted = ws.start_single(&ws.root.join("a/zaz.toml"));
+    assert!(restarted.status.success(), "{}", stderr_of(&restarted));
+    let by_hand = LockHolder::read(&a_sock);
+    assert_ne!(by_hand, Some(LockHolder { pid: spawned }));
+
+    let stop = ws.stop(&ws.ws_socket);
+    assert!(stop.status.success(), "{}", stderr_of(&stop));
+
+    assert!(
+        ws.wait_socket_gone(&b_sock, Duration::from_secs(10)),
+        "spawned member b was not stopped"
+    );
+    assert!(
+        ws.status_running(&a_sock),
+        "the daemon started by hand was stopped"
+    );
+    assert_eq!(LockHolder::read(&a_sock), by_hand);
+
+    cleanup(&ws, &[&ws.ws_socket, &a_sock, &b_sock]);
+}
+
 #[test]
 fn workspace_socket_resolves_via_zaz_root_walk() {
     let ws = Workspace::new();
