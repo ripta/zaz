@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use zaz::cli::target_flags;
+use zaz_mcp::DaemonKind;
 
 /// The `--socket` and `--config` the user gave, which a suggested command has to repeat to reach the
 /// same daemon. It never holds a path that zaz resolved.
@@ -31,6 +32,39 @@ impl GivenFlags {
                 format!("`{line}` with the `--socket` or `--config` that this command was given")
             }
         }
+    }
+
+    /// The command that replaces a daemon with one of this version, to put in a sentence. `daemon` is
+    /// what the daemon says it is, when it can.
+    ///
+    /// `zaz restart` looks for its config from the current directory unless it is given one, whatever
+    /// the socket. So a socket alone would replace the daemon with one that serves another config.
+    pub(crate) fn restart_command(&self, daemon: Option<&DaemonKind>) -> String {
+        let command = self.command("restart");
+        if !self.configs.is_empty() {
+            return command;
+        }
+
+        match daemon {
+            Some(DaemonKind::Supervisor) => {
+                format!("{command} with a `--config` for each of its projects")
+            }
+            _ if self.socket.is_none() => command,
+            Some(DaemonKind::Single { config_path }) => Self {
+                socket: self.socket.clone(),
+                configs: vec![PathBuf::from(config_path)],
+            }
+            .command("restart"),
+            None => format!("{command} with the `--config` of its project"),
+        }
+    }
+
+    /// What to do about a daemon older than this zaz.
+    pub(crate) fn old_daemon_advice(&self, daemon: Option<&DaemonKind>) -> String {
+        format!(
+            "to replace it with this version of zaz, run {}",
+            self.restart_command(daemon)
+        )
     }
 
     /// What to do about a daemon whose first load failed.
@@ -122,6 +156,27 @@ mod tests {
             advice,
             "attach with `zaz --socket ws.sock` or `zaz status --socket ws.sock`, or run \
              `zaz stop --socket ws.sock` before starting another"
+        );
+    }
+
+    /// Catches a config that is added where the plain command finds the same daemon, and a workspace
+    /// whose root `zaz restart` refuses.
+    #[test]
+    fn a_restart_names_a_config_only_where_it_has_to() {
+        let single = DaemonKind::Single {
+            config_path: "/b/zaz.toml".to_string(),
+        };
+        let bare = GivenFlags::default();
+
+        assert_eq!(bare.restart_command(Some(&single)), "`zaz restart`");
+        assert_eq!(bare.restart_command(None), "`zaz restart`");
+        assert_eq!(
+            bare.restart_command(Some(&DaemonKind::Supervisor)),
+            "`zaz restart` with a `--config` for each of its projects"
+        );
+        assert_eq!(
+            given(None, &["b.toml"]).restart_command(Some(&single)),
+            "`zaz restart --config b.toml`"
         );
     }
 

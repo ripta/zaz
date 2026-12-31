@@ -515,7 +515,8 @@ async fn run() {
 
 /// Walk an `anyhow::Error` chain and return the first structured recovery hint
 /// it carries, if any. Recognized error types: [`DaemonError`], [`McpError`],
-/// [`NoDaemon`], [`StuckDaemon`], [`RestartNeedsConfigs`], [`FirstLoadFailed`], and [`ConfigError`].
+/// [`NoDaemon`], [`StuckDaemon`], [`RestartNeedsConfigs`], [`FirstLoadFailed`], [`OldDaemon`], and
+/// [`ConfigError`].
 ///
 /// A command in a hint repeats the `given` flags, so it reaches the daemon the error is about.
 fn error_hint(err: &anyhow::Error, given: &GivenFlags) -> Option<String> {
@@ -533,6 +534,12 @@ fn error_hint(err: &anyhow::Error, given: &GivenFlags) -> Option<String> {
             if let Some(h) = de.hint() {
                 return Some(h.to_string());
             }
+        }
+        if let Some(old) = cause.downcast_ref::<OldDaemon>() {
+            return Some(old.advice.clone());
+        }
+        if let Some(McpError::DaemonTooOld { .. }) = cause.downcast_ref::<McpError>() {
+            return Some(given.old_daemon_advice(None));
         }
         if let Some(me) = cause.downcast_ref::<McpError>() {
             if let Some(h) = me.hint() {
@@ -2044,13 +2051,57 @@ async fn show_env(
         ApiResponse::Error { message }
             if zaz_daemon::is_unknown_request_error(&message, "get_env") =>
         {
-            Err(McpError::DaemonTooOld {
-                feature: "the loaded environment report",
+            // The advice needs the config only when none was given.
+            let daemon = if given.configs.is_empty() {
+                probe_kind(&mut client).await.ok()
+            } else {
+                None
+            };
+
+            Err(OldDaemon {
+                cause: McpError::DaemonTooOld {
+                    feature: "the loaded environment report",
+                },
+                advice: given.old_daemon_advice(daemon.as_ref()),
             }
             .into())
         }
         other => handle_daemon_response(other, VERB, ""),
     }
+}
+
+/// A daemon that predates a request, with how to replace it.
+#[derive(Debug)]
+struct OldDaemon {
+    cause: McpError,
+    advice: String,
+}
+
+impl fmt::Display for OldDaemon {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.cause.fmt(f)
+    }
+}
+
+impl std::error::Error for OldDaemon {}
+
+/// The command that would replace the daemon at `socket_path`, for a TUI that finds it too old.
+///
+/// The daemon is asked for its config only when a socket was given alone.
+async fn restart_command_for(socket_path: &Path, given: &GivenFlags) -> String {
+    let is_asked = given.socket.is_some() && given.configs.is_empty();
+    let ask = async {
+        let mut client = Client::connect(socket_path).await.ok()?;
+        probe_kind(&mut client).await.ok()
+    };
+    let daemon = if is_asked {
+        let answer = tokio::time::timeout(Duration::from_secs(1), ask).await;
+        answer.ok().flatten()
+    } else {
+        None
+    };
+
+    given.restart_command(daemon.as_ref())
 }
 
 /// A `group` of `None` stands for `--all`. clap requires exactly one of the two, and takes no
@@ -3052,7 +3103,7 @@ async fn run_tui(
     }
 
     // Create TUI app
-    use zaz_tui::{App, QuitAction, TuiStyle};
+    use zaz_tui::{App, QuitAction, SuggestedCommands, TuiStyle};
     let style = TuiStyle::from(options.style);
     let user_config = options.app_config();
 
@@ -3061,7 +3112,12 @@ async fn run_tui(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "zaz.toml".to_string());
 
-    let mut app = App::new(style, user_config, config_name, given.command("reload"));
+    let commands = SuggestedCommands {
+        reload: given.command("reload"),
+        restart: restart_command_for(socket_path, given).await,
+    };
+
+    let mut app = App::new(style, user_config, config_name, commands);
     app.stop_on_exit = options.stop_on_exit;
 
     // Connect to daemon
@@ -3097,6 +3153,42 @@ mod tests {
 
     fn parse_cli(args: &[&str]) -> Cli {
         Cli::parse_from(args)
+    }
+
+    /// Catches a notice in the TUI that names the socket and not the config.
+    #[tokio::test]
+    async fn the_restart_command_of_a_tui_names_the_config_that_the_daemon_serves() {
+        let temp = TempDir::new().unwrap();
+        let socket = temp.path().join("old.sock");
+        let given = GivenFlags {
+            socket: Some(PathBuf::from("old.sock")),
+            configs: Vec::new(),
+        };
+
+        assert_eq!(
+            restart_command_for(&socket, &given).await,
+            "`zaz restart --socket old.sock` with the `--config` of its project"
+        );
+
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut request)
+                .unwrap();
+            let identity = ApiResponse::Identity {
+                config_path: "/b/zaz.toml".to_string(),
+            };
+            writeln!(stream, "{}", serde_json::to_string(&identity).unwrap()).unwrap();
+        });
+
+        assert_eq!(
+            restart_command_for(&socket, &given).await,
+            "`zaz restart --socket old.sock --config /b/zaz.toml`"
+        );
     }
 
     /// Catches a change to who gets color, such as an empty `NO_COLOR` turning it off.

@@ -28,7 +28,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     // The default state reads as starting, so only a daemon that has actually reported gets one.
     if app.is_connected() {
-        if let Some(banner) = daemon_banner(&app.state, &app.reload_command) {
+        if let Some(banner) = daemon_banner(&app.state, &app.commands.reload) {
             draw_daemon_banner(frame, &banner);
         }
     }
@@ -61,7 +61,7 @@ pub struct DaemonBanner {
 /// whose last environment refresh failed, or that waits for the system to set up a file watch.
 ///
 /// A daemon that is running cleanly, or one that is shutting down, needs none. `reload_command` is
-/// [`App::reload_command`].
+/// [`SuggestedCommands::reload`](crate::SuggestedCommands::reload).
 pub fn daemon_banner(state: &DaemonState, reload_command: &str) -> Option<DaemonBanner> {
     if let Some(error) = &state.load_error {
         let first_line = error.message.lines().next().unwrap_or_default();

@@ -16,7 +16,7 @@ mod search;
 pub mod styles;
 mod ui;
 
-pub use app::{App, Focus, InputMode, QuitAction, TuiStyle};
+pub use app::{App, Focus, InputMode, QuitAction, SuggestedCommands, TuiStyle};
 // What `Event::Key` holds.
 pub use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 pub use daemon::{

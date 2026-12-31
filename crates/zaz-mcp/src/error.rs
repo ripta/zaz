@@ -40,10 +40,7 @@ pub enum McpError {
 
     /// The daemon predates a request this build sends, so it answered with an unknown-request
     /// error.
-    #[error(
-        "the running daemon is too old to provide {feature}: restart it with this version of zaz \
-         by running `zaz restart`"
-    )]
+    #[error("the running daemon is too old to provide {feature}")]
     DaemonTooOld { feature: &'static str },
 
     /// The daemon's answer did not say whether it is a workspace supervisor.
@@ -88,6 +85,11 @@ impl McpError {
             Self::NoConfig { .. } => {
                 Some("run `zaz mcp` from a project directory containing zaz.toml or zaz.json")
             }
+            // `zaz restart` finds its config from where it runs, and not from the socket.
+            Self::DaemonTooOld { .. } => Some(
+                "to replace it with this version of zaz, run `zaz restart` with the `--config` of its \
+                 project, and with the `--socket` that `zaz mcp` was given, if any",
+            ),
             Self::ProjectOutsideWorkspace { .. } => Some(
                 "leave out `project` to use that config, or point `zaz mcp` at the workspace's \
                  socket with `--socket`",
@@ -154,12 +156,15 @@ mod tests {
         let err = McpError::DaemonTooOld {
             feature: "the loaded environment report",
         };
-        let message = err.to_string();
+        let hint = err.hint().unwrap();
 
-        assert!(message
-            .starts_with("the running daemon is too old to provide the loaded environment report"));
-        assert!(message.contains("by running `zaz restart`"));
-        assert_eq!(err.hint(), None);
+        assert_eq!(
+            err.to_string(),
+            "the running daemon is too old to provide the loaded environment report"
+        );
+        for part in ["`zaz restart`", "`--config`", "`--socket`"] {
+            assert!(hint.contains(part), "{hint}");
+        }
     }
 
     #[test]
